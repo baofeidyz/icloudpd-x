@@ -1,0 +1,11 @@
+{
+  "photo_version_lookup": {"original": "resOriginal", "medium": "resMedium", "thumb": "resThmb"},
+  "video_version_lookup": {"original": "resVidCompanion", "medium": "resVidMed"},
+  "version_fields_example": {
+    "size": 1024,
+    "downloadURL": "https://fixtures.invalid/dl/[REDACTED]",
+    "fileChecksum": "Q2hlY2tzdW0=",
+    "monadicFileType": "public.jpeg"
+  },
+  "notes": "fileChecksum 为 base64；上游仅解码后 base32 编码用作临时文件名，未与内容比对（见 docs/upstream-audit.md §4）"
+}

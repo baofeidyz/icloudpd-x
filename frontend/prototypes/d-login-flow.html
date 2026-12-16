@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>方案 D · 登录与 2FA 流程</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    min-height: 100vh;
+    font-family: -apple-system, "SF Pro Display", "PingFang SC", system-ui, sans-serif;
+    color: #f0f3fa;
+    background:
+      radial-gradient(60vw 50vw at 20% 10%, rgba(94,129,244,.4), transparent 65%),
+      radial-gradient(50vw 50vw at 80% 20%, rgba(217,70,160,.28), transparent 65%),
+      radial-gradient(55vw 50vw at 60% 95%, rgba(45,190,170,.28), transparent 65%),
+      #070a16;
+    display: flex; align-items: center; justify-content: center; gap: 3rem; flex-wrap: wrap;
+    padding: 3rem 1.5rem;
+  }
+  .scene { display: flex; flex-direction: column; align-items: center; gap: 1rem; }
+  .scene-label { font-size: .75rem; color: rgba(240,243,250,.55); letter-spacing: .08em; }
+
+  .card {
+    width: 350px; padding: 2rem 1.9rem; border-radius: 30px;
+    background: rgba(255,255,255,.09);
+    border: 1px solid rgba(255,255,255,.18);
+    backdrop-filter: blur(34px) saturate(1.7); -webkit-backdrop-filter: blur(34px) saturate(1.7);
+    box-shadow: 0 34px 80px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.3);
+  }
+  .logo {
+    width: 52px; height: 52px; border-radius: 17px; margin: 0 auto 1.1rem;
+    background: linear-gradient(135deg, #6d8dff, #b26df0);
+    box-shadow: 0 10px 26px rgba(109,141,255,.45), inset 0 1px 0 rgba(255,255,255,.4);
+    display: grid; place-items: center; font-size: 22px;
+  }
+  h2 { font-size: 1.15rem; text-align: center; font-weight: 700; letter-spacing: -.01em; }
+  .sub { font-size: .78rem; color: rgba(235,240,250,.6); text-align: center; margin: .5rem 0 1.5rem; line-height: 1.6; }
+
+  .field { margin-bottom: .9rem; }
+  .field label { display: block; font-size: .72rem; color: rgba(235,240,250,.6); margin-bottom: .35rem; padding-left: .2rem; }
+  .input {
+    width: 100%; padding: .75rem 1rem; border-radius: 15px;
+    background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.16);
+    color: #f0f3fa; font-size: .88rem; outline: none;
+    box-shadow: inset 0 2px 6px rgba(0,0,0,.18);
+    transition: border-color .2s, background .2s;
+  }
+  .input:focus { border-color: rgba(122,162,255,.6); background: rgba(255,255,255,.12); }
+  .input::placeholder { color: rgba(235,240,250,.35); }
+
+  .btn {
+    width: 100%; padding: .8rem; border: none; border-radius: 16px; cursor: pointer;
+    color: #fff; font-size: .9rem; font-weight: 600;
+    background: linear-gradient(135deg, #6d8dff, #a56df0);
+    box-shadow: 0 14px 34px rgba(109,141,255,.45), inset 0 1px 0 rgba(255,255,255,.35);
+    transition: transform .15s ease, filter .2s;
+  }
+  .btn:hover { transform: translateY(-1px); filter: brightness(1.08); }
+  .btn.ghost {
+    background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.16);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.2); font-weight: 500; margin-top: .6rem;
+  }
+
+  /* 2FA 码输入格 */
+  .code-row { display: flex; gap: .5rem; justify-content: center; margin: 1.2rem 0 1.4rem; }
+  .digit {
+    width: 44px; height: 54px; border-radius: 14px; text-align: center;
+    font-size: 1.4rem; font-weight: 600; color: #f0f3fa;
+    background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.16);
+    box-shadow: inset 0 2px 6px rgba(0,0,0,.18);
+    outline: none; transition: border-color .2s, transform .15s;
+  }
+  .digit:focus { border-color: rgba(122,162,255,.7); transform: translateY(-2px); }
+
+  .steps { display: flex; justify-content: center; gap: .45rem; margin-bottom: 1.4rem; }
+  .step { height: 5px; border-radius: 99px; width: 34px; background: rgba(255,255,255,.12); }
+  .step.on { background: linear-gradient(90deg, #6d8dff, #a56df0); box-shadow: 0 0 12px rgba(109,141,255,.5); }
+
+  .hint {
+    margin-top: 1.2rem; padding: .8rem .95rem; border-radius: 14px;
+    background: rgba(255,187,76,.08); border: 1px solid rgba(255,187,76,.22);
+    font-size: .72rem; color: rgba(251,191,36,.85); line-height: 1.6;
+  }
+
+  .ok-badge {
+    display: flex; align-items: center; gap: .5rem; justify-content: center;
+    margin-top: 1.1rem; font-size: .78rem; color: #34d399;
+  }
+  .ok-badge .ring {
+    width: 46px; height: 46px; border-radius: 50%;
+    background: rgba(52,211,153,.12); border: 1px solid rgba(52,211,153,.4);
+    display: grid; place-items: center; font-size: 1.2rem;
+    box-shadow: 0 0 24px rgba(52,211,153,.3);
+  }
+</style>
+</head>
+<body>
+  <!-- 场景 1：管理员登录 -->
+  <div class="scene">
+    <div class="card">
+      <div class="logo">☁︎</div>
+      <h2>iCloudPD X</h2>
+      <p class="sub">输入管理员密码进入备份控制台</p>
+      <div class="field">
+        <label>管理员密码</label>
+        <input class="input" type="password" placeholder="••••••••" />
+      </div>
+      <button class="btn">登录</button>
+    </div>
+    <div class="scene-label">场景 1 · 管理员登录（首次即设置）</div>
+  </div>
+
+  <!-- 场景 2：iCloud 账号 + 2FA -->
+  <div class="scene">
+    <div class="card">
+      <div class="steps"><div class="step on"></div><div class="step on"></div><div class="step"></div></div>
+      <h2>输入验证码</h2>
+      <p class="sub">验证码已推送至你的信任设备<br/>Apple ID：demo@icloud.com</p>
+      <div class="code-row">
+        <input class="digit" value="4" /><input class="digit" value="8" />
+        <input class="digit" value="2" /><input class="digit" value="9" />
+        <input class="digit" value="1" /><input class="digit" value="3" />
+      </div>
+      <button class="btn">验证并登录</button>
+      <button class="btn ghost">改用短信验证码</button>
+      <div class="hint">
+        ⚠️ 需账户开启「在网络上访问 iCloud 数据」并关闭高级数据保护（ADP）。
+      </div>
+    </div>
+    <div class="scene-label">场景 2 · iCloud 2FA 验证码（六格输入）</div>
+  </div>
+
+  <!-- 场景 3：认证成功 -->
+  <div class="scene">
+    <div class="card">
+      <div class="steps"><div class="step on"></div><div class="step on"></div><div class="step on"></div></div>
+      <h2>认证成功</h2>
+      <p class="sub">iCloud 会话已建立，可以开始首次全量扫描</p>
+      <div class="ok-badge"><div class="ring">✓</div>demo@icloud.com · 会话受信任</div>
+      <div style="height: 1.1rem"></div>
+      <button class="btn">开始首次扫描</button>
+      <button class="btn ghost">稍后手动扫描</button>
+    </div>
+    <div class="scene-label">场景 3 · 认证成功 → 引导扫描</div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,42 @@
+# spec §13 建议基线：默认仅绑定本机回环；远程访问请走 HTTPS 反代或受信 VPN。
+services:
+  icloud-backup:
+    build: .
+    image: icloudpd-x:latest
+    container_name: icloud-backup
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:8090:8080'
+    environment:
+      TZ: Asia/Shanghai
+      PUID: '1000'
+      PGID: '1000'
+      # —— 机密加密主密钥（可选，推荐）——
+      # 设置后 Apple ID 密码等机密以 AES-256-GCM 加密落盘，且密钥不进挂载目录，
+      # 可防「整个 /config 目录被拖走」；不设置则自动生成 /config/master.key（0600），
+      # 仍可防目录被备份/同步时裸露明文。建议用 env_file 引入，勿提交进仓库。
+      # 32 字节 hex 生成：openssl rand -hex 32
+      # ICLOUDPD_MASTER_KEY: '6b9f...'
+      # —— 远程访问：内置 Tailscale（可选，默认关闭）——
+      # 启用后在 WebUI「远程访问」页点击登录即可完成认证（也可用 auth key 静默登录）。
+      # auth key 在 https://login.tailscale.com/admin/settings/keys 生成；
+      # 建议用 env_file 引入，勿把明文 key 提交进仓库。
+      # TAILSCALE_ENABLED: 'true'
+      # TAILSCALE_MODE: 'auto'              # auto（默认，自动检测外部插件 socket）/ builtin / external
+      # TAILSCALE_AUTH_KEY: 'tskey-auth-xxxxxxxx'
+      # TAILSCALE_EXTRA_ARGS: ''            # 如 '--advertise-exit-node'、'--ssh'
+      # TAILSCALE_STATE_DIR: /config/.tailscale
+      # TAILSCALE_USERSPACE: 'true'         # 默认 true，Unraid 等无 /dev/net/tun 环境可用
+      # TAILSCALE_SERVE: 'true'             # tailscale serve：WebUI 以 HTTPS 暴露到 tailnet（仅 builtin 模式）
+      # TAILSCALE_SERVE_PORT: '8080'        # 不填默认与 PORT 一致
+      # TS_SOCKET: /var/run/tailscale/tailscaled.sock  # socket 路径（Unraid 插件挂载到非默认路径时覆盖）
+    # 仅当 TAILSCALE_USERSPACE='false'（内核 tun 模式）时需要以下两段：
+    # cap_add:
+    #   - NET_ADMIN
+    # devices:
+    #   - /dev/net/tun:/dev/net/tun
+    volumes:
+      - ./config:/config
+      - ./database:/database
+      - ./photos:/photos
+    stop_grace_period: 60s

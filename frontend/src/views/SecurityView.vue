@@ -1,0 +1,248 @@
+<script setup lang="ts">
+// 管理站安全：TOTP 2FA 绑定/关闭 + 通行密钥（passkey）注册/删除（2026-12）。
+// 策略：全部可选启用；注册 ≥1 把通行密钥后密码登录整体禁用（删最后一把自动恢复）；
+// 本页不提供任何「重置/恢复」入口——因素全丢 = 清空 config_dir 重建（诚实披露）。
+import { ref, computed, onMounted } from 'vue'
+import { api } from '../api'
+import { useI18n } from '../i18n'
+import { registerPasskey, webauthnAvailable } from '../webauthn'
+
+const { t } = useI18n()
+
+const totpEnabled = ref(false)
+const passkeys = ref<Array<{ id: string; label: string; created_at?: string | null }>>([])
+const passwordDisabled = ref(false)
+const loading = ref(true)
+const notice = ref('')
+const error = ref('')
+
+// TOTP 绑定流程状态
+const setupSecret = ref('')
+const setupUri = ref('')
+const confirmCode = ref('')
+const disableCode = ref('')
+
+// 通行密钥注册状态（自动命名，注册后可重命名）
+const wa = webauthnAvailable()
+const registering = ref(false)
+const renamingId = ref('')
+const renameValue = ref('')
+
+async function refresh() {
+  loading.value = true
+  try {
+    const s = await api.get<{
+      totp_enabled: boolean
+      passkeys: Array<{ id: string; label: string; created_at?: string | null }>
+      password_login_disabled: boolean
+    }>('/api/v1/auth/mfa')
+    totpEnabled.value = s.totp_enabled
+    passkeys.value = s.passkeys
+    passwordDisabled.value = s.password_login_disabled
+    error.value = ''
+  } catch (e: any) {
+    error.value = e.message ?? String(e)
+  } finally {
+    loading.value = false
+  }
+}
+
+function flash(msg: string) {
+  notice.value = msg
+  window.setTimeout(() => (notice.value = ''), 4000)
+}
+
+// ---------- TOTP ----------
+
+async function totpSetup() {
+  error.value = ''
+  try {
+    const r = await api.post<{ secret: string; otpauth_uri: string }>('/api/v1/auth/totp/setup')
+    setupSecret.value = r.secret
+    setupUri.value = r.otpauth_uri
+  } catch (e: any) {
+    error.value = e.message ?? String(e)
+  }
+}
+
+async function totpConfirm() {
+  error.value = ''
+  try {
+    await api.post('/api/v1/auth/totp/confirm', { code: confirmCode.value })
+    setupSecret.value = ''
+    setupUri.value = ''
+    confirmCode.value = ''
+    flash(t('v.sec.totpEnabled'))
+    await refresh()
+  } catch (e: any) {
+    error.value = e.code === 'TOTP_INVALID' ? t('v.sec.totpInvalid') : e.message ?? String(e)
+  }
+}
+
+async function totpDisable() {
+  error.value = ''
+  try {
+    await api.post('/api/v1/auth/totp/disable', { code: disableCode.value })
+    disableCode.value = ''
+    flash(t('v.sec.totpDisabled'))
+    await refresh()
+  } catch (e: any) {
+    error.value = e.code === 'TOTP_INVALID' ? t('v.sec.totpInvalid') : e.message ?? String(e)
+  }
+}
+
+// ---------- 通行密钥 ----------
+
+async function passkeyRegister() {
+  error.value = ''
+  registering.value = true
+  try {
+    const o = await api.post<{ options: any; state_key: string }>(
+      '/api/v1/auth/passkeys/register/options',
+    )
+    const response = await registerPasskey(o.options)
+    const r = await api.post<{ password_login_disabled: boolean }>(
+      '/api/v1/auth/passkeys/register',
+      { state_key: o.state_key, response },
+    )
+    flash(t('v.sec.passkeyRegistered'))
+    if (r.password_login_disabled) flash(t('v.sec.passwordDisabled'))
+    await refresh()
+  } catch (e: any) {
+    // 用户取消（NotAllowed）不当作错误展示
+    if (e.name === 'NotAllowedError') return
+    error.value = e.message ?? String(e)
+  } finally {
+    registering.value = false
+  }
+}
+
+async function passkeyRenameSave() {
+  error.value = ''
+  const id = renamingId.value
+  const label = renameValue.value.trim()
+  if (!id || !label) return
+  try {
+    await api.post('/api/v1/auth/passkeys/rename', { id, label })
+    renamingId.value = ''
+    renameValue.value = ''
+    flash(t('v.sec.passkeyRenamed'))
+    await refresh()
+  } catch (e: any) {
+    error.value = e.message ?? String(e)
+  }
+}
+
+async function passkeyDelete(id: string) {
+  error.value = ''
+  try {
+    const r = await api.post<{ password_login_disabled: boolean }>('/api/v1/auth/passkeys/delete', { id })
+    flash(r.password_login_disabled ? t('v.sec.passkeyDeleted') : t('v.sec.passwordRestored'))
+    await refresh()
+  } catch (e: any) {
+    error.value = e.message ?? String(e)
+  }
+}
+
+onMounted(refresh)
+const hasPasskeys = computed(() => passkeys.value.length > 0)
+</script>
+
+<template>
+  <h1>{{ t('v.sec.title') }}</h1>
+  <div class="page-sub">{{ t('v.sec.subtitle') }}</div>
+  <div v-if="error" class="error-box" style="margin-top: 1rem">{{ error }}</div>
+  <div v-if="notice" class="toast-ok" style="margin-top: 0.8rem">{{ notice }}</div>
+
+  <div v-if="!loading" class="glass panel" style="margin-top: 1.2rem">
+    <!-- 当前登录方式画像 -->
+    <div class="sec-mode" :class="passwordDisabled ? 'ok' : 'warn'">
+      <b>{{ passwordDisabled ? t('v.sec.modePasskey') : t('v.sec.modePassword') }}</b>
+      <span>{{ passwordDisabled ? t('v.sec.modePasskeyHint') : t('v.sec.modePasswordHint') }}</span>
+    </div>
+
+    <!-- TOTP 2FA -->
+    <h2 class="section" style="margin-top: 1.2rem">{{ t('v.sec.totpTitle') }}</h2>
+    <div v-if="!totpEnabled">
+      <p class="sec-note">{{ t('v.sec.totpIntro') }}</p>
+      <button v-if="!setupSecret" class="btn" @click="totpSetup">{{ t('v.sec.totpSetup') }}</button>
+      <template v-else>
+        <p class="sec-note">{{ t('v.sec.totpScan') }}</p>
+        <code class="sec-secret">{{ setupUri }}</code>
+        <p class="sec-note">{{ t('v.sec.totpManual') }} <code class="sec-secret">{{ setupSecret }}</code></p>
+        <div style="display: flex; gap: 0.6rem; margin-top: 0.6rem">
+          <input v-model="confirmCode" class="input" inputmode="numeric" maxlength="6" :placeholder="t('v.sec.totpCodePlaceholder')" style="max-width: 10rem; letter-spacing: 0.3em; text-align: center" />
+          <button class="btn primary" :disabled="confirmCode.length !== 6" @click="totpConfirm">{{ t('v.sec.totpConfirm') }}</button>
+        </div>
+      </template>
+    </div>
+    <div v-else>
+      <p class="sec-note">{{ t('v.sec.totpOn') }}</p>
+      <div style="display: flex; gap: 0.6rem">
+        <input v-model="disableCode" class="input" inputmode="numeric" maxlength="6" :placeholder="t('v.sec.totpCodePlaceholder')" style="max-width: 10rem; letter-spacing: 0.3em; text-align: center" />
+        <button class="btn" :disabled="disableCode.length !== 6" @click="totpDisable">{{ t('v.sec.totpDisable') }}</button>
+      </div>
+    </div>
+
+    <!-- 通行密钥 -->
+    <h2 class="section" style="margin-top: 1.2rem">{{ t('v.sec.passkeyTitle') }}</h2>
+    <p class="sec-note">{{ t('v.sec.passkeyIntro') }}</p>
+    <div v-for="p in passkeys" :key="p.id" class="sec-passkey-row">
+      <template v-if="renamingId === p.id">
+        <input v-model="renameValue" class="input" maxlength="60" style="max-width: 16rem" @keyup.enter="passkeyRenameSave" />
+        <span style="display: flex; gap: 0.4rem">
+          <button class="btn" style="padding: 0.2rem 0.6rem; font-size: 0.76rem" :disabled="!renameValue.trim()" @click="passkeyRenameSave">
+            {{ t('v.sec.renameSave') }}
+          </button>
+          <button class="btn" style="padding: 0.2rem 0.6rem; font-size: 0.76rem" @click="renamingId = ''">
+            {{ t('v.sec.renameCancel') }}
+          </button>
+        </span>
+      </template>
+      <template v-else>
+        <span>{{ p.label }}<span class="sec-created" v-if="p.created_at"> · {{ p.created_at }}</span></span>
+        <span style="display: flex; gap: 0.4rem">
+          <button class="btn" style="padding: 0.2rem 0.6rem; font-size: 0.76rem" @click="renamingId = p.id; renameValue = p.label">
+            {{ t('v.sec.passkeyRename') }}
+          </button>
+          <button class="btn" style="padding: 0.2rem 0.6rem; font-size: 0.76rem" @click="passkeyDelete(p.id)">
+            {{ t('v.sec.passkeyDelete') }}
+          </button>
+        </span>
+      </template>
+    </div>
+    <div v-if="wa" style="margin-top: 0.6rem">
+      <button class="btn primary" :disabled="registering" @click="passkeyRegister">
+        {{ registering ? '…' : t('v.sec.passkeyRegister') }}
+      </button>
+    </div>
+    <p v-else class="sec-note" style="color: var(--warn)">{{ t('v.sec.passkeyUnavailable') }}</p>
+
+    <!-- 无重置路径的诚实披露 -->
+    <h2 class="section" style="margin-top: 1.2rem">{{ t('v.sec.recoveryTitle') }}</h2>
+    <p class="sec-note">{{ t('v.sec.recoveryNote') }}</p>
+  </div>
+</template>
+
+<style scoped>
+.sec-mode {
+  display: flex; flex-direction: column; gap: 0.2rem;
+  padding: 0.8rem 1rem; border-radius: 14px;
+  font-size: 0.86rem;
+  border: 1px solid var(--glass-border);
+}
+.sec-mode.ok { border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
+.sec-mode.warn { border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+.sec-mode span { color: var(--text-dim); font-size: 0.76rem; }
+.sec-note { color: var(--text-dim); font-size: 0.8rem; margin: 0.4rem 0 0.8rem; }
+.sec-secret {
+  display: inline-block; font-size: 0.72rem; word-break: break-all;
+  background: var(--track); border-radius: 8px; padding: 0.15rem 0.5rem;
+}
+.sec-passkey-row {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 0.45rem 0; font-size: 0.86rem;
+  border-bottom: 1px solid var(--glass-border);
+}
+.sec-created { color: var(--text-dim); font-size: 0.72rem; }
+</style>

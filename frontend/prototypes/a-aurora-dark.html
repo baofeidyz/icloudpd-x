@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>方案 A · Aurora 极光玻璃</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  :root {
+    --glass: rgba(255,255,255,.07);
+    --glass-border: rgba(255,255,255,.16);
+    --glass-hi: rgba(255,255,255,.30);
+    --text: #f2f5fb;
+    --text-dim: rgba(235,240,250,.62);
+    --ok: #34d399; --warn: #fbbf24; --bad: #f87171; --accent: #7aa2ff;
+  }
+  body {
+    min-height: 100vh;
+    font-family: -apple-system, "SF Pro Display", "PingFang SC", system-ui, sans-serif;
+    color: var(--text);
+    background:
+      radial-gradient(70vw 55vw at 12% 8%, rgba(94,129,244,.4), transparent 65%),
+      radial-gradient(55vw 50vw at 88% 12%, rgba(217,70,160,.30), transparent 65%),
+      radial-gradient(65vw 60vw at 78% 92%, rgba(45,190,170,.28), transparent 65%),
+      radial-gradient(45vw 45vw at 25% 95%, rgba(120,90,240,.25), transparent 65%),
+      #070a16;
+    display: flex;
+  }
+  /* ---------- 左侧悬浮玻璃侧栏 ---------- */
+  .rail {
+    position: sticky; top: 0; height: 100vh;
+    width: 228px; padding: 1.25rem .9rem;
+    display: flex; flex-direction: column; gap: .25rem;
+  }
+  .rail-card {
+    background: var(--glass);
+    border: 1px solid var(--glass-border);
+    border-radius: 26px;
+    backdrop-filter: blur(28px) saturate(1.6);
+    -webkit-backdrop-filter: blur(28px) saturate(1.6);
+    box-shadow: 0 24px 60px rgba(0,0,0,.45), inset 0 1px 0 var(--glass-hi);
+    padding: 1.1rem .9rem;
+    height: 100%;
+    display: flex; flex-direction: column;
+  }
+  .brand { display: flex; align-items: center; gap: .6rem; padding: .2rem .5rem 1.1rem; }
+  .brand .logo {
+    width: 34px; height: 34px; border-radius: 11px;
+    background: linear-gradient(135deg, #6d8dff, #b26df0);
+    box-shadow: 0 6px 18px rgba(109,141,255,.45);
+    display: grid; place-items: center; font-size: 15px;
+  }
+  .brand b { font-size: .95rem; letter-spacing: -.01em; }
+  .brand span { display: block; font-size: .68rem; color: var(--text-dim); font-weight: 400; }
+  .nav-item {
+    display: flex; align-items: center; gap: .65rem;
+    padding: .6rem .75rem; border-radius: 14px;
+    color: var(--text-dim); font-size: .86rem; text-decoration: none;
+    transition: background .2s, color .2s;
+  }
+  .nav-item.active {
+    color: var(--text);
+    background: rgba(255,255,255,.12);
+    box-shadow: inset 0 1px 0 var(--glass-hi);
+  }
+  .nav-item:hover { color: var(--text); background: rgba(255,255,255,.07); }
+  .nav-item .ico { width: 20px; text-align: center; opacity: .9; }
+  .spacer { flex: 1; }
+  .account {
+    display: flex; align-items: center; gap: .6rem;
+    padding: .65rem .75rem; border-radius: 16px;
+    background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.1);
+    font-size: .8rem;
+  }
+  .avatar {
+    width: 30px; height: 30px; border-radius: 50%;
+    background: linear-gradient(135deg, #34d399, #2bb5a0);
+    display: grid; place-items: center; font-size: 13px;
+  }
+  .account small { display: block; color: var(--text-dim); font-size: .68rem; }
+  .dot-ok { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); margin-left: auto;
+    box-shadow: 0 0 10px var(--ok); }
+
+  /* ---------- 主区 ---------- */
+  main { flex: 1; padding: 2rem 2.2rem; max-width: 1080px; }
+  .topbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 1.4rem; }
+  h1 { font-size: 1.5rem; font-weight: 700; letter-spacing: -.02em; }
+  .topbar .sub { color: var(--text-dim); font-size: .8rem; margin-top: .2rem; }
+  .actions { display: flex; gap: .6rem; }
+  .btn {
+    border: 1px solid var(--glass-border); color: var(--text);
+    background: var(--glass); border-radius: 99px;
+    padding: .55rem 1.1rem; font-size: .82rem; cursor: pointer;
+    backdrop-filter: blur(20px) saturate(1.5); -webkit-backdrop-filter: blur(20px) saturate(1.5);
+    box-shadow: 0 10px 24px rgba(0,0,0,.3), inset 0 1px 0 var(--glass-hi);
+    transition: transform .15s ease, background .2s;
+  }
+  .btn:hover { transform: translateY(-1px); background: rgba(255,255,255,.11); }
+  .btn.primary {
+    background: linear-gradient(135deg, rgba(109,141,255,.85), rgba(150,110,240,.85));
+    border-color: transparent;
+    box-shadow: 0 12px 30px rgba(109,141,255,.4), inset 0 1px 0 rgba(255,255,255,.35);
+  }
+
+  /* 结论横幅 */
+  .banner {
+    display: flex; align-items: center; gap: .9rem;
+    padding: 1rem 1.2rem; margin-bottom: 1.3rem;
+    border-radius: 20px;
+    background: rgba(255,187,76,.09);
+    border: 1px solid rgba(255,187,76,.25);
+    backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.12);
+    font-size: .88rem;
+  }
+  .banner .ico { font-size: 1.2rem; }
+  .banner b { font-weight: 600; }
+  .banner p { color: var(--text-dim); font-size: .78rem; margin-top: .15rem; line-height: 1.5; }
+
+  .cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1rem; margin-bottom: 1.3rem; }
+  .tile {
+    border-radius: 22px; padding: 1.15rem 1.2rem;
+    background: var(--glass);
+    border: 1px solid var(--glass-border);
+    backdrop-filter: blur(28px) saturate(1.6); -webkit-backdrop-filter: blur(28px) saturate(1.6);
+    box-shadow: 0 20px 46px rgba(0,0,0,.35), inset 0 1px 0 var(--glass-hi);
+  }
+  .tile .label { font-size: .72rem; color: var(--text-dim); display: flex; justify-content: space-between; }
+  .tile .value { font-size: 1.75rem; font-weight: 700; letter-spacing: -.02em; margin-top: .45rem; }
+  .tile .value small { font-size: .95rem; color: var(--text-dim); font-weight: 500; }
+  .tile.hero .value {
+    background: linear-gradient(120deg, #8fb0ff, #d5a5ff 60%, #7ef0d2);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
+    box-shadow: 0 0 12px var(--accent); animation: breathe 2.4s ease-in-out infinite; }
+  @keyframes breathe { 0%,100% { opacity: .5; } 50% { opacity: 1; } }
+
+  .row2 { display: grid; grid-template-columns: 1.5fr 1fr; gap: 1rem; }
+  .panel {
+    border-radius: 22px; padding: 1.2rem 1.3rem;
+    background: var(--glass); border: 1px solid var(--glass-border);
+    backdrop-filter: blur(28px) saturate(1.6); -webkit-backdrop-filter: blur(28px) saturate(1.6);
+    box-shadow: 0 20px 46px rgba(0,0,0,.35), inset 0 1px 0 var(--glass-hi);
+  }
+  .panel h3 { font-size: .85rem; font-weight: 600; margin-bottom: 1rem; color: var(--text); }
+  .bar-row { margin-bottom: .9rem; }
+  .bar-row .meta { display: flex; justify-content: space-between; font-size: .74rem; color: var(--text-dim); margin-bottom: .35rem; }
+  .bar-row .meta b { color: var(--text); font-weight: 600; }
+  .track { height: 8px; border-radius: 99px; background: rgba(255,255,255,.09); overflow: hidden; }
+  .fill { height: 100%; border-radius: 99px; }
+  .f-assets { width: 62%; background: linear-gradient(90deg, #6d8dff, #9a7bf5); }
+  .f-resources { width: 58%; background: linear-gradient(90deg, #2bb5a0, #34d399); }
+  .f-bytes { width: 43%; background: linear-gradient(90deg, #f6a23c, #fbbf24); }
+
+  .cap-list { display: flex; flex-direction: column; gap: .55rem; }
+  .cap { display: flex; align-items: center; gap: .6rem; font-size: .78rem; color: var(--text-dim); }
+  .pill {
+    margin-left: auto; font-size: .66rem; padding: .18rem .55rem; border-radius: 99px;
+    background: rgba(255,187,76,.15); color: var(--warn); border: 1px solid rgba(255,187,76,.3);
+  }
+  .pill.ok { background: rgba(52,211,153,.14); color: var(--ok); border-color: rgba(52,211,153,.3); }
+</style>
+</head>
+<body>
+  <aside class="rail">
+    <div class="rail-card">
+      <div class="brand">
+        <div class="logo">☁︎</div>
+        <div><b>iCloudPD X</b><span>Reliable Backup</span></div>
+      </div>
+      <a class="nav-item active"><span class="ico">◉</span> 仪表盘</a>
+      <a class="nav-item"><span class="ico">🔑</span> iCloud 认证</a>
+      <a class="nav-item"><span class="ico">⟳</span> 扫描历史</a>
+      <a class="nav-item"><span class="ico">🖼</span> 资源</a>
+      <a class="nav-item"><span class="ico">⇣</span> 任务</a>
+      <a class="nav-item"><span class="ico">⇄</span> 迁移</a>
+      <a class="nav-item"><span class="ico">✓</span> 校验报告</a>
+      <div class="spacer"></div>
+      <div class="account">
+        <div class="avatar">云</div>
+        <div>demo@icloud.com<small>已认证 · 会话正常</small></div>
+        <span class="dot-ok"></span>
+      </div>
+    </div>
+  </aside>
+
+  <main>
+    <div class="topbar">
+      <div>
+        <h1>仪表盘</h1>
+        <div class="sub">更新于刚刚 · 每日扫描 03:00 · 策略 policy-v1 / TRANSFER_VERIFIED</div>
+      </div>
+      <div class="actions">
+        <button class="btn">暂停同步</button>
+        <button class="btn">重新校验</button>
+        <button class="btn primary">立即扫描</button>
+      </div>
+    </div>
+
+    <div class="banner">
+      <div class="ico">⏳</div>
+      <div>
+        <b>备份结论：下载中</b>
+        <p>系统只在满足全部完整性条件（覆盖完整 + 确认扫描一致 + 全部校验达标）后，才报告「已验证备份」并注明范围与时间点。</p>
+      </div>
+    </div>
+
+    <div class="cards">
+      <div class="tile hero">
+        <div class="label">Asset 完整率 <span class="pulse"></span></div>
+        <div class="value">61.8<small>%</small></div>
+        <div class="label" style="margin-top:.4rem">分母 89 个资产</div>
+      </div>
+      <div class="tile">
+        <div class="label">Resource 完整率</div>
+        <div class="value">58.2<small>%</small></div>
+        <div class="label" style="margin-top:.4rem">分母 103 个资源</div>
+      </div>
+      <div class="tile">
+        <div class="label">字节进度</div>
+        <div class="value">4.2<small> GiB</small></div>
+        <div class="label" style="margin-top:.4rem">2 项云端大小未知</div>
+      </div>
+      <div class="tile">
+        <div class="label">待处理</div>
+        <div class="value">43</div>
+        <div class="label" style="margin-top:.4rem">队列 38 · 重试 4 · 失败 1</div>
+      </div>
+    </div>
+
+    <div class="row2">
+      <div class="panel">
+        <h3>完整性进度</h3>
+        <div class="bar-row">
+          <div class="meta"><span>Asset 完整率</span><b>55 / 89</b></div>
+          <div class="track"><div class="fill f-assets"></div></div>
+        </div>
+        <div class="bar-row">
+          <div class="meta"><span>Resource 完整率</span><b>60 / 103</b></div>
+          <div class="track"><div class="fill f-resources"></div></div>
+        </div>
+        <div class="bar-row">
+          <div class="meta"><span>字节进度（已知大小）</span><b>4.2 / 9.8 GiB</b></div>
+          <div class="track"><div class="fill f-bytes"></div></div>
+        </div>
+      </div>
+      <div class="panel">
+        <h3>能力状态（诚实披露）</h3>
+        <div class="cap-list">
+          <div class="cap">程序化认证 <span class="pill">未验证</span></div>
+          <div class="cap">checksum 语义 <span class="pill">未验证</span></div>
+          <div class="cap">Range 续传 <span class="pill">未启用</span></div>
+          <div class="cap">共享图库覆盖 <span class="pill">未验证</span></div>
+          <div class="cap">模拟测试套件 <span class="pill ok">106 项通过</span></div>
+        </div>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

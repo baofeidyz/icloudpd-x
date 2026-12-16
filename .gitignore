@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+dist/
+build/
+
+# Node
+node_modules/
+frontend/dist/
+
+# Local dev
+.upstream/
+*.db
+*.sqlite*
+.env
+
+# OS
+.DS_Store
+
+# Local dev runtime state（含真实凭据密文/主密钥/数据库，绝不入库）
+.dev/
+
+# Claude Code 运行时
+.claude/scheduled_tasks.lock

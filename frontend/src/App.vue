@@ -1,0 +1,183 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import Icon from './components/Icon.vue'
+import { useTheme, type ThemeMode } from './theme'
+import { LOCALES, useI18n, type Locale } from './i18n'
+import { api, bootstrapCsrfToken } from './api'
+import { accounts, refreshAccounts, selectAccount, selectedAccountId } from './accountStore'
+import { SSE_FALLBACK_POLL_MS, subscribeEvents } from './events'
+
+const route = useRoute()
+const router = useRouter()
+const { mode, cycle } = useTheme()
+const { t, locale, setLocale } = useI18n()
+
+const isAuthPage = computed(() => route.path === '/login')
+
+// 非 Docker 部署时隐藏「远程访问」模块（setup-required 为公开接口，登录前后都可探测）
+const tsSupported = ref(true)
+const themeIcon = computed(() => (mode.value === 'auto' ? 'contrast' : mode.value === 'light' ? 'sun' : 'moon'))
+const themeTitle = computed(() => {
+  const label = mode.value === 'auto' ? 'auto' : mode.value
+  return `${t('action.theme')} · ${label}`
+})
+
+const links = computed(() => {
+  const base = [
+    { path: '/', key: 'nav.dashboard', icon: 'dashboard' },
+    { path: '/icloud-auth', key: 'nav.auth', icon: 'key' },
+    { path: '/scans', key: 'nav.scans', icon: 'scan' },
+    { path: '/verify', key: 'nav.verify', icon: 'verify' },
+    { path: '/security', key: 'nav.security', icon: 'verify' },
+  ]
+  if (tsSupported.value) {
+    base.push({ path: '/tailscale', key: 'nav.tailscale', icon: 'tailscale' })
+  }
+  // Telegram 是功能渠道而非环境依赖：dock 常驻（不做条件显隐）
+  base.push({ path: '/telegram', key: 'nav.telegram', icon: 'telegram' })
+  return base
+})
+
+// iCloud 会话状态保鲜：SSE snapshot（建连/重连）+ 30s 兜底轮询（会话过期无事件）
+const unauthAccounts = computed(() =>
+  accounts.value.filter((a) => a.auth_state !== 'AUTHENTICATED'),
+)
+const authAlertTitle = computed(() => {
+  const names = unauthAccounts.value
+    .map((a) => a.display_name || t('auth.unnamedAccount'))
+    .join('、')
+  return `${names} · ${t('auth.sessionHint')}`
+})
+let stopAccountPoll: (() => void) | null = null
+let accountTimer: number | null = null
+
+async function logout(): Promise<void> {
+  await globalThis.fetch('/api/v1/auth/logout', { method: 'POST' })
+  router.push('/login')
+}
+
+// 整页刷新后重新引导 CSRF token（会话 cookie 仍在时）+ 探测容器部署
+onMounted(() => {
+  void bootstrapCsrfToken()
+  api
+    .get<{ tailscale_supported: boolean }>('/api/v1/auth/setup-required')
+    .then((r) => (tsSupported.value = r.tailscale_supported !== false))
+    .catch(() => {})
+  void refreshAccounts()
+  const unsub = subscribeEvents('snapshot', () => void refreshAccounts())
+  accountTimer = window.setInterval(() => void refreshAccounts(), SSE_FALLBACK_POLL_MS)
+  stopAccountPoll = () => {
+    unsub()
+    if (accountTimer != null) clearInterval(accountTimer)
+  }
+})
+
+onUnmounted(() => stopAccountPoll?.())
+
+// 登录成功（离开登录页）后重新拉取账号清单，驱动顶部选择器
+watch(isAuthPage, (authPage, wasAuthPage) => {
+  if (wasAuthPage && !authPage) void refreshAccounts()
+})
+
+function onAccountChange(e: Event): void {
+  const v = (e.target as HTMLSelectElement).value
+  selectAccount(v === '' ? null : Number(v))
+}
+</script>
+
+<template>
+  <!-- 登录/设置页：全屏独立布局，无 Dock 无顶栏 -->
+  <router-view v-if="isAuthPage" />
+
+  <template v-else>
+    <!-- 顶部悬浮行：品牌胶囊 + 账号胶囊并排居中（账号紧邻主胶囊右侧） -->
+    <div class="top-row">
+      <div class="top-capsule">
+        <div class="logo"><img src="/favicon.png" alt="iCloudPD X" class="logo-img" /></div>
+        <b>iCloudPD X</b>
+        <div class="sep"></div>
+        <select
+          class="input lang-select"
+          :aria-label="t('action.language')"
+          :value="locale"
+          @change="setLocale(($event.target as HTMLSelectElement).value as Locale)"
+        >
+          <option v-for="l in LOCALES" :key="l.value" :value="l.value">{{ l.label }}</option>
+        </select>
+        <button class="icon-btn" :title="themeTitle" @click="cycle()">
+          <Icon :name="themeIcon" :size="17" />
+        </button>
+        <button class="icon-btn" :title="t('action.logout')" @click="logout">
+          <Icon name="logout" :size="17" />
+        </button>
+      </div>
+
+      <!-- 账号胶囊：单账号只读展示（知道当前是谁在用）；
+           多账号变为切换器，选择全局生效（任务/资源过滤、扫描目标） -->
+      <div v-if="accounts.length > 0" class="account-capsule">
+        <Icon name="user" :size="15" style="flex-shrink: 0; color: var(--text-dim)" />
+        <span
+          v-if="accounts.length === 1"
+          class="account-name"
+          :title="accounts[0]!.display_name || t('auth.unnamedAccount')"
+        >
+          {{ accounts[0]!.display_name || t('auth.unnamedAccount') }}
+        </span>
+        <select
+          v-else
+          class="input lang-select"
+          :aria-label="t('auth.accounts')"
+          :value="selectedAccountId ?? ''"
+          @change="onAccountChange"
+        >
+          <option value="">{{ t('auth.allAccounts') }}</option>
+          <option v-for="a in accounts" :key="a.account_id" :value="a.account_id">
+            {{ a.display_name || t('auth.unnamedAccount') }}
+          </option>
+        </select>
+        <!-- iCloud 会话失效：警示按钮引导前往认证页（登录成功后自动消失） -->
+        <button
+          v-if="unauthAccounts.length > 0"
+          class="auth-alert"
+          :title="authAlertTitle"
+          @click="router.push('/icloud-auth')"
+        >
+          <Icon name="key" :size="13" /> {{ t('auth.relogin') }}
+        </button>
+      </div>
+    </div>
+
+    <main class="page">
+      <router-view />
+    </main>
+
+    <!-- 底部悬浮 Dock -->
+    <div class="dock-wrap">
+      <nav class="dock">
+        <router-link v-for="l in links" :key="l.path" :to="l.path" :class="{ active: route.path === l.path }">
+          <Icon :name="l.icon" :size="20" />
+          <span class="tip">{{ t(l.key) }}</span>
+        </router-link>
+      </nav>
+    </div>
+  </template>
+</template>
+
+<style scoped>
+.lang-select {
+  width: auto;
+  padding: 0.28rem 0.7rem;
+  font-size: 0.78rem;
+  border-radius: 999px;
+  /* 文字水平居中：text-align-last 兜底 select 渲染（Chrome 对 select 的 text-align 需要它） */
+  text-align: center;
+  text-align-last: center;
+}
+.logo-img {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  display: block;
+}
+</style>

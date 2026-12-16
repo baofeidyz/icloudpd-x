@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>方案 B · Light Frost 晨霜</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  :root {
+    --glass: rgba(255,255,255,.55);
+    --glass-border: rgba(255,255,255,.65);
+    --glass-hi: rgba(255,255,255,.9);
+    --text: #1c2233;
+    --text-dim: rgba(30,38,58,.55);
+    --ok: #0e9f6e; --warn: #d97706; --bad: #dc2626; --accent: #4f6ef7;
+    --ink-shadow: 0 18px 40px rgba(31,45,90,.10);
+  }
+  body {
+    min-height: 100vh;
+    font-family: -apple-system, "SF Pro Display", "PingFang SC", system-ui, sans-serif;
+    color: var(--text);
+    background:
+      radial-gradient(60vw 50vw at 8% 5%, rgba(255,178,120,.35), transparent 65%),
+      radial-gradient(55vw 55vw at 92% 8%, rgba(140,170,255,.4), transparent 65%),
+      radial-gradient(50vw 50vw at 85% 90%, rgba(255,150,190,.3), transparent 65%),
+      radial-gradient(45vw 45vw at 10% 92%, rgba(120,225,200,.32), transparent 65%),
+      linear-gradient(160deg, #eef2fb, #f6f0fa 55%, #ecf4f6);
+    display: flex;
+  }
+  .rail {
+    position: sticky; top: 0; height: 100vh; width: 210px; padding: 1.2rem .9rem;
+  }
+  .rail-card {
+    height: 100%;
+    background: var(--glass);
+    border: 1px solid var(--glass-border);
+    border-radius: 24px;
+    backdrop-filter: blur(30px) saturate(1.7); -webkit-backdrop-filter: blur(30px) saturate(1.7);
+    box-shadow: var(--ink-shadow), inset 0 1px 0 var(--glass-hi);
+    padding: 1rem .8rem;
+    display: flex; flex-direction: column;
+  }
+  .brand { display: flex; align-items: center; gap: .6rem; padding: .2rem .5rem 1rem; }
+  .brand .logo {
+    width: 32px; height: 32px; border-radius: 10px;
+    background: linear-gradient(135deg, #5b7cff, #9a6df0);
+    box-shadow: 0 6px 16px rgba(91,124,255,.35);
+    display: grid; place-items: center; color: #fff; font-size: 14px;
+  }
+  .brand b { font-size: .92rem; }
+  .nav-item {
+    display: flex; align-items: center; gap: .6rem;
+    padding: .55rem .7rem; border-radius: 13px;
+    color: var(--text-dim); font-size: .85rem; text-decoration: none;
+  }
+  .nav-item.active {
+    color: var(--accent); background: rgba(79,110,247,.12);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.8);
+    font-weight: 600;
+  }
+  .nav-item:hover { background: rgba(255,255,255,.5); }
+  .spacer { flex: 1; }
+  .account {
+    padding: .6rem .7rem; border-radius: 15px; font-size: .78rem;
+    background: rgba(255,255,255,.5); border: 1px solid rgba(255,255,255,.7);
+  }
+  .account small { display: block; color: var(--text-dim); font-size: .68rem; margin-top: .1rem; }
+
+  main { flex: 1; padding: 2rem 2.2rem; max-width: 1060px; }
+  .topbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.4rem; }
+  h1 { font-size: 1.45rem; font-weight: 700; letter-spacing: -.02em; }
+  .topbar .sub { color: var(--text-dim); font-size: .8rem; margin-top: .2rem; }
+  .btn {
+    border: 1px solid rgba(255,255,255,.7); color: var(--text);
+    background: var(--glass); border-radius: 99px; padding: .5rem 1.05rem;
+    font-size: .82rem; cursor: pointer;
+    backdrop-filter: blur(24px) saturate(1.6); -webkit-backdrop-filter: blur(24px) saturate(1.6);
+    box-shadow: 0 8px 20px rgba(31,45,90,.12), inset 0 1px 0 var(--glass-hi);
+  }
+  .btn.primary {
+    color: #fff; border: none;
+    background: linear-gradient(135deg, #5b7cff, #8a5cf0);
+    box-shadow: 0 10px 24px rgba(91,124,255,.35);
+  }
+  .actions { display: flex; gap: .6rem; }
+
+  .banner {
+    display: flex; gap: .8rem; align-items: center;
+    border-radius: 18px; padding: .95rem 1.15rem; margin-bottom: 1.2rem;
+    background: rgba(255,255,255,.5); border: 1px solid rgba(255,255,255,.7);
+    backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px);
+    box-shadow: var(--ink-shadow), inset 0 1px 0 rgba(255,255,255,.9);
+    font-size: .86rem;
+  }
+  .banner p { color: var(--text-dim); font-size: .76rem; margin-top: .12rem; line-height: 1.5; }
+  .badge {
+    margin-left: auto; white-space: nowrap; font-size: .72rem; font-weight: 600;
+    color: var(--warn); background: rgba(217,119,6,.1);
+    border: 1px solid rgba(217,119,6,.25); padding: .3rem .7rem; border-radius: 99px;
+  }
+
+  .cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1rem; margin-bottom: 1.2rem; }
+  .tile {
+    border-radius: 20px; padding: 1.1rem 1.2rem;
+    background: var(--glass); border: 1px solid var(--glass-border);
+    backdrop-filter: blur(30px) saturate(1.7); -webkit-backdrop-filter: blur(30px) saturate(1.7);
+    box-shadow: var(--ink-shadow), inset 0 1px 0 var(--glass-hi);
+  }
+  .tile .label { font-size: .72rem; color: var(--text-dim); }
+  .tile .value { font-size: 1.7rem; font-weight: 700; letter-spacing: -.02em; margin-top: .4rem; }
+  .tile .value small { font-size: .9rem; color: var(--text-dim); font-weight: 500; }
+  .tile .foot { font-size: .7rem; color: var(--text-dim); margin-top: .45rem; }
+
+  .row2 { display: grid; grid-template-columns: 1.6fr 1fr; gap: 1rem; }
+  .panel {
+    border-radius: 20px; padding: 1.15rem 1.25rem;
+    background: var(--glass); border: 1px solid var(--glass-border);
+    backdrop-filter: blur(30px) saturate(1.7); -webkit-backdrop-filter: blur(30px) saturate(1.7);
+    box-shadow: var(--ink-shadow), inset 0 1px 0 var(--glass-hi);
+  }
+  .panel h3 { font-size: .84rem; margin-bottom: .95rem; }
+  .bar-row { margin-bottom: .85rem; }
+  .bar-row .meta { display: flex; justify-content: space-between; font-size: .73rem; color: var(--text-dim); margin-bottom: .3rem; }
+  .bar-row .meta b { color: var(--text); }
+  .track { height: 8px; border-radius: 99px; background: rgba(28,34,51,.08); overflow: hidden; }
+  .fill { height: 100%; border-radius: 99px; }
+  .f1 { width: 62%; background: linear-gradient(90deg, #5b7cff, #8a5cf0); }
+  .f2 { width: 58%; background: linear-gradient(90deg, #0ea5a0, #0e9f6e); }
+  .f3 { width: 43%; background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+
+  table { width: 100%; border-collapse: collapse; font-size: .78rem; }
+  td { padding: .45rem .2rem; border-bottom: 1px solid rgba(28,34,51,.06); color: var(--text-dim); }
+  td:last-child { text-align: right; }
+  .st { font-size: .68rem; padding: .16rem .55rem; border-radius: 99px; font-weight: 600; }
+  .st.warn { color: var(--warn); background: rgba(217,119,6,.1); }
+  .st.ok { color: var(--ok); background: rgba(14,159,110,.1); }
+</style>
+</head>
+<body>
+  <aside class="rail">
+    <div class="rail-card">
+      <div class="brand"><div class="logo">☁︎</div><b>iCloudPD X</b></div>
+      <a class="nav-item active">◉ 仪表盘</a>
+      <a class="nav-item">🔑 iCloud 认证</a>
+      <a class="nav-item">⟳ 扫描历史</a>
+      <a class="nav-item">🖼 资源</a>
+      <a class="nav-item">⇣ 任务</a>
+      <a class="nav-item">⇄ 迁移</a>
+      <a class="nav-item">✓ 校验报告</a>
+      <div class="spacer"></div>
+      <div class="account">demo@icloud.com<small>已认证 · 会话正常</small></div>
+    </div>
+  </aside>
+
+  <main>
+    <div class="topbar">
+      <div>
+        <h1>仪表盘</h1>
+        <div class="sub">更新于刚刚 · 每日扫描 03:00 · 策略 policy-v1 / TRANSFER_VERIFIED</div>
+      </div>
+      <div class="actions">
+        <button class="btn">暂停同步</button>
+        <button class="btn">重新校验</button>
+        <button class="btn primary">立即扫描</button>
+      </div>
+    </div>
+
+    <div class="banner">
+      <div>
+        <b>备份结论：下载中</b>
+        <p>满足全部完整性条件后才会报告「已验证备份」——含范围、时间点与校验等级。绝不显示无条件的 100%。</p>
+      </div>
+      <span class="badge">待确认扫描</span>
+    </div>
+
+    <div class="cards">
+      <div class="tile">
+        <div class="label">Asset 完整率</div>
+        <div class="value">61.8<small>%</small></div>
+        <div class="foot">分母 89 · 55 个达标</div>
+      </div>
+      <div class="tile">
+        <div class="label">Resource 完整率</div>
+        <div class="value">58.2<small>%</small></div>
+        <div class="foot">分母 103 · 60 个达标</div>
+      </div>
+      <div class="tile">
+        <div class="label">字节进度</div>
+        <div class="value">4.2<small> GiB</small></div>
+        <div class="foot">2 项大小未知，不计入</div>
+      </div>
+      <div class="tile">
+        <div class="label">下载速度</div>
+        <div class="value">12.4<small> MB/s</small></div>
+        <div class="foot">队列 38 · 重试 4 · 失败 1</div>
+      </div>
+    </div>
+
+    <div class="row2">
+      <div class="panel">
+        <h3>完整性进度</h3>
+        <div class="bar-row">
+          <div class="meta"><span>Asset</span><b>55 / 89</b></div>
+          <div class="track"><div class="fill f1"></div></div>
+        </div>
+        <div class="bar-row">
+          <div class="meta"><span>Resource</span><b>60 / 103</b></div>
+          <div class="track"><div class="fill f2"></div></div>
+        </div>
+        <div class="bar-row">
+          <div class="meta"><span>字节（已知大小）</span><b>4.2 / 9.8 GiB</b></div>
+          <div class="track"><div class="fill f3"></div></div>
+        </div>
+      </div>
+      <div class="panel">
+        <h3>最近活动</h3>
+        <table>
+          <tr><td>IMG_4021.HEIC 下载完成</td><td><span class="st ok">VERIFIED</span></td></tr>
+          <tr><td>VID_0193.MOV 下载中</td><td><span class="st warn">42%</span></td></tr>
+          <tr><td>IMG_0877.HEIC 重试等待</td><td><span class="st warn">退避 12m</span></td></tr>
+          <tr><td>IMG_0402.HEIC 校验通过</td><td><span class="st ok">VERIFIED</span></td></tr>
+          <tr><td>扫描 #14 完成 · 89 资产</td><td><span class="st ok">COMPLETE</span></td></tr>
+        </table>
+      </div>
+    </div>
+  </main>
+</body>
+</html>
