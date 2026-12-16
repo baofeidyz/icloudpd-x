@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from backend.app.domain.dtos import (
     DownloadInstruction,
@@ -91,4 +91,61 @@ class ICloudAdapter(Protocol):
     ) -> DownloadOutcome:
         """流式下载：每收到一块调用 write_chunk(bytes)。
         Adapter 只负责传输与证据收集，完整性判定由 Verifier 完成。"""
+        ...
+
+    # ---------- 以下为真实适配器完整公开面（架构还债 5.3：fake/real 漂移防线） ----------
+    # 声明在此使 runtime_checkable isinstance 对 fake 成为真实类型检查：
+    # fake 缺任何成员即漂移暴露（tests/unit/test_fake_adapter.py 守护）。
+
+    def store_password(self, password: str) -> None:
+        """写入 Apple ID 密码（真实实现落加密库；fake 只标记不持久化）。"""
+        ...
+
+    def start(self) -> None:
+        """显式启动后台生命周期（会话恢复）。幂等；构造不得有登录副作用。"""
+        ...
+
+    def auth_next(self) -> str:
+        """WebUI 引导信号：connecting / mfa_required / mfa_sms_available /
+        2sa_required / authenticated / login_failed / not_configured。"""
+        ...
+
+    def login_error(self) -> str | None:
+        """最近一次登录失败的详情（已脱敏）；无失败为 None。"""
+        ...
+
+    def login_error_code(self) -> str | None:
+        """最近一次登录失败的稳定错误码（供前端 i18n）；无失败为 None。"""
+        ...
+
+    def list_scope_options(self) -> list[dict]:
+        """备份范围菜单（route/label/scope/supported[...]）。"""
+        ...
+
+    def list_trusted_phone_numbers(self) -> list[dict[str, Any]]:
+        """可信号码列表（SMS 2FA 目标），元素含 id 与 obfuscated_number。"""
+        ...
+
+    def send_sms_code(self, device_id: int) -> bool:
+        """请求 Apple 向指定可信号码发送验证码。"""
+        ...
+
+    def submit_sms_code(self, device_id: int, code: str) -> str:
+        """提交短信验证码；成功 → AUTHENTICATED，被拒抛 AuthRequiredError。"""
+        ...
+
+    def list_2sa_devices(self) -> list[dict[str, Any]]:
+        """旧版两步验证（2SA）的可信设备列表。"""
+        ...
+
+    def send_2sa_code(self, device: dict[str, Any]) -> bool:
+        """向 2SA 可信设备发送验证码。"""
+        ...
+
+    def submit_2sa(self, device: dict[str, Any], code: str) -> str:
+        """提交 2SA 验证码；成功 → AUTHENTICATED，被拒抛 AuthRequiredError。"""
+        ...
+
+    def refresh_download_url(self, resource_key: str, version_key: str) -> str | None:
+        """过期 URL 重解析；无法解析返回 None（调用方走既有重试路径）。"""
         ...

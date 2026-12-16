@@ -357,3 +357,133 @@ def test_admin_change_password_requires_auth(client):
         json={"old_password": "a", "new_password": "b"},
     )
     assert r.status_code == 401
+
+
+# ---------- 统一错误信封（change: security-contract-fixes #8） ----------
+
+def test_validation_error_returns_envelope(client):
+    """422 请求体校验错误走统一信封（此前是 FastAPI 默认 {"detail": [...]}）。"""
+    c, _ = client
+    r = c.post("/api/v1/auth/login", json={"code": "123456"})  # 缺 password
+    assert r.status_code == 422
+    body = r.json()
+    assert set(body) == {"error"}
+    err = body["error"]
+    assert err["code"] == "VALIDATION"
+    assert err["message"]
+    assert err["request_id"]
+    assert r.headers.get("X-Request-Id") == err["request_id"]
+
+
+def test_unknown_api_path_returns_envelope_404(client):
+    c, _ = client
+    r = c.get("/api/v1/does-not-exist")
+    assert r.status_code == 404
+    err = r.json()["error"]
+    assert err["code"] == "NOT_FOUND"
+    assert err["request_id"]
+
+
+# ---------- fs 目录白名单（change: security-contract-fixes #9） ----------
+
+def test_fs_browse_rejects_outside_roots(client):
+    c, container = client
+    headers = login(c)
+    r = c.get("/api/v1/fs/browse", params={"path": "/etc"}, headers=headers)
+    assert r.status_code == 403
+    assert r.json()["error"]["code"] == "FORBIDDEN"
+
+
+def test_fs_browse_within_storage_root(client):
+    from pathlib import Path
+
+    c, container = client
+    headers = login(c)
+    photos = Path(container.storage_root_path)
+    (photos / "sub").mkdir()
+    r = c.get("/api/v1/fs/browse", headers=headers)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["path"] == str(photos)
+    assert body["parent"] is None  # 根的父目录不提供（不越界）
+    assert [e["name"] for e in body["entries"]] == ["sub"]
+
+    r = c.get("/api/v1/fs/browse", params={"path": f"{photos}/sub"}, headers=headers)
+    assert r.json()["parent"] == str(photos)  # 子目录可向上回到根内
+
+
+def test_fs_rename_rejects_outside_roots(client, tmp_path):
+    c, container = client
+    headers = login(c)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    r = c.put(
+        "/api/v1/fs/rename",
+        json={"path": str(outside), "name": "renamed"},
+        headers=headers,
+    )
+    assert r.status_code == 403
+
+
+def test_fs_mkdir_rename_within_root_ok(client):
+    c, container = client
+    headers = login(c)
+    photos = container.storage_root_path
+    r = c.post("/api/v1/fs/mkdir", json={"path": photos, "name": "newdir"}, headers=headers)
+    assert r.status_code == 200
+    r = c.put(
+        "/api/v1/fs/rename",
+        json={"path": f"{photos}/newdir", "name": "renamed"},
+        headers=headers,
+    )
+    assert r.status_code == 200
+    assert r.json()["path"] == f"{photos}/renamed"
+
+
+def test_fs_browse_allows_authorized_migration_legacy_root(client, tmp_path):
+    """迁移预览授权的 legacy root 进入白名单（迁移页目录选择需要）。"""
+    c, container = client
+    headers = login(c)
+    legacy = tmp_path / "legacy-photos"
+    (legacy / "2010").mkdir(parents=True)
+    r = c.post("/api/v1/migrations/preview", json={"path": str(legacy)}, headers=headers)
+    assert r.status_code == 202
+    migration_id = r.json()["migration_id"]
+    r = c.get("/api/v1/fs/browse", params={"path": str(legacy)}, headers=headers)
+    assert r.status_code == 200
+    assert [e["name"] for e in r.json()["entries"]] == ["2010"]
+    # 未授权的其他目录仍被拒
+    r = c.get("/api/v1/fs/browse", params={"path": str(tmp_path)}, headers=headers)
+    assert r.status_code == 403
+    _ = migration_id
+
+
+# ---------- 公开密钥接口同一实例语义（change: security-contract-fixes #7） ----------
+
+def test_telegram_control_shares_secret_store_instance(tmp_path):
+    """行为级断言：控制面 store 与 sessions 是同一 SecretStore 实例。
+
+    不同实例只在 init 时读盘、各持内存快照——若非同一实例，setup 写入的
+    admin_password_hash 不会出现在 telegram 侧 store 的内存条目里。
+    """
+    from backend.app.api.app import create_app
+    from backend.app.persistence.models import Setting  # noqa: F401 —— 确保表创建
+    from backend.app.service import ServiceContainer
+
+    config_dir = tmp_path / "config"
+    container = ServiceContainer(
+        db_url=f"sqlite+pysqlite:///{tmp_path/'shares.db'}",
+        adapter=FakeAdapter([]),
+        storage_root_path=str(tmp_path / "photos"),
+    )
+    container.bootstrap_account()
+    app = create_app(container, config_dir=str(config_dir))
+    tg = app.state.telegram
+    assert tg._store is not None
+
+    with TestClient(app) as c:
+        r = c.post("/api/v1/auth/setup", json={"password": "correct horse"})
+        assert r.status_code == 200
+
+    # telegram 侧同实例立即可见 sessions 刚写入的哈希（内存条目共享）
+    assert tg._store.get("admin_password_hash") is not None

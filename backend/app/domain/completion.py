@@ -1,4 +1,9 @@
-"""备份完成判定引擎（spec §11 —— 核心承诺）。
+"""备份完成判定引擎（spec §11 —— 核心承诺）—— 纯判定层。
+
+本模块不含任何框架依赖（无 SQLAlchemy / ORM models）：查询由
+`persistence/repos.load_completion_inputs` 完成（返回 `CompletionInputs`
+纯数据），编排由 `domain/completion_evaluator.CompletionEvaluator` 承担。
+结构测试守护本模块的 import 集合（断言零持久化框架符号）。
 
 complete 公式（全部条件与）：
   coverage==COMPLETE_OBSERVED and validation_passed and confirmation_scan_matches
@@ -20,23 +25,45 @@ import json
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session, sessionmaker
-
 from backend.app.domain.enums import (
     CoverageState,
     ScanState,
     SyncTaskState,
     VerifyLevel,
 )
-from backend.app.domain.state_machines import ACTIVE_TASK_STATES, TERMINAL_TASK_STATES
-from backend.app.persistence.models import (
-    CloudAsset,
-    LocalFile,
-    ScanAssetResource,
-    ScanRun,
-    SyncTask,
-)
+
+
+@dataclass
+class CompletionInputs:
+    """一次完成判定所需的全部查询产物（纯数据，由查询层组装）。
+
+    元组字段保持与 SQL 行序一致，避免查询层与判定层之间的二次映射。
+    """
+
+    scan_found: bool
+    # 扫描事实
+    scan_state: str = ""
+    coverage_state: str | None = None
+    terminal_observed: bool | None = None
+    scan_error_code: str | None = None
+    observed_unique_count: int | None = None
+    scan_finished_at: datetime | None = None
+    manifest_digest: str | None = None
+    # 确认扫描（None = 尚无确认扫描；bool = 比对结果）
+    confirmation_matches: bool | None = None
+    # 目标集 (asset_id, resource_id, required)
+    sar_rows: list[tuple[int, int, bool]] = field(default_factory=list)
+    # 必需资产的期望组件 (asset_id, external_asset_id, expected_roles_json)
+    asset_rows: list[tuple[int, str, str | None]] = field(default_factory=list)
+    # 角色映射 (resource_id, role)
+    role_rows: list[tuple[int, str]] = field(default_factory=list)
+    # 本地文件 (resource_id, verify_level, state)
+    local_rows: list[tuple[int, str, str]] = field(default_factory=list)
+    # 字节进度（join 目标集批量查询）
+    expected_sizes: dict[int, int | None] = field(default_factory=dict)
+    local_bytes: dict[int, int] = field(default_factory=dict)
+    # 任务面 (state, count)
+    task_state_counts: list[tuple[str, int]] = field(default_factory=list)
 
 
 @dataclass
@@ -121,286 +148,192 @@ class CompletionEvaluation:
         }
 
 
-class CompletionEvaluator:
-    def __init__(
-        self,
-        session_factory: sessionmaker[Session],
-        min_verify_level: VerifyLevel = VerifyLevel.TRANSFER_VERIFIED,
-    ) -> None:
-        self.session_factory = session_factory
-        self.min_level = min_verify_level
-
-    def evaluate(
-        self,
-        scan_run_id: int | None,
-        *,
-        confirmation_run_id: int | None = None,
-    ) -> CompletionEvaluation:
-        ev = CompletionEvaluation(
-            complete=False,
-            state_label="覆盖不确定",
-            scan_run_id=scan_run_id,
-            coverage=None,
-            scan_finished_at=None,
-            min_verify_level=self.min_level.value,
-        )
-        if scan_run_id is None:
-            # 从未发起扫描：诚实标注"未开始"，不得谎称"扫描中"（spec §11 诚实原则）
-            ev.state_label = "未开始"
-            return ev
-
-        with self.session_factory() as session:
-            run = session.get(ScanRun, scan_run_id)
-            if run is None:
-                ev.state_label = "覆盖不确定"
-                ev.problems.append("scan run not found")
-                return ev
-
-            ev.coverage = run.coverage_state
-            ev.scan_finished_at = run.finished_at
-            ev.coverage_ok = (
-                run.state == ScanState.COMPLETE.value
-                and run.coverage_state == CoverageState.COMPLETE_OBSERVED.value
-                and run.terminal_observed is True
-            )
-            ev.validation_passed = run.error_code is None
-            ev.empty_library = (run.observed_unique_count or 0) == 0 and ev.coverage_ok
-
-            # 确认扫描：两次成功扫描 manifest 一致才允许 COMPLETE（T11）
-            if confirmation_run_id is None:
-                ev.confirmation_scan_matches = None
-            else:
-                conf = session.get(ScanRun, confirmation_run_id)
-                ev.confirmation_scan_matches = bool(
-                    conf
-                    and conf.state == ScanState.COMPLETE.value
-                    and conf.manifest_digest
-                    and conf.manifest_digest == run.manifest_digest
-                )
-
-            self._evaluate_target_set(session, run, ev)
-            self._evaluate_tasks(session, ev)
-
-        # 观察到资产但零必需资源：分母为 0 ≠ 备份完成（组件未纳管即宣称完成是撒谎）
-        ev.zero_required_tracked = ev.asset_denominator == 0 and not ev.empty_library
-        if ev.zero_required_tracked:
-            ev.problems.append(
-                "scan observed assets but tracked zero required resources "
-                "(component parse produced nothing usable)"
-            )
-        self._decide_label(ev)
-        ev.complete = bool(
-            ev.coverage_ok
-            and ev.validation_passed
-            and ev.confirmation_scan_matches is True
-            and not ev.empty_library
-            and not ev.zero_required_tracked
-            and ev.missing_components == 0
-            and ev.missing_assets == 0
-            and ev.missing_resources == 0
-            and ev.unresolved_tasks == 0
-            and ev.failed_tasks == 0
-            and ev.corrupted_resources == 0
-            and ev.insufficiently_verified_resources == 0
-        )
-        if ev.complete:
-            ev.state_label = f"已验证备份（范围：当前清单；时间点：{ev.scan_finished_at}；校验等级：{self.min_level.value}）"
+def evaluate_completion(
+    inputs: CompletionInputs,
+    *,
+    scan_run_id: int,
+    min_level: VerifyLevel,
+) -> CompletionEvaluation:
+    """纯判定：查询产物 → 完成判定结果（无 IO、无框架）。"""
+    ev = CompletionEvaluation(
+        complete=False,
+        state_label="覆盖不确定",
+        scan_run_id=scan_run_id,
+        coverage=inputs.coverage_state,
+        scan_finished_at=inputs.scan_finished_at,
+        min_verify_level=min_level.value,
+    )
+    if not inputs.scan_found:
+        ev.problems.append("scan run not found")
         return ev
 
-    # ---------- 目标资源集合 ----------
+    ev.coverage_ok = (
+        inputs.scan_state == ScanState.COMPLETE.value
+        and inputs.coverage_state == CoverageState.COMPLETE_OBSERVED.value
+        and inputs.terminal_observed is True
+    )
+    ev.validation_passed = inputs.scan_error_code is None
+    ev.empty_library = (inputs.observed_unique_count or 0) == 0 and ev.coverage_ok
+    ev.confirmation_scan_matches = inputs.confirmation_matches
 
-    def _evaluate_target_set(self, session: Session, run: ScanRun, ev: CompletionEvaluation) -> None:
-        rows = session.execute(
-            select(
-                ScanAssetResource.asset_id,
-                ScanAssetResource.resource_id,
-                ScanAssetResource.required,
-            ).where(ScanAssetResource.scan_id == run.id)
-        ).all()
-        required_by_asset: dict[int, set[int]] = {}
-        required_resource_ids: set[int] = set()
-        for asset_id, resource_id, required in rows:
-            if required:
-                required_by_asset.setdefault(asset_id, set()).add(resource_id)
-                required_resource_ids.add(resource_id)
+    _evaluate_target_set(inputs, ev, min_level)
+    _evaluate_tasks(inputs, ev)
 
-        ev.resource_denominator = len(required_resource_ids)
-        ev.asset_denominator = len(
-            set(a for a, _, req in rows if req)
+    # 观察到资产但零必需资源：分母为 0 ≠ 备份完成（组件未纳管即宣称完成是撒谎）
+    ev.zero_required_tracked = ev.asset_denominator == 0 and not ev.empty_library
+    if ev.zero_required_tracked:
+        ev.problems.append(
+            "scan observed assets but tracked zero required resources "
+            "(component parse produced nothing usable)"
         )
+    _decide_label(ev)
+    ev.complete = bool(
+        ev.coverage_ok
+        and ev.validation_passed
+        and ev.confirmation_scan_matches is True
+        and not ev.empty_library
+        and not ev.zero_required_tracked
+        and ev.missing_components == 0
+        and ev.missing_assets == 0
+        and ev.missing_resources == 0
+        and ev.unresolved_tasks == 0
+        and ev.failed_tasks == 0
+        and ev.corrupted_resources == 0
+        and ev.insufficiently_verified_resources == 0
+    )
+    if ev.complete:
+        ev.state_label = f"已验证备份（范围：当前清单；时间点：{ev.scan_finished_at}；校验等级：{min_level.value}）"
+    return ev
 
-        if not required_resource_ids:
-            return
 
-        # 期望组件缺失（T04）：上游声明 Live Photo 期望两个组件但只枚举到一个
-        asset_rows = session.execute(
-            select(CloudAsset.id, CloudAsset.external_asset_id, CloudAsset.expected_roles_json).where(
-                CloudAsset.id.in_(set(a for a, _, req in rows if req))
+# ---------- 目标资源集合（纯计算） ----------
+
+
+def _evaluate_target_set(
+    inputs: CompletionInputs, ev: CompletionEvaluation, min_level: VerifyLevel
+) -> None:
+    required_by_asset: dict[int, set[int]] = {}
+    required_resource_ids: set[int] = set()
+    for asset_id, resource_id, required in inputs.sar_rows:
+        if required:
+            required_by_asset.setdefault(asset_id, set()).add(resource_id)
+            required_resource_ids.add(resource_id)
+
+    ev.resource_denominator = len(required_resource_ids)
+    ev.asset_denominator = len({a for a, _rid, req in inputs.sar_rows if req})
+
+    if not required_resource_ids:
+        return
+
+    # 期望组件缺失（T04）：上游声明 Live Photo 期望两个组件但只枚举到一个
+    rid_to_role = dict(inputs.role_rows)
+    for asset_id, external_id, expected_json in inputs.asset_rows:
+        expected = set(json.loads(expected_json)) if expected_json else set()
+        if not expected:
+            continue
+        have = {rid_to_role.get(rid) for rid in required_by_asset.get(asset_id, set())}
+        missing = expected - {r for r in have if r}
+        if missing:
+            ev.missing_components += 1
+            ev.missing_assets += 1
+            ev.problems.append(
+                f"asset {external_id} missing expected components: {sorted(missing)}"
             )
-        ).all()
-        rid_to_role = self._role_map(session, [rid for _, rid, _req in rows])
 
-        for asset_id, external_id, expected_json in asset_rows:
-            expected = set(json.loads(expected_json)) if expected_json else set()
-            if not expected:
-                continue
-            have = {rid_to_role.get(rid) for rid in required_by_asset.get(asset_id, set())}
-            missing = expected - {r for r in have if r}
-            if missing:
-                ev.missing_components += 1
-                ev.missing_assets += 1
-                ev.problems.append(
-                    f"asset {external_id} missing expected components: {sorted(missing)}"
-                )
+    # 本地校验状态
+    best: dict[int, int] = {}
+    has_active_file: set[int] = set()
+    for rid, level, state in inputs.local_rows:
+        if state != "ACTIVE":
+            continue
+        has_active_file.add(rid)
+        strength = VerifyLevel.strength(VerifyLevel(level))
+        if rid not in best or strength > best[rid]:
+            best[rid] = strength
 
-        # 本地校验状态
-        local_rows = session.execute(
-            select(LocalFile.resource_id, LocalFile.verify_level, LocalFile.state).where(
-                LocalFile.resource_id.in_(required_resource_ids)
-            )
-        ).all()
-        best: dict[int, int] = {}
-        has_active_file: set[int] = set()
-        for rid, level, state in local_rows:
-            if state != "ACTIVE":
-                continue
-            has_active_file.add(rid)
-            strength = VerifyLevel.strength(VerifyLevel(level))
-            if rid not in best or strength > best[rid]:
-                best[rid] = strength
+    corrupt_ids = {
+        rid for rid, level, state in inputs.local_rows
+        if level == VerifyLevel.CORRUPT.value and state == "ACTIVE"
+    }
+    ev.corrupted_resources = len(corrupt_ids)
 
-        corrupt_ids = {
-            rid for rid, level, state in local_rows
-            if level == VerifyLevel.CORRUPT.value and state == "ACTIVE"
-        }
-        ev.corrupted_resources = len(corrupt_ids)
+    min_strength = VerifyLevel.strength(min_level)
+    for rid in required_resource_ids:
+        expected = inputs.expected_sizes.get(rid)
+        if expected is not None:
+            ev.byte_known_resources += 1
+            ev.byte_expected_bytes += expected
+            downloaded = inputs.local_bytes.get(rid, 0)
+            ev.byte_progress_bytes += min(downloaded, expected)
+        else:
+            # 大小未知：只计数，绝不冒充可估算进度（spec §11）
+            ev.byte_unknown_resources += 1
 
-        # 字节进度：两条批量查询取齐全部必需资源（逐资源查询会随图库规模线性退化）
-        expected_sizes = self._expected_sizes(session, run)
-        local_bytes = self._local_bytes_by_resource(session, run)
+        if rid in corrupt_ids:
+            ev.insufficiently_verified_resources += 1
+            continue
+        strength = best.get(rid, -1)
+        if strength >= min_strength:
+            ev.resource_complete += 1
+        elif rid in has_active_file:
+            # 有文件但校验不足（如仅 SIZE_MATCH）→ 不得视为已验证
+            ev.insufficiently_verified_resources += 1
+        else:
+            ev.missing_resources += 1
 
-        min_strength = VerifyLevel.strength(self.min_level)
-        for rid in required_resource_ids:
-            expected = expected_sizes.get(rid)
-            if expected is not None:
-                ev.byte_known_resources += 1
-                ev.byte_expected_bytes += expected
-                downloaded = local_bytes.get(rid, 0)
-                ev.byte_progress_bytes += min(downloaded, expected)
-            else:
-                # 大小未知：只计数，绝不冒充可估算进度（spec §11）
-                ev.byte_unknown_resources += 1
+    # Asset 完整率：所有必需资源达标才算完整（T04 由 missing_components 单独拦截）
+    complete_assets = 0
+    for req_ids in required_by_asset.values():
+        if req_ids and all(
+            best.get(rid, -1) >= min_strength for rid in req_ids
+        ) and not (req_ids & corrupt_ids):
+            complete_assets += 1
+    ev.asset_complete = complete_assets
 
-            if rid in corrupt_ids:
-                ev.insufficiently_verified_resources += 1
-                continue
-            strength = best.get(rid, -1)
-            if strength >= min_strength:
-                ev.resource_complete += 1
-            elif rid in has_active_file:
-                # 有文件但校验不足（如仅 SIZE_MATCH）→ 不得视为已验证
-                ev.insufficiently_verified_resources += 1
-            else:
-                ev.missing_resources += 1
 
-        # Asset 完整率：所有必需资源达标才算完整（T04 由 missing_components 单独拦截）
-        complete_assets = 0
-        for req_ids in required_by_asset.values():
-            if req_ids and all(
-                best.get(rid, -1) >= min_strength for rid in req_ids
-            ) and not (req_ids & corrupt_ids):
-                complete_assets += 1
-        ev.asset_complete = complete_assets
+# ---------- 任务面（纯计算） ----------
 
-    def _role_map(self, session: Session, resource_ids: list[int]) -> dict[int, str]:
-        from backend.app.persistence.models import CloudResource
 
-        if not resource_ids:
-            return {}
-        rows = session.execute(
-            select(CloudResource.id, CloudResource.role).where(CloudResource.id.in_(resource_ids))
-        ).all()
-        return dict(rows)
+def _evaluate_tasks(inputs: CompletionInputs, ev: CompletionEvaluation) -> None:
+    # 与查询层口径一致：任务面仅统计必需目标集（无必需资源 → 不计任务）
+    if not any(req for _a, _r, req in inputs.sar_rows):
+        return
+    for state, count in inputs.task_state_counts:
+        if state in (SyncTaskState.PENDING.value, SyncTaskState.DOWNLOADING.value, SyncTaskState.VERIFYING.value):
+            ev.unresolved_tasks += count
+        elif state == SyncTaskState.RETRY_WAIT.value:
+            ev.waiting_retry += count
+            ev.unresolved_tasks += count
+        elif state == SyncTaskState.AUTH_REQUIRED.value:
+            ev.waiting_auth = True
+            ev.unresolved_tasks += count
+        elif state == SyncTaskState.FAILED.value:
+            ev.failed_tasks += count
 
-    # 以下两个批量查询经 scan_asset_resource 关联而非 IN 列表：
-    # 不受 SQLite 绑定参数上限约束，图库再大也是常量次查询。
-    def _expected_sizes(self, session: Session, run: ScanRun) -> dict[int, int | None]:
-        from backend.app.persistence.models import CloudResource
 
-        rows = session.execute(
-            select(CloudResource.id, CloudResource.expected_size)
-            .join(ScanAssetResource, ScanAssetResource.resource_id == CloudResource.id)
-            .where(ScanAssetResource.scan_id == run.id, ScanAssetResource.required.is_(True))
-        ).all()
-        return dict(rows)
+# ---------- 状态标签（纯计算） ----------
 
-    def _local_bytes_by_resource(self, session: Session, run: ScanRun) -> dict[int, int]:
-        rows = session.execute(
-            select(LocalFile.resource_id, func.sum(LocalFile.size_bytes))
-            .join(ScanAssetResource, ScanAssetResource.resource_id == LocalFile.resource_id)
-            .where(
-                ScanAssetResource.scan_id == run.id,
-                ScanAssetResource.required.is_(True),
-                LocalFile.state == "ACTIVE",
-            )
-            .group_by(LocalFile.resource_id)
-        ).all()
-        return {rid: int(total or 0) for rid, total in rows}
 
-    # ---------- 任务面 ----------
-
-    def _evaluate_tasks(self, session: Session, ev: CompletionEvaluation) -> None:
-        target_ids = self._target_resource_ids(session, ev.scan_run_id)
-        if not target_ids:
-            return
-        rows = session.execute(
-            select(SyncTask.state, func.count()).where(
-                SyncTask.resource_id.in_(target_ids)
-            ).group_by(SyncTask.state)
-        ).all()
-        for state, count in rows:
-            if state in (SyncTaskState.PENDING.value, SyncTaskState.DOWNLOADING.value, SyncTaskState.VERIFYING.value):
-                ev.unresolved_tasks += count
-            elif state == SyncTaskState.RETRY_WAIT.value:
-                ev.waiting_retry += count
-                ev.unresolved_tasks += count
-            elif state == SyncTaskState.AUTH_REQUIRED.value:
-                ev.waiting_auth = True
-                ev.unresolved_tasks += count
-            elif state == SyncTaskState.FAILED.value:
-                ev.failed_tasks += count
-        _ = TERMINAL_TASK_STATES, ACTIVE_TASK_STATES
-
-    def _target_resource_ids(self, session: Session, scan_run_id: int) -> set[int]:
-        return set(
-            session.scalars(
-                select(ScanAssetResource.resource_id).where(
-                    ScanAssetResource.scan_id == scan_run_id,
-                    ScanAssetResource.required.is_(True),
-                )
-            ).all()
-        )
-
-    # ---------- 状态标签 ----------
-
-    def _decide_label(self, ev: CompletionEvaluation) -> None:
-        if ev.waiting_auth:
-            ev.state_label = "等待认证"
-        elif ev.failed_tasks > 0:
-            ev.state_label = "存在失败"
-        elif ev.unresolved_tasks > 0:
-            ev.state_label = "下载中"
-        elif ev.waiting_retry > 0:
-            ev.state_label = "等待重试"
-        elif ev.coverage_ok and ev.confirmation_scan_matches is None and (
-            ev.missing_resources == 0 and ev.unresolved_tasks == 0
-        ):
-            ev.state_label = "待确认扫描"
-        elif ev.coverage_ok and not ev.validation_passed:
-            ev.state_label = "覆盖不确定"
-        elif not ev.coverage_ok and ev.coverage in (None, CoverageState.UNKNOWN.value):
-            ev.state_label = "覆盖不确定"
-        elif ev.empty_library:
-            ev.state_label = "空图库"
-        elif ev.zero_required_tracked:
-            ev.state_label = "覆盖不确定"
+def _decide_label(ev: CompletionEvaluation) -> None:
+    if ev.waiting_auth:
+        ev.state_label = "等待认证"
+    elif ev.failed_tasks > 0:
+        ev.state_label = "存在失败"
+    elif ev.unresolved_tasks > 0 and ev.waiting_retry == ev.unresolved_tasks:
+        # RETRY_WAIT 已计入 unresolved_tasks：仅当 unresolved 全部为退避等待
+        # 时标「等待重试」（旧顺序把该分支排在 unresolved 之后，永不可达）
+        ev.state_label = "等待重试"
+    elif ev.unresolved_tasks > 0:
+        ev.state_label = "下载中"
+    elif ev.coverage_ok and ev.confirmation_scan_matches is None and (
+        ev.missing_resources == 0 and ev.unresolved_tasks == 0
+    ):
+        ev.state_label = "待确认扫描"
+    elif ev.coverage_ok and not ev.validation_passed:
+        ev.state_label = "覆盖不确定"
+    elif not ev.coverage_ok and ev.coverage in (None, CoverageState.UNKNOWN.value):
+        ev.state_label = "覆盖不确定"
+    elif ev.empty_library:
+        ev.state_label = "空图库"
+    elif ev.zero_required_tracked:
+        ev.state_label = "覆盖不确定"

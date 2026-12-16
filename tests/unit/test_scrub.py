@@ -117,3 +117,36 @@ def test_mtime_change_with_same_content_ok(env):
         lf = s.get(LocalFile, 1)
         assert lf.state == LocalFileState.ACTIVE.value
         assert lf.verified_at is not None
+
+
+def test_rotation_covers_all_files_within_ceiling_runs(env):
+    """审计 #8：LIMIT 固定队头会让尾部文件永不被校验（快筛命中不更新
+    verified_at，队头名额被永久占用）。keyset 轮转保证 ceil(N/limit)+1 轮内
+    全部 ACTIVE 文件都被检查（以全量哈希 ok 的 verified_at 落值为准）。"""
+    from sqlalchemy import select
+
+    total = 6
+    for i in range(total):
+        env["add_local"](f"rot{i}.jpg", CONTENT, with_mtime=False)  # mtime 未记录 → 全量哈希
+    svc = ScrubService(env["session_factory"], TaskQueue(env["session_factory"]), batch_limit=2)
+
+    for _ in range(total // 2 + 2):
+        svc.run()
+        with Session(env["engine"]) as s:
+            checked = set(
+                s.scalars(select(LocalFile.id).where(LocalFile.verified_at.is_not(None))).all()
+            )
+            if checked == set(range(1, total + 1)):
+                break
+    assert checked == set(range(1, total + 1))
+
+
+def test_rotation_wraps_around_when_anchor_is_at_tail(env):
+    """锚点之后无剩余 → 回绕队头，scrub 不停摆（每轮仍有 checked>0）。"""
+    total = 3
+    for i in range(total):
+        env["add_local"](f"wrap{i}.jpg", CONTENT, with_mtime=False)
+    svc = ScrubService(env["session_factory"], TaskQueue(env["session_factory"]), batch_limit=2)
+    checked_counts = [svc.run().checked for _ in range(6)]
+    assert all(c > 0 for c in checked_counts)
+    assert sum(checked_counts) >= total

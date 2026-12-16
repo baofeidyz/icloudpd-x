@@ -1,0 +1,180 @@
+"""同步编排域：显式同步触发、worker 线程池生命周期、启动恢复、scrub。"""
+
+from __future__ import annotations
+
+import logging
+import os
+import random
+import threading
+import time
+
+from sqlalchemy import select
+
+from backend.app.downloads.downloader import recover_orphans
+from backend.app.persistence.models import ScanRun, StorageRoot
+from backend.app.service.runtime import AccountRuntime
+
+logger = logging.getLogger(__name__)
+
+
+class SyncingMixin:
+    """同步编排：start_sync / worker 生命周期 / recover / trigger_scrub。"""
+
+    def start_sync(self, account_id: int | None = None) -> dict[str, int]:
+        """手动同步：以各库最近一次成功扫描为输入，生成确定性差异计划并入队（幂等）。
+
+        与扫描彻底解耦：扫描只产出不可变清单；下载必须显式触发本方法。
+        account_id=None → 对全部已装配账号逐库同步（与 start_scan 同一选库语义）。
+        返回 {account_id:library: scan_run_id}；无成功扫描记 -1，扫描未完成记 -2。
+        """
+        targets: list[AccountRuntime]
+        if account_id is not None:
+            runtime = self.account_runtimes.get(account_id)
+            targets = [runtime] if runtime else []
+        else:
+            targets = [self.account_runtimes[a] for a in self.account_order]
+        results: dict[str, int] = {}
+        for runtime in targets:
+            for target in self.selected_scopes(runtime.account_id):
+                key = f"{runtime.account_id}:{target.external_library_id}"
+                pointers = runtime.run_pointers(target.external_library_id)
+                run_id = pointers["last_scan_run_id"]
+                if run_id is None:
+                    results[key] = -1  # 该库从未成功扫描过，无可同步清单
+                    continue
+                try:
+                    self.reconciler.build_plan(run_id)  # 内部拒绝非 COMPLETE 扫描（ValueError）
+                except ValueError:
+                    results[key] = -2
+                    continue
+                with self.session_factory() as session:
+
+                    run = session.get(ScanRun, run_id)
+                    self.hub.publish("plan", {
+                        "account_id": runtime.account_id,
+                        "library": target.external_library_id,
+                        "scan_run_id": run_id,
+                        "state": run.state if run is not None else None,
+                    })
+                results[key] = run_id
+        return results
+
+
+    # ---------- 同步编排 ----------
+
+    def run_reconciliation(self, scan_run_id: int | None = None):
+        target = scan_run_id or self.last_scan_run_id
+        if target is None:
+            raise ValueError("no successful scan available")
+        return self.reconciler.build_plan(target)
+
+    def start_workers(self, worker_count: int = 1) -> None:
+        # 批次节流：每 worker 连续处理一个批次（默认 50–100 条，随机）后，
+        # 随机休息 3–60 秒再继续下一批，避免长时间不间断请求（对 Apple 限速友好）。
+        # 可用环境变量覆盖；测试与小数据量不受影响（不足一批不触发暂停）。
+        batch_min = max(1, int(os.environ.get("DOWNLOAD_BATCH_MIN", "50")))
+        batch_max = max(batch_min, int(os.environ.get("DOWNLOAD_BATCH_MAX", "100")))
+        pause_min = max(0.0, float(os.environ.get("DOWNLOAD_PAUSE_MIN_S", "3")))
+        pause_max = max(pause_min, float(os.environ.get("DOWNLOAD_PAUSE_MAX_S", "60")))
+
+        def _loop(worker_idx: int) -> None:
+            batch_limit = random.randint(batch_min, batch_max)
+            entry = {"processed": 0, "limit": batch_limit, "pause_until": None}
+            with self._pacing_lock:
+                if worker_idx < len(self._pacing_states):
+                    self._pacing_states[worker_idx] = entry
+                else:
+                    self._pacing_states.append(entry)
+            while not self.worker.stop_event.is_set():
+                if self.sync_control.is_paused():
+                    self.worker.stop_event.wait(1.0)
+                    continue
+                try:
+                    with self._pacing_lock:
+                        self._inflight_downloads += 1
+                    try:
+                        result = self.worker.run_once()
+                    finally:
+                        with self._pacing_lock:
+                            self._inflight_downloads -= 1
+                    # 空闲或等待认证时不可热循环：立即返回会以 100% CPU 空转
+                    if result is None or result == "paused_auth":
+                        self.worker.stop_event.wait(1.0)
+                        continue
+                    with self._pacing_lock:
+                        entry["processed"] += 1
+                    if entry["processed"] >= entry["limit"]:
+                        pause_s = random.uniform(pause_min, pause_max)
+                        # 批间休息推迟到无在途下载时才开始：其他 worker 还在下载时休息
+                        # 并不会减少对上游的请求，倒计时也只会让 UI 呈现
+                        # 「边休息边下载」的矛盾状态（2026-12 用户反馈）
+                        while not self.worker.stop_event.is_set():
+                            with self._pacing_lock:
+                                quiet = self._inflight_downloads == 0
+                            if quiet:
+                                break
+                            self.worker.stop_event.wait(1.0)
+                        if self.worker.stop_event.is_set():
+                            continue
+                        logger.info(
+                            "download batch done (%d tasks); pausing %.0fs before next batch",
+                            entry["processed"], pause_s,
+                        )
+                        # wait 而非 sleep：stop 信号可立即打断休息
+                        with self._pacing_lock:
+                            entry["pause_until"] = time.time() + pause_s
+                        self.worker.stop_event.wait(pause_s)
+                        new_limit = random.randint(batch_min, batch_max)
+                        with self._pacing_lock:
+                            entry["processed"] = 0
+                            entry["limit"] = new_limit
+                            entry["pause_until"] = None
+                except Exception:  # noqa: BLE001
+                    logger.exception("worker loop error")
+                    self.worker.stop_event.wait(5.0)
+
+        for i in range(max(1, min(3, worker_count))):
+            t = threading.Thread(target=_loop, args=(i,), name=f"download-worker-{i}", daemon=True)
+            t.start()
+            self._workers.append(t)
+
+    def restart_workers(self, worker_count: int = 1) -> None:
+        """设置变更（download_workers）后重建 worker 线程池。"""
+        self.stop_workers()
+        for t in self._workers:
+            t.join(timeout=5)
+        self._workers.clear()
+        self.worker.stop_event.clear()
+        self.start_workers(worker_count=worker_count)
+
+    def stop_workers(self) -> None:
+        self.worker.request_stop()
+
+    def recover(self) -> dict:
+        """启动恢复：过期 lease 回收 + 孤儿文件识别（T06，多账号全存储根）。
+
+        附带把遗留的 AUTH_REQUIRED 任务放回队列：会话若仍无效，worker 首次
+        尝试会重新标 AUTH_REQUIRED；若已恢复（静默续期成功），旧标记就是
+        僵尸状态，不清掉会永久冻结队列（paused_by_auth）。
+        """
+        recovered = self.queue.recover_expired_leases()
+        auth_resumed = self.queue.reset_auth_required()
+
+
+        with self.session_factory() as session:
+            root_ids = session.scalars(select(StorageRoot.id)).all()
+        orphans = {"part_removed": 0, "orphan_committed": 0}
+        for rid in root_ids:
+            result = recover_orphans(self.session_factory, rid)
+            orphans["part_removed"] += result["part_removed"]
+            orphans["orphan_committed"] += result["orphan_committed"]
+        return {"recovered_tasks": recovered, "auth_resumed_tasks": auth_resumed, **orphans}
+
+    def trigger_scrub(self) -> dict:
+        report = self.scrub.run()
+        return {
+            "checked": report.checked,
+            "corrupt": len(report.corrupt),
+            "missing": len(report.missing_on_disk),
+            "repair_tasks": len(report.repair_task_ids),
+        }

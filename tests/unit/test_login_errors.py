@@ -79,3 +79,76 @@ def test_unknown_exception_falls_back_to_upstream_error():
     code, detail = describe_login_exception(RuntimeError("boom"))
     assert code == UPSTREAM_ERROR
     assert "boom" in detail
+
+
+def _vendor_exceptions_full():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "backend" / "vendor"))
+    from pyicloud_ipd.exceptions import (
+        PyiCloud2SARequiredException,
+        PyiCloudAPIResponseException,
+        PyiCloudFailedLoginException,
+        PyiCloudServiceNotActivatedException,
+    )
+
+    return (
+        PyiCloudAPIResponseException,
+        PyiCloudFailedLoginException,
+        PyiCloud2SARequiredException,
+        PyiCloudServiceNotActivatedException,
+    )
+
+
+def test_classify_session_expired_codes():
+    """421/450/AUTHENTICATION_FAILED/ACCESS_DENIED → 会话失效（应引导重新认证）。"""
+    ResponseExc, _FailedLogin, _2SA, _SNA = _vendor_exceptions_full()
+    from backend.app.adapters.icloud.login_errors import (
+        KIND_AUTH_REQUIRED,
+        classify_upstream_exception,
+    )
+
+    for code in ("421", "450", "ACCESS_DENIED"):
+        assert classify_upstream_exception(ResponseExc("Authentication required for Account.", code)) == KIND_AUTH_REQUIRED
+    # vendor 把 AUTHENTICATION_FAILED 转抛为 ServiceNotActivatedException(reason, code)
+    assert classify_upstream_exception(
+        _SNA("setup incomplete", "AUTHENTICATION_FAILED")
+    ) == KIND_AUTH_REQUIRED
+    # 普通错误不误报
+    assert classify_upstream_exception(ResponseExc("boom", "500")) is None
+    assert classify_upstream_exception(RuntimeError("boom")) is None
+
+
+def test_classify_2sa_required_by_type_not_text():
+    """2SA 形态按异常类型识别，不依赖消息文案。"""
+    _Resp, _Failed, TwoSA, _SNA = _vendor_exceptions_full()
+    from backend.app.adapters.icloud.login_errors import (
+        KIND_AUTH_REQUIRED,
+        classify_upstream_exception,
+    )
+
+    assert classify_upstream_exception(TwoSA("user@icloud.com")) == KIND_AUTH_REQUIRED
+
+
+def test_describe_2sa_and_service_not_activated():
+    """新增形态映射：TWO_STEP_REQUIRED / SERVICE_NOT_ACTIVATED。"""
+    _Resp, _Failed, TwoSA, SNA = _vendor_exceptions_full()
+    from backend.app.adapters.icloud.login_errors import (
+        SERVICE_NOT_ACTIVATED,
+        TWO_STEP_REQUIRED,
+        describe_login_exception,
+    )
+
+    code, _detail = describe_login_exception(TwoSA("user@icloud.com"))
+    assert code == TWO_STEP_REQUIRED
+    code, _detail = describe_login_exception(SNA("Webservice not available", "UNKNOWN"))
+    assert code == SERVICE_NOT_ACTIVATED
+
+
+def test_srp_refused_matched_by_exception_type():
+    """SRP_INIT_REFUSED 优先按 PyiCloudFailedLoginException 类型匹配；文案仅兜底。"""
+    ResponseExc, FailedLoginExc, _2SA, _SNA = _vendor_exceptions_full()
+    inner = ResponseExc("{}", "400")
+    # 文案与 vendor 不同（上游版本漂移场景），类型仍可识别
+    exc = FailedLoginExc("srp handshake refused by apple", inner)
+    code, detail = describe_login_exception(exc)
+    assert code == SRP_INIT_REFUSED
+    assert "400" in detail

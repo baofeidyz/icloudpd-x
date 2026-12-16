@@ -1,0 +1,432 @@
+"""扫描编排域：范围/布局配置、扫描触发、范围外标记、扫描进度与环形日志。"""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
+
+from sqlalchemy import select, update
+
+from backend.app.domain.backup_scope import (
+    parse_scope_config,
+    scope_setting_key,
+    scope_targets,
+)
+from backend.app.domain.enums import SyncTaskState
+from backend.app.domain.storage_layout import (
+    SHARED_ZONE_PREFIX,
+    layout_setting_key,
+    parse_layout_config,
+    structure_prefix,
+)
+from backend.app.persistence.models import (
+    CloudResource,
+    Library,
+    LocalFile,
+    ScanAssetResource,
+    ScanRun,
+    Setting,
+    StorageRoot,
+    SyncTask,
+)
+from backend.app.persistence.repos import get_or_create_library
+from backend.app.service.runtime import AccountRuntime
+
+if TYPE_CHECKING:
+    from backend.app.domain.backup_scope import ScanTarget
+
+logger = logging.getLogger(__name__)
+
+
+class ScanningMixin:
+    """扫描编排：start_scan / 配置读写 / 范围外标记 / 进度回调。"""
+
+    # ---------- 扫描编排 ----------
+
+    def start_scan(
+        self, confirmation: bool = False, account_id: int | None = None
+    ) -> dict[int, int] | None:
+        """禁止并发扫描（全局锁）；返回 {account_id: scan_run_id} 或 None（已有扫描进行中）。
+
+        account_id=None → 扫描全部已装配账号（多账号语义）；单账号部署等价旧签名。
+        兼容注意：旧调用方期望单 run_id；新返回 dict。API 层负责形态适配。
+        """
+        acquired = self._scan_lock.acquire(blocking=False)
+        if not acquired:
+            return None
+        try:
+            targets: list[AccountRuntime]
+            if account_id is not None:
+                runtime = self.account_runtimes.get(account_id)
+                targets = [runtime] if runtime else []
+            else:
+                targets = [self.account_runtimes[a] for a in self.account_order]
+            results: dict[str, int] = {}
+            for runtime in targets:
+                scan_targets = self.selected_scopes(runtime.account_id)
+                for target in scan_targets:
+                    with self.session_factory() as session, session.begin():
+                        get_or_create_library(
+                            session, runtime.account_id, target.external_library_id, target.scope
+                        )
+                    pointers = runtime.run_pointers(target.external_library_id)
+                    run_id = self.scanner.run(
+                        self.session_factory,
+                        account_id=runtime.account_id,
+                        external_library_id=target.external_library_id,
+                        previous_run_id=pointers["last_scan_run_id"],
+                        on_progress=self._scan_progress_callback(runtime, target.external_library_id),
+                        routes=target.routes,
+                    )
+                    if confirmation:
+                        pointers["confirmation_run_id"] = run_id
+                    else:
+                        pointers["last_scan_run_id"] = run_id
+                    results[f"{runtime.account_id}:{target.external_library_id}"] = run_id
+                    # 发布扫描终态事件（SSE + Telegram 共享）
+                    with self.session_factory() as session:
+
+                        run = session.get(ScanRun, run_id)
+                        if run is not None:
+                            self.hub.publish("scan", {
+                                "account_id": runtime.account_id,
+                                "library": target.external_library_id,
+                                "scan_run_id": run_id,
+                                "state": run.state,
+                                "coverage": run.coverage_state,
+                            })
+
+                    # 注意：扫描到此为止——只产出不可变清单，绝不自动生成同步计划/入队。
+                    # 下载必须显式调用 start_sync（WebUI「开始同步」或 POST /api/v1/sync/start）。
+                # 范围外标记：不在最新目标集里的本地文件标记 OUT_OF_SCOPE（文件保留，绝不删除）
+                self._mark_out_of_scope(runtime)
+                # 主账号/主库读取方经派生 property 直取指针（单源，无镜像写）
+            return results
+        finally:
+            self._scan_lock.release()
+
+    def scan_in_progress(self) -> bool:
+        return self._scan_lock.locked()
+
+    # ---------- 备份范围 ----------
+
+    def get_scope_config(self, account_id: int) -> dict:
+        """读取账号范围配置（未配置/损坏 → 默认全量个人图库，诚实降级）。"""
+
+
+        with self.session_factory() as session:
+            row = session.get(Setting, scope_setting_key(account_id))
+            if row is None:
+                return parse_scope_config(None)
+            try:
+                raw = json.loads(row.value)
+            except (TypeError, ValueError):
+                return parse_scope_config(None)
+            return parse_scope_config(raw)
+
+    def set_scope_config(self, account_id: int, config: object) -> dict:
+        """保存账号范围配置（规范化后落库；生效需重新扫描）。"""
+
+        normalized = parse_scope_config(config)
+        with self.session_factory() as session, session.begin():
+            key = scope_setting_key(account_id)
+            row = session.get(Setting, key)
+            if row is None:
+                row = Setting(key=key, value=json.dumps(normalized))
+                session.add(row)
+            else:
+                row.value = json.dumps(normalized)
+        return normalized
+
+    def selected_scopes(self, account_id: int) -> list[ScanTarget]:
+        """账号当前选中的扫描目标（默认全量个人图库，行为与旧版一致）。"""
+
+        return scope_targets(self.get_scope_config(account_id))
+
+    def cancel_out_of_scope_tasks(self, account_id: int) -> int:
+        """范围变更后调用：把目标集之外库的遗留任务取消（PENDING/RETRY_WAIT/AUTH_REQUIRED/FAILED → CANCELLED）。
+
+        不取消的话，旧范围时代入队的任务会被 worker 照常下载（范围外资源
+        继续落盘，与用户意图矛盾）。相簿级裁剪不在此处理（任务粒度是库/资源，
+        相簿裁剪由扫描目标 routes 控制）。DOWNLOADING 中的任务不取消，自然终态。
+        """
+
+
+        target_ids = {t.external_library_id for t in self.selected_scopes(account_id)}
+        with self.session_factory() as session, session.begin():
+            stale_ids = session.scalars(
+                select(SyncTask.id)
+                .join(CloudResource, CloudResource.id == SyncTask.resource_id)
+                .join(Library, Library.id == CloudResource.library_id)
+                .where(
+                    Library.account_id == account_id,
+                    SyncTask.state.in_(
+                        [
+                            SyncTaskState.PENDING.value,
+                            SyncTaskState.RETRY_WAIT.value,
+                            SyncTaskState.AUTH_REQUIRED.value,
+                            SyncTaskState.FAILED.value,
+                        ]
+                    ),
+                )
+            ).all()
+            if not stale_ids:
+                return 0
+            # 逐个过滤目标集（库不在目标集 → 取消）
+            lib_of = dict(
+                session.execute(
+                    select(SyncTask.id, Library.external_library_id)
+                    .join(CloudResource, CloudResource.id == SyncTask.resource_id)
+                    .join(Library, Library.id == CloudResource.library_id)
+                    .where(SyncTask.id.in_(stale_ids))
+                ).all()
+            )
+            to_cancel = [tid for tid in stale_ids if lib_of.get(tid) not in target_ids]
+            if not to_cancel:
+                return 0
+            result = session.execute(
+                update(SyncTask)
+                .where(SyncTask.id.in_(to_cancel))
+                .values(state=SyncTaskState.CANCELLED.value, next_attempt_at=None)
+            )
+            return result.rowcount or 0
+
+    def cancel_pending_tasks(self, account_id: int) -> int:
+        """配置变更后调用：清空该账号整个下载计划（→ CANCELLED）。
+
+        配置（范围/目录）变更后旧计划不再逐条判定，直接整体清空，
+        由重新扫描 + 开始同步按新配置重建。 DOWNLOADING/VERIFYING 不打断
+        （自然终态）；VERIFIED 不动（已落盘文件不受影响）。
+        CANCELLED 非活动状态（不在部分唯一索引内），重建计划不受阻碍。
+        """
+
+
+        with self.session_factory() as session, session.begin():
+            result = session.execute(
+                update(SyncTask)
+                .where(
+                    SyncTask.state.in_(
+                        [
+                            SyncTaskState.PENDING.value,
+                            SyncTaskState.RETRY_WAIT.value,
+                            SyncTaskState.AUTH_REQUIRED.value,
+                            SyncTaskState.FAILED.value,
+                        ]
+                    ),
+                    SyncTask.resource_id.in_(
+                        select(CloudResource.id)
+                        .join(Library, Library.id == CloudResource.library_id)
+                        .where(Library.account_id == account_id)
+                    ),
+                )
+                .values(state=SyncTaskState.CANCELLED.value, next_attempt_at=None)
+            )
+            return result.rowcount or 0
+
+    def _account_root_path(self, account_id: int) -> str:
+        """账号存储根的绝对路径（首个账号 = 全局根，后续账号 = 根/account-<id>）。"""
+
+        runtime = self.account_runtimes.get(account_id)
+        root_id = runtime.storage_root_id if runtime is not None else self.storage_root_id
+        with self.session_factory() as session:
+            row = session.get(StorageRoot, root_id)
+            return row.root_path if row is not None else self.storage_root_path
+
+    def get_layout_config(self, account_id: int) -> dict:
+        """账号存储布局（personal/shared 目录的绝对路径 + 各自 StorageRoot id）。"""
+
+        account_root = self._account_root_path(account_id)
+        try:
+            with self.session_factory() as session:
+                row = session.get(Setting, layout_setting_key(account_id))
+                if row is None:
+                    layout = parse_layout_config(None, root_path=account_root)
+                else:
+                    layout = parse_layout_config(json.loads(row.value), root_path=account_root)
+        except (TypeError, ValueError):
+            layout = parse_layout_config(None, root_path=account_root)
+        layout["personal_root_id"] = self._ensure_storage_root(layout["personal_dir"])
+        layout["shared_root_id"] = self._ensure_storage_root(layout["shared_dir"])
+        return layout
+
+    def _ensure_storage_root(self, abs_path: str) -> int:
+        """按绝对路径取 StorageRoot 行 id，不存在则建（幂等）。"""
+
+
+        with self.session_factory() as session, session.begin():
+            row = session.scalars(
+                select(StorageRoot).where(StorageRoot.root_path == abs_path)
+            ).first()
+            if row is not None:
+                return row.id
+            row = StorageRoot(label=f"layout:{abs_path}", root_path=abs_path, writable=True)
+            session.add(row)
+            session.flush()
+            return row.id
+
+    def set_layout_config(self, account_id: int, config: object) -> dict:
+        """保存账号存储布局（存量文件不动，新下载按新布局）。"""
+
+        normalized = parse_layout_config(config, root_path=self._account_root_path(account_id))
+        with self.session_factory() as session, session.begin():
+            key = layout_setting_key(account_id)
+            row = session.get(Setting, key)
+            if row is None:
+                row = Setting(key=key, value=json.dumps(normalized))
+                session.add(row)
+            else:
+                row.value = json.dumps(normalized)
+        normalized["personal_root_id"] = self._ensure_storage_root(normalized["personal_dir"])
+        normalized["shared_root_id"] = self._ensure_storage_root(normalized["shared_dir"])
+        return normalized
+
+    def _download_relative_prefix(self, resource) -> str:
+        """下载器回调：资源在布局目录下的相对子目录前缀。
+
+        目录即最终目录：共享图库不再追加 <图库名> 子目录，选定的目录就是
+        落盘目录；dir_structure = year_month 时按资产拍摄时间追加 YYYY/MM。
+        拍摄时间缺失时诚实回退无前缀（不按下载时间猜测）。
+        """
+
+        with self.session_factory() as session:
+            library = session.get(Library, resource.library_id)
+        if library is None:
+            return ""
+        layout = self.get_layout_config(library.account_id)
+        metadata = None
+        if resource.metadata_json:
+            try:
+                metadata = json.loads(resource.metadata_json)
+            except (TypeError, ValueError):
+                metadata = None
+        # 目录时间换算显式时区（审计遗留修复，见 core._dir_timezone）
+        return structure_prefix(layout, metadata, tz=self._dir_timezone())
+
+    def _library_storage_root(self, resource) -> int | None:
+        """按资源所属图库解析布局存储根（personal/shared 各自独立目录）。"""
+
+        with self.session_factory() as session:
+            library = session.get(Library, resource.library_id)
+        if library is None:
+            return None
+        external = library.external_library_id
+        aid = library.account_id
+        if external.startswith("shared-lib:") or external.startswith(SHARED_ZONE_PREFIX):
+            key = "shared_root_id"
+        else:
+            key = "personal_root_id"
+        try:
+            return int(self.get_layout_config(aid).get(key))
+        except (TypeError, ValueError):
+            return None
+
+    def _mark_out_of_scope(self, runtime: AccountRuntime) -> None:
+        """范围外标记：不在最新目标集里的本地文件标记 OUT_OF_SCOPE。
+
+        目标集 = 选中范围内各库最新一次运行的 ScanAssetResource 并集。
+        相簿模式下取消的相簿仍在同一库行内，因此必须按运行目标集判定，
+        而不是按库判定。只改清单状态，文件保留在磁盘（绝不删除）；
+        Evaluator 只统计 state=ACTIVE，范围外文件自然退出分母。
+        """
+
+
+        account_id = runtime.account_id
+        # 目标集以「扫描运行 ID 列表（个位数）驱动的服务端子查询」表达，
+        # 不把 potentially 数万级的 resource_id 集合展开为绑定参数（SQLite 上限 32766）
+        scope_scan_ids: list[int] = [
+            pointers["last_scan_run_id"]
+            for pointers in runtime.library_runs.values()
+            if pointers["last_scan_run_id"] is not None
+        ]
+        with self.session_factory() as session, session.begin():
+            account_resource_ids = (
+                select(CloudResource.id)
+                .join(Library, Library.id == CloudResource.library_id)
+                .where(Library.account_id == account_id)
+            )
+            query = update(LocalFile).where(
+                LocalFile.state == "ACTIVE",
+                LocalFile.resource_id.in_(account_resource_ids),
+            )
+            if scope_scan_ids:
+                in_scope = select(ScanAssetResource.resource_id).where(
+                    ScanAssetResource.scan_id.in_(scope_scan_ids)
+                )
+                query = query.where(LocalFile.resource_id.not_in(in_scope))
+            result = session.execute(query.values(state="OUT_OF_SCOPE"))
+        if result.rowcount:
+            logger.info(
+                "out-of-scope marked: account=%s files=%s", account_id, result.rowcount
+            )
+
+    # ---------- 扫描实时进度 ----------
+
+    def _scan_progress_callback(self, runtime: AccountRuntime, external_library_id: str):
+        """扫描器逐页进度回调：更新注册表 + 追加环形日志 + 发布 SSE 事件。
+
+        回调在扫描线程同步执行；进度数据结构化（无 Apple ID/凭据），可安全外发。
+        终态进度保留在注册表中（直到该账号下次扫描覆盖），供 WebUI 展示结果摘要。
+        """
+
+        def cb(info: dict) -> None:
+            entry = {
+                "account_id": runtime.account_id,
+                "display_name": runtime.display_name,
+                "library": external_library_id,
+                **info,
+            }
+            message = _scan_log_message(entry)
+            with self._scan_progress_lock:
+                self._scan_progress[runtime.account_id] = entry
+                self._scan_log_seq += 1
+                log_entry = {
+                    "seq": self._scan_log_seq,
+                    "time": datetime.now(UTC).isoformat(),
+                    "account_id": runtime.account_id,
+                    "display_name": runtime.display_name,
+                    "message": message,
+                    **info,
+                }
+                self._scan_logs.append(log_entry)
+            # 发布带 seq/time 的完整日志条目：SSE 客户端按 seq 去重并与环形回放同构
+            self.hub.publish("scan_progress", log_entry)
+
+        return cb
+
+    def scan_progress_snapshot(self) -> list[dict]:
+        with self._scan_progress_lock:
+            return [dict(v) for v in self._scan_progress.values()]
+
+    def scan_logs(self, after_seq: int = 0, limit: int = 200) -> dict:
+        """环形扫描日志；after_seq 增量拉取（WebUI 轮询语义）。"""
+        with self._scan_progress_lock:
+            entries = [e for e in self._scan_logs if e["seq"] > after_seq]
+            return {"entries": entries[-limit:], "last_seq": self._scan_log_seq}
+
+
+def _scan_log_message(info: dict) -> str:
+    """扫描进度 → 单行日志文本（中文，与 WebUI 语言一致；结构化字段另存）。"""
+    phase = info.get("phase")
+    run_id = info.get("scan_run_id")
+    observed = info.get("observed_unique")
+    expected = info.get("expected_total")
+    suffix = f"（云端计数 {expected}）" if expected is not None else ""
+    problems = info.get("problem_count") or 0
+    problem_suffix = f"（问题 {problems} 条）" if problems else ""
+    if phase == "started":
+        return f"开始扫描（run #{run_id}）"
+    if phase == "scanning":
+        return (
+            f"第 {info.get('page_no', 0) + 1} 页：本页 {info.get('page_items', 0)} 项，"
+            f"累计 {observed} 项{suffix}{problem_suffix}"
+        )
+    if phase == "validating":
+        return f"枚举完成（{info.get('pages_done', 0)} 页，累计 {observed} 项），正在校验清单…"
+    if phase == "done":
+        state = info.get("state") or "UNKNOWN"
+        error = info.get("error_code")
+        base = f"扫描结束：{state}（{info.get('pages_done', 0)} 页，{observed} 项）"
+        return f"{base} · {error}" if error else base
+    return f"扫描事件：{phase}（run #{run_id}）"

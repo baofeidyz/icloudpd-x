@@ -1,0 +1,170 @@
+<script setup lang="ts">
+import { ref, onMounted } from 'vue'
+import { api } from '../api'
+import Icon from './Icon.vue'
+import FolderBrowser from './FolderBrowser.vue'
+import { useI18n } from '../i18n'
+
+const { t } = useI18n()
+
+const props = defineProps<{ accountId: number }>()
+
+// ---------- 备份目录布局 ----------
+interface LayoutConfig {
+  personal_dir: string
+  shared_dir: string
+  dir_structure: 'flat' | 'year_month' | 'custom'
+  dir_template: string
+}
+const config = ref<LayoutConfig>({
+  personal_dir: 'personal',
+  shared_dir: 'shared',
+  dir_structure: 'flat',
+  dir_template: '',
+})
+const root = ref('')
+const error = ref('')
+const browserTarget = ref<'personal' | 'shared' | null>(null)
+
+function onDirSelected(path: string) {
+  if (browserTarget.value === 'personal') config.value.personal_dir = path
+  if (browserTarget.value === 'shared') config.value.shared_dir = path
+  browserTarget.value = null
+}
+
+async function load(accountId: number) {
+  error.value = ''
+  try {
+    const r = await api.get<{
+      personal_dir: string
+      shared_dir: string
+      dir_structure?: string
+      dir_template?: string
+      root_path: string
+    }>(`/api/v1/storage-layout?account_id=${accountId}`)
+    config.value = {
+      personal_dir: r.personal_dir,
+      shared_dir: r.shared_dir,
+      // 旧后端无该字段 → flat（诚实默认）
+      dir_structure:
+        r.dir_structure === 'year_month' || r.dir_structure === 'custom' ? r.dir_structure : 'flat',
+      dir_template: r.dir_template ?? '',
+    }
+    root.value = r.root_path
+  } catch (e: any) {
+    error.value = e.message
+  }
+}
+
+async function save() {
+  error.value = ''
+  try {
+    await api.put('/api/v1/storage-layout', { account_id: props.accountId, ...config.value })
+  } catch (e: any) {
+    error.value = e.message
+  }
+}
+
+defineExpose({ error, save })
+
+onMounted(() => {
+  void load(props.accountId)
+})
+</script>
+
+<template>
+  <h4 class="sec-title">{{ t('layout.title') }}</h4>
+  <div class="dir-rows">
+    <div class="dir-row">
+      <span class="dir-label">{{ t('layout.personal') }}</span>
+      <code class="dir-path" :title="config.personal_dir">{{ config.personal_dir }}</code>
+      <button class="btn" style="white-space: nowrap" @click="browserTarget = 'personal'">
+        <Icon name="migrate" :size="14" /> {{ t('layout.browse') }}
+      </button>
+    </div>
+    <div class="dir-row">
+      <span class="dir-label">{{ t('layout.shared') }}</span>
+      <code class="dir-path" :title="config.shared_dir">{{ config.shared_dir }}</code>
+      <button class="btn" style="white-space: nowrap" @click="browserTarget = 'shared'">
+        <Icon name="migrate" :size="14" /> {{ t('layout.browse') }}
+      </button>
+    </div>
+  </div>
+
+  <!-- 目录结构：平铺 / 按拍摄时间（年/月）/ 自定义模板 -->
+  <div class="structure-row">
+    <span class="dir-label">{{ t('layout.structure') }}</span>
+    <div class="mode-seg">
+      <label class="seg-item"><input v-model="config.dir_structure" type="radio" value="flat" /><span>{{ t('layout.structureFlat') }}</span></label>
+      <label class="seg-item"><input v-model="config.dir_structure" type="radio" value="year_month" /><span>{{ t('layout.structureYearMonth') }}</span></label>
+      <label class="seg-item"><input v-model="config.dir_structure" type="radio" value="custom" /><span>{{ t('layout.structureCustom') }}</span></label>
+    </div>
+  </div>
+  <div v-if="config.dir_structure === 'custom'" class="dir-row template-row">
+    <span class="dir-label">{{ t('layout.templateLabel') }}</span>
+    <input
+      v-model="config.dir_template"
+      class="input template-input"
+      :placeholder="t('layout.templatePlaceholder')"
+    />
+  </div>
+  <div class="hint">{{ t('layout.structureHint') }}</div>
+
+  <FolderBrowser
+    v-if="browserTarget"
+    @selected="onDirSelected"
+    @close="browserTarget = null"
+  />
+</template>
+
+<style scoped>
+.sec-title {
+  font-size: 0.76rem; font-weight: 600; color: var(--text-dim);
+  margin: 0 0 0.45rem;
+}
+/* 模式选择：行内 pill（不套 .option-row 的卡片框），选中态轻量高亮 */
+.mode-seg {
+  display: flex; flex-wrap: wrap; gap: 0.35rem; margin-bottom: 0.5rem;
+}
+.seg-item {
+  display: inline-flex; align-items: center; gap: 0.35rem;
+  padding: 0.28rem 0.7rem; border-radius: 999px;
+  background: transparent; border: 1px solid var(--glass-border);
+  font-size: 0.78rem; color: var(--text); cursor: pointer; user-select: none;
+  transition: background 0.15s, border-color 0.15s;
+}
+.seg-item:hover { border-color: color-mix(in oklab, var(--accent) 40%, transparent); }
+.seg-item:has(input:checked) {
+  background: var(--run-bg); border-color: color-mix(in oklab, var(--accent) 55%, transparent);
+}
+.seg-item input[type='radio'] {
+  width: 13px; height: 13px; margin: 0;
+  accent-color: var(--accent); cursor: pointer; flex: none;
+}
+.hint { font-size: 0.74rem; color: var(--text-dim); line-height: 1.5; margin: 0.25rem 0.4rem 0; }
+/* 备份目录：label + 路径 + 按钮同一行，长路径截断（悬停看全） */
+.dir-rows { display: flex; flex-direction: column; gap: 0.35rem; }
+.dir-row {
+  display: flex; align-items: center; gap: 0.7rem;
+  padding: 0.3rem 0.4rem 0.3rem 0.6rem; border-radius: 0.7rem;
+}
+.dir-row:hover { background: var(--track); }
+.dir-label { flex: none; min-width: 6.5rem; font-size: 0.8rem; }
+.dir-path {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 0.74rem; color: var(--text-dim);
+}
+/* 目录结构行：label 与 pill 单行排布（复用 mode-seg 样式） */
+.structure-row {
+  display: flex; align-items: center; gap: 0.7rem;
+  padding: 0.5rem 0.4rem 0.3rem 0.6rem;
+}
+.structure-row .mode-seg { margin-bottom: 0; }
+/* 自定义模板输入：与目录行同款排布，等宽字体呼应路径展示 */
+.template-input {
+  flex: 1; min-width: 0; max-width: 24rem;
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 0.78rem; padding: 0.35rem 0.6rem;
+}
+</style>

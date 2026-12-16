@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { ref, watch, onMounted, onUnmounted } from 'vue'
 import { api } from '../api'
+import { createThrottled, SSE_FALLBACK_POLL_MS, subscribeEvents } from '../events'
 import Icon from '../components/Icon.vue'
-import FolderBrowser from '../components/FolderBrowser.vue'
+import ScopeEditor from '../components/ScopeEditor.vue'
+import LayoutEditor from '../components/LayoutEditor.vue'
 import { useI18n } from '../i18n'
 
 const { t, locale } = useI18n()
@@ -19,7 +21,22 @@ const codeInputs = ref<HTMLInputElement[]>([])
 const state = ref<string>('NOT_CONFIGURED')
 const message = ref('')
 const error = ref('')
-const timer = ref<number | null>(null)
+// 轮询治理：不再 3s 盲轮询。SSE snapshot（建连/重连）事件驱动节流刷新 + 30s 兜底；
+// 仅登录流程 pending（提交后到终态前）保持 3s 短轮询（后端暂无 auth 专属事件）。
+const loginPending = ref(false)
+let fallbackTimer: number | null = null
+let shortTimer: number | null = null
+let unsubSnapshot: (() => void) | null = null
+const throttledRefresh = createThrottled(refresh, 1000)
+
+function setShortPolling(on: boolean) {
+  if (on && shortTimer === null) shortTimer = window.setInterval(refresh, 3000)
+  if (!on && shortTimer !== null) {
+    clearInterval(shortTimer)
+    shortTimer = null
+  }
+}
+watch(loginPending, setShortPolling)
 // 第二步（2FA 输入区）只在后端真的要求验证码时才展开
 const mfaActive = ref(false)
 // 多账号体系：账号清单 + 当前登录流程针对的账号
@@ -52,6 +69,7 @@ function applyStatus(st: string, next?: string, loginError?: string, loginErrorC
         : loginError || t('auth.loginFailed')
     message.value = ''
     mfaActive.value = false
+    loginPending.value = false // 终态：撤短轮询
     return
   }
   const n = next ?? ''
@@ -60,11 +78,13 @@ function applyStatus(st: string, next?: string, loginError?: string, loginErrorC
       mfaActive.value = true
       message.value = n === 'mfa_sms_available' ? 'auth.mfaSmsAvailable' : 'auth.mfaPushed'
       password.value = '' // 密码已被后端接受并落盘，明文不留内存
+      loginPending.value = false // 等用户输入验证码，无需短轮询
     }
     loadPhones(n)
   } else if (st === 'AUTHENTICATED' || n === 'authenticated') {
     message.value = 'auth.success'
     password.value = ''
+    loginPending.value = false // 终态：撤短轮询
   }
 }
 
@@ -176,6 +196,8 @@ async function startLogin() {
     selectedPhoneId.value = null
     // 真实适配器为异步登录：先提示连接中，后续由轮询按 next/login_error 推进
     message.value = r.next === 'connecting' ? 'auth.connecting' : ''
+    // connecting = 异步登录进行中 → 保持 3s 短轮询；applyStatus 命中终态时撤除
+    loginPending.value = r.next === 'connecting'
     applyStatus(r.status, r.next)
     await refresh()
   } catch (e: any) {
@@ -203,166 +225,31 @@ async function submitMfa() {
 
 onMounted(() => {
   refresh()
-  timer.value = window.setInterval(refresh, 3000)
+  fallbackTimer = window.setInterval(refresh, SSE_FALLBACK_POLL_MS)
+  // SSE 建连/断线重连都会推 snapshot → 节流刷新（覆盖前台回归等场景）
+  unsubSnapshot = subscribeEvents('snapshot', () => throttledRefresh.call())
 })
-onUnmounted(() => { if (timer.value) clearInterval(timer.value) })
+onUnmounted(() => {
+  if (fallbackTimer !== null) clearInterval(fallbackTimer)
+  setShortPolling(false)
+  unsubSnapshot?.()
+  throttledRefresh.cancel()
+})
 
-// ---------- 备份范围（按库 / 相簿勾选） ----------
-interface ScopeOption {
-  route: string
-  label: string
-  scope: string
-  supported: boolean
-  count?: number
-  detail?: string
-  support_status?: string
-}
-interface ScopeConfig {
-  personal_mode: 'all' | 'albums' | 'none'
-  personal_albums: string[]
-  shared_libraries: string[]
-}
-const scopeFor = ref<number | null>(null)  // 正在编辑范围的账号
-const scopeOptions = ref<ScopeOption[]>([])
-const scopeConfig = ref<ScopeConfig>({ personal_mode: 'all', personal_albums: [], shared_libraries: [] })
-const scopeLoading = ref(false)
-const scopeError = ref('')
+// ---------- 逐账号编辑器（备份范围 + 目录布局）：细节下沉到 ScopeEditor / LayoutEditor ----------
+const scopeFor = ref<number | null>(null)  // 正在编辑的账号
+const editorLoading = ref(false)           // 范围加载中（期间隐藏布局区 + 操作条，行为与拆分前一致）
+const scopeEd = ref<InstanceType<typeof ScopeEditor> | null>(null)
+const layoutEd = ref<InstanceType<typeof LayoutEditor> | null>(null)
 
 function toggleScopeEditor(accountId: number) {
   if (scopeFor.value === accountId) {
     scopeFor.value = null
     return
   }
-  void loadScope(accountId)
-  void loadLayout(accountId)
-}
-
-async function loadScope(accountId: number) {
-  scopeFor.value = accountId
   allSaved.value = false
-  scopeError.value = ''
-  scopeLoading.value = true
-  try {
-    const r = await api.get<{ options: ScopeOption[]; current: ScopeConfig }>(
-      `/api/v1/scope/options?account_id=${accountId}`,
-    )
-    scopeOptions.value = r.options
-    scopeConfig.value = r.current
-    // 快照打开时的范围：保存后对比判断「范围是否变化」——
-    // 目录改动对新下载立即生效，只有范围变化才需要重新扫描
-    scopeSnapshot.value = JSON.stringify(r.current)
-  } catch (e: any) {
-    scopeError.value = e.message
-  } finally {
-    scopeLoading.value = false
-  }
-}
-
-const scopeSnapshot = ref('')
-const scopeChanged = () => JSON.stringify(scopeConfig.value) !== scopeSnapshot.value
-
-const albumOptions = () => scopeOptions.value.filter((o) => o.route.startsWith('album:'))
-const sharedLibOptions = () => scopeOptions.value.filter((o) => o.route.startsWith('shared-lib:'))
-// 枚举状态条目（route 不带冒号，不会混进 sharedLibOptions）：empty=确认没有 / 其他=枚举失败
-const sharedEnumEntry = () =>
-  scopeOptions.value.find((o) => o.route === 'shared-libraries' && o.scope === 'shared_library')
-const sharedEmptyMessage = () => {
-  const entry = sharedEnumEntry()
-  if (entry && entry.support_status !== 'empty') {
-    return `${t('scope.sharedEnumFailed')}${entry.detail ? `（${entry.detail}）` : ''}`
-  }
-  return t('scope.noShared')
-}
-
-function albumChecked(path: string): boolean {
-  return scopeConfig.value.personal_albums.includes(path)
-}
-function setAlbumChecked(path: string, checked: boolean) {
-  const list = scopeConfig.value.personal_albums
-  if (checked && !list.includes(path)) scopeConfig.value.personal_albums = [...list, path]
-  if (!checked) scopeConfig.value.personal_albums = list.filter((p) => p !== path)
-}
-function sharedChecked(name: string): boolean {
-  return scopeConfig.value.shared_libraries.includes(name)
-}
-function setSharedChecked(name: string, checked: boolean) {
-  const list = scopeConfig.value.shared_libraries
-  if (checked && !list.includes(name)) scopeConfig.value.shared_libraries = [...list, name]
-  if (!checked) scopeConfig.value.shared_libraries = list.filter((p) => p !== name)
-}
-
-// ---------- 备份目录布局 ----------
-interface LayoutConfig {
-  personal_dir: string
-  shared_dir: string
-  dir_structure: 'flat' | 'year_month' | 'custom'
-  dir_template: string
-}
-const layoutFor = ref<number | null>(null)
-const layoutConfig = ref<LayoutConfig>({
-  personal_dir: 'personal',
-  shared_dir: 'shared',
-  dir_structure: 'flat',
-  dir_template: '',
-})
-const layoutRoot = ref('')
-const layoutError = ref('')
-const browserTarget = ref<'personal' | 'shared' | null>(null)
-
-function onDirSelected(path: string) {
-  if (browserTarget.value === 'personal') layoutConfig.value.personal_dir = path
-  if (browserTarget.value === 'shared') layoutConfig.value.shared_dir = path
-  browserTarget.value = null
-}
-
-async function loadLayout(accountId: number) {
-  layoutFor.value = accountId
-  layoutError.value = ''
-  try {
-    const r = await api.get<{
-      personal_dir: string
-      shared_dir: string
-      dir_structure?: string
-      dir_template?: string
-      root_path: string
-    }>(`/api/v1/storage-layout?account_id=${accountId}`)
-    layoutConfig.value = {
-      personal_dir: r.personal_dir,
-      shared_dir: r.shared_dir,
-      // 旧后端无该字段 → flat（诚实默认）
-      dir_structure:
-        r.dir_structure === 'year_month' || r.dir_structure === 'custom' ? r.dir_structure : 'flat',
-      dir_template: r.dir_template ?? '',
-    }
-    layoutRoot.value = r.root_path
-  } catch (e: any) {
-    layoutError.value = e.message
-  }
-}
-
-async function saveLayout(accountId: number) {
-  layoutError.value = ''
-  try {
-    await api.put('/api/v1/storage-layout', { account_id: accountId, ...layoutConfig.value })
-  } catch (e: any) {
-    layoutError.value = e.message
-  }
-}
-
-async function saveScope(accountId: number) {
-  if (
-    scopeConfig.value.personal_mode === 'none' &&
-    sharedLibOptions().every((o) => !sharedChecked(o.route.split(':', 2)[1]))
-  ) {
-    scopeError.value = t('scope.emptyScope')
-    return
-  }
-  scopeError.value = ''
-  try {
-    await api.put(`/api/v1/scope`, { account_id: accountId, ...scopeConfig.value })
-  } catch (e: any) {
-    scopeError.value = e.message
-  }
+  editorLoading.value = true
+  scopeFor.value = accountId
 }
 
 // 合并保存：范围（PUT /scope）+ 目录（PUT /storage-layout）一次提交。
@@ -372,10 +259,10 @@ const allSaved = ref(false)
 async function saveAll(accountId: number) {
   saveAllBusy.value = true
   allSaved.value = false
-  await saveScope(accountId)
-  if (!scopeError.value) await saveLayout(accountId)
+  await scopeEd.value?.save()
+  if (!scopeEd.value?.error) await layoutEd.value?.save()
   saveAllBusy.value = false
-  if (!scopeError.value && !layoutError.value) allSaved.value = true
+  if (!scopeEd.value?.error && !layoutEd.value?.error) allSaved.value = true
 }
 </script>
 
@@ -461,102 +348,24 @@ async function saveAll(accountId: number) {
         </button>
       </div>
 
-    <!-- 备份范围编辑器：独立成块；个人/共享左右分栏，目录行单行排布，降低视觉噪音 -->
+    <!-- 编辑器独立成块：范围/布局细节在子组件内，父级只负责开关 + 合并保存 -->
     <div v-if="scopeFor === acc.account_id" class="scope-editor">
-      <div v-if="scopeError" class="error-box">{{ scopeError }}</div>
-      <div v-if="scopeLoading" class="notice" style="margin: 0.4rem 0">{{ t('scope.loading') }}</div>
-      <template v-else>
-        <div class="scope-cols">
-          <section class="scope-col">
-            <h4 class="sec-title">{{ t('scope.personal') }}</h4>
-            <div class="mode-seg">
-              <label class="seg-item"><input v-model="scopeConfig.personal_mode" type="radio" value="all" /><span>{{ t('scope.modeAll') }}</span></label>
-              <label class="seg-item"><input v-model="scopeConfig.personal_mode" type="radio" value="albums" /><span>{{ t('scope.modeAlbums') }}</span></label>
-              <label class="seg-item"><input v-model="scopeConfig.personal_mode" type="radio" value="none" /><span>{{ t('scope.modeNone') }}</span></label>
-            </div>
-            <div v-if="scopeConfig.personal_mode === 'albums'" class="scope-list">
-              <label v-for="o in albumOptions()" :key="o.route" class="check-row" :class="{ dim: !o.supported }">
-                <input
-                  type="checkbox"
-                  :checked="albumChecked(o.route.split(':', 2)[1])"
-                  :disabled="!o.supported"
-                  @change="setAlbumChecked(o.route.split(':', 2)[1], ($event.target as HTMLInputElement).checked)"
-                />
-                <span>{{ o.label }}<span v-if="o.count != null" class="count"> · {{ o.count }}</span></span>
-              </label>
-              <div v-if="albumOptions().length === 0" class="hint" style="margin: 0">{{ t('scope.noAlbums') }}</div>
-            </div>
-          </section>
-
-          <section class="scope-col">
-            <h4 class="sec-title">{{ t('scope.sharedLibs') }}</h4>
-            <div class="scope-list">
-              <label v-for="o in sharedLibOptions()" :key="o.route" class="check-row" :class="{ dim: !o.supported }">
-                <input
-                  type="checkbox"
-                  :checked="sharedChecked(o.route.split(':', 2)[1])"
-                  :disabled="!o.supported"
-                  @change="setSharedChecked(o.route.split(':', 2)[1], ($event.target as HTMLInputElement).checked)"
-                />
-                <span>{{ o.label }}<span v-if="o.count != null" class="count"> · {{ o.count }}</span></span>
-              </label>
-              <div v-if="sharedLibOptions().length === 0" class="hint" style="margin: 0">{{ t('scope.noShared') }}</div>
-            </div>
-            <div class="hint">{{ t('scope.sharedAlbumsUnsupported') }}</div>
-          </section>
-        </div>
-
-        <h4 class="sec-title">{{ t('layout.title') }}</h4>
-        <div class="dir-rows">
-          <div class="dir-row">
-            <span class="dir-label">{{ t('layout.personal') }}</span>
-            <code class="dir-path" :title="layoutConfig.personal_dir">{{ layoutConfig.personal_dir }}</code>
-            <button class="btn" style="white-space: nowrap" @click="browserTarget = 'personal'">
-              <Icon name="migrate" :size="14" /> {{ t('layout.browse') }}
-            </button>
-          </div>
-          <div class="dir-row">
-            <span class="dir-label">{{ t('layout.shared') }}</span>
-            <code class="dir-path" :title="layoutConfig.shared_dir">{{ layoutConfig.shared_dir }}</code>
-            <button class="btn" style="white-space: nowrap" @click="browserTarget = 'shared'">
-              <Icon name="migrate" :size="14" /> {{ t('layout.browse') }}
-            </button>
-          </div>
-        </div>
-
-        <!-- 目录结构：平铺 / 按拍摄时间（年/月）/ 自定义模板 -->
-        <div class="structure-row">
-          <span class="dir-label">{{ t('layout.structure') }}</span>
-          <div class="mode-seg">
-            <label class="seg-item"><input v-model="layoutConfig.dir_structure" type="radio" value="flat" /><span>{{ t('layout.structureFlat') }}</span></label>
-            <label class="seg-item"><input v-model="layoutConfig.dir_structure" type="radio" value="year_month" /><span>{{ t('layout.structureYearMonth') }}</span></label>
-            <label class="seg-item"><input v-model="layoutConfig.dir_structure" type="radio" value="custom" /><span>{{ t('layout.structureCustom') }}</span></label>
-          </div>
-        </div>
-        <div v-if="layoutConfig.dir_structure === 'custom'" class="dir-row template-row">
-          <span class="dir-label">{{ t('layout.templateLabel') }}</span>
-          <input
-            v-model="layoutConfig.dir_template"
-            class="input template-input"
-            :placeholder="t('layout.templatePlaceholder')"
-          />
-        </div>
-        <div class="hint">{{ t('layout.structureHint') }}</div>
-
-        <FolderBrowser
-          v-if="browserTarget"
-          @selected="onDirSelected"
-          @close="browserTarget = null"
-        />
+      <ScopeEditor
+        ref="scopeEd"
+        :account-id="acc.account_id"
+        @loading-change="editorLoading = $event"
+      />
+      <template v-if="!editorLoading">
+        <LayoutEditor ref="layoutEd" :account-id="acc.account_id" />
 
         <div class="scope-actions">
-          <span v-if="allSaved" class="saved-tip">{{ scopeChanged() ? t('scope.savedAllRescan') : t('scope.savedAllLayoutOnly') }}</span>
-          <span v-else class="hint">{{ scopeChanged() ? t('scope.saveAllHintRescan') : t('scope.saveAllHintLayoutOnly') }}</span>
+          <span v-if="allSaved" class="saved-tip">{{ scopeEd?.changed() ? t('scope.savedAllRescan') : t('scope.savedAllLayoutOnly') }}</span>
+          <span v-else class="hint">{{ scopeEd?.changed() ? t('scope.saveAllHintRescan') : t('scope.saveAllHintLayoutOnly') }}</span>
           <button class="btn primary" :disabled="saveAllBusy" @click="saveAll(acc.account_id)">
             {{ t('scope.save') }}
           </button>
         </div>
-        <div v-if="layoutError" class="error-box" style="margin-top: 0.4rem">{{ layoutError }}</div>
+        <div v-if="layoutEd?.error" class="error-box" style="margin-top: 0.4rem">{{ layoutEd?.error }}</div>
       </template>
     </div>
   </div>
@@ -574,82 +383,8 @@ async function saveAll(accountId: number) {
   padding: 0.8rem 0.2rem 0.4rem;
   font-size: 0.84rem;
 }
-/* 左右分栏：个人图库 | 共享图库，窄屏回落单列 */
-.scope-cols {
-  display: grid; grid-template-columns: 1fr 1fr; gap: 0.4rem 1.6rem;
-}
-@media (max-width: 860px) { .scope-cols { grid-template-columns: 1fr; } }
-.scope-col { min-width: 0; }
-.sec-title {
-  font-size: 0.76rem; font-weight: 600; color: var(--text-dim);
-  margin: 0 0 0.45rem;
-}
-/* 模式选择：行内 pill（不套 .option-row 的卡片框），选中态轻量高亮 */
-.mode-seg {
-  display: flex; flex-wrap: wrap; gap: 0.35rem; margin-bottom: 0.5rem;
-}
-.seg-item {
-  display: inline-flex; align-items: center; gap: 0.35rem;
-  padding: 0.28rem 0.7rem; border-radius: 999px;
-  background: transparent; border: 1px solid var(--glass-border);
-  font-size: 0.78rem; color: var(--text); cursor: pointer; user-select: none;
-  transition: background 0.15s, border-color 0.15s;
-}
-.seg-item:hover { border-color: color-mix(in oklab, var(--accent) 40%, transparent); }
-.seg-item:has(input:checked) {
-  background: var(--run-bg); border-color: color-mix(in oklab, var(--accent) 55%, transparent);
-}
-.seg-item input[type='radio'] {
-  width: 13px; height: 13px; margin: 0;
-  accent-color: var(--accent); cursor: pointer; flex: none;
-}
-/* 勾选列表：紧凑无框行，缩进体现从属 */
-.scope-list {
-  display: flex; flex-direction: column; gap: 0.15rem;
-  margin: 0 0 0.3rem 0.4rem; min-width: 0;
-}
-.check-row {
-  display: flex; align-items: center; gap: 0.45rem;
-  padding: 0.22rem 0.4rem; border-radius: 0.5rem;
-  cursor: pointer; min-width: 0;
-}
-.check-row:hover { background: var(--track); }
-.check-row.dim { opacity: 0.5; cursor: not-allowed; }
-.check-row input[type='checkbox'] {
-  width: 15px; height: 15px; margin: 0;
-  accent-color: var(--accent); cursor: pointer; flex: none;
-}
-.check-row span {
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.check-row .count { color: var(--text-dim); flex: none; }
 .hint { font-size: 0.74rem; color: var(--text-dim); line-height: 1.5; margin: 0.25rem 0.4rem 0; }
 .saved-tip { font-size: 0.78rem; color: var(--ok); }
-/* 备份目录：label + 路径 + 按钮同一行，长路径截断（悬停看全） */
-.dir-rows { display: flex; flex-direction: column; gap: 0.35rem; }
-.dir-row {
-  display: flex; align-items: center; gap: 0.7rem;
-  padding: 0.3rem 0.4rem 0.3rem 0.6rem; border-radius: 0.7rem;
-}
-.dir-row:hover { background: var(--track); }
-.dir-label { flex: none; min-width: 6.5rem; font-size: 0.8rem; }
-.dir-path {
-  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
-  font-size: 0.74rem; color: var(--text-dim);
-}
-/* 目录结构行：label 与 pill 单行排布（复用 mode-seg 样式） */
-.structure-row {
-  display: flex; align-items: center; gap: 0.7rem;
-  padding: 0.5rem 0.4rem 0.3rem 0.6rem;
-}
-.structure-row .mode-seg { margin-bottom: 0; }
-/* 自定义模板输入：与目录行同款排布，等宽字体呼应路径展示 */
-.template-input {
-  flex: 1; min-width: 0; max-width: 24rem;
-  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
-  font-size: 0.78rem; padding: 0.35rem 0.6rem;
-}
 /* 底部操作条：保存动作靠右下角 + 就近提示 */
 .scope-actions {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 0.6rem;

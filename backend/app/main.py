@@ -89,10 +89,12 @@ def main() -> None:
     # Telegram 渠道控制面：装配/热重启/状态（WebUI 端点与扇出线程共用同一实例）
     telegram = TelegramControl(container, config_dir=config_dir)
     telegram.start()
-    app = create_app(container, config_dir=config_dir, telegram_control=telegram)
+    # scheduler 先于 app 构造：PATCH /settings 写库后经 app 调 apply_settings() 即时生效
+    # （此前硬编码默认值，daily_scan_enabled 等设置写入全项目无人读取）
+    scheduler = BackupScheduler(container)
+    app = create_app(container, config_dir=config_dir, telegram_control=telegram, scheduler=scheduler)
     mount_frontend(app)
 
-    scheduler = BackupScheduler(container)
     scheduler.start()
     logger.info("service starting")
 

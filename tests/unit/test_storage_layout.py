@@ -12,7 +12,7 @@ from backend.app.domain.storage_layout import (
     structure_prefix,
 )
 
-JUNE = datetime(2025, 6, 7, 12, 0).astimezone()  # 正午本地时间：时区换算零风险
+JUNE = datetime(2025, 6, 7, 12, 0, tzinfo=UTC)  # 显式 UTC：不再依赖宿主时区
 
 
 def test_parse_layout_config_default_structure_is_flat():
@@ -35,30 +35,30 @@ def test_parse_layout_config_accepts_year_month():
 
 def test_date_relative_prefix_formats_local_time():
     dt = datetime(2025, 6, 7, 8, 9, tzinfo=UTC)
-    prefix = date_relative_prefix(dt)
+    prefix = date_relative_prefix(dt, tz=UTC)
     assert prefix.startswith("2025/06")  # 时区换算只影响日界，年月断言放宽到前缀
 
 
 def test_date_relative_prefix_none_is_empty():
-    assert date_relative_prefix(None) == ""
+    assert date_relative_prefix(None, tz=UTC) == ""
 
 
 def test_structure_prefix_flat_is_empty():
-    assert structure_prefix({"dir_structure": "flat"}, {"asset_date": "2025-06-07T00:00:00+00:00"}) == ""
+    assert structure_prefix({"dir_structure": "flat"}, {"asset_date": "2025-06-07T00:00:00+00:00"}, tz=UTC) == ""
 
 
 def test_structure_prefix_year_month_uses_asset_date():
     layout = {"dir_structure": "year_month"}
-    assert structure_prefix(layout, {"asset_date": "2025-06-07T00:00:00+00:00"}) == "2025/06"
+    assert structure_prefix(layout, {"asset_date": "2025-06-07T00:00:00+00:00"}, tz=UTC) == "2025/06"
 
 
 def test_structure_prefix_missing_date_honest_fallback():
     """拍摄时间缺失/非法 → 无前缀（平铺根目录），不按下载时间猜测。"""
     layout = {"dir_structure": "year_month"}
-    assert structure_prefix(layout, None) == ""
-    assert structure_prefix(layout, {}) == ""
-    assert structure_prefix(layout, {"asset_date": "not-a-date"}) == ""
-    assert structure_prefix(layout, {"asset_date": 12345}) == ""
+    assert structure_prefix(layout, None, tz=UTC) == ""
+    assert structure_prefix(layout, {}, tz=UTC) == ""
+    assert structure_prefix(layout, {"asset_date": "not-a-date"}, tz=UTC) == ""
+    assert structure_prefix(layout, {"asset_date": 12345}, tz=UTC) == ""
 
 
 def test_normalize_dir_template_accepts_valid():
@@ -92,17 +92,17 @@ def test_parse_layout_config_custom_template():
 
 def test_render_dir_template():
     layout = {"dir_structure": "custom", "dir_template": "{year}/{month}/{day}"}
-    assert structure_prefix(layout, {"asset_date": JUNE.isoformat()}) == "2025/06/07"
+    assert structure_prefix(layout, {"asset_date": JUNE.isoformat()}, tz=UTC) == "2025/06/07"
     # 无分隔符的单层模板
-    assert render_dir_template("{year}-{month}", JUNE) == "2025-06"
+    assert render_dir_template("{year}-{month}", JUNE, tz=UTC) == "2025-06"
 
 
 def test_render_dir_template_invalid_or_dateless_falls_back_empty():
-    assert render_dir_template("{year}/{静态}", JUNE) == ""  # 非法模板
-    assert render_dir_template("{year}/{month}", None) == ""  # 时间缺失
-    assert render_dir_template(None, JUNE) == ""
+    assert render_dir_template("{year}/{静态}", JUNE, tz=UTC) == ""  # 非法模板
+    assert render_dir_template("{year}/{month}", None, tz=UTC) == ""  # 时间缺失
+    assert render_dir_template(None, JUNE, tz=UTC) == ""
     # custom 结构但模板为空 → 平铺
-    assert structure_prefix({"dir_structure": "custom", "dir_template": ""}, {"asset_date": JUNE.isoformat()}) == ""
+    assert structure_prefix({"dir_structure": "custom", "dir_template": ""}, {"asset_date": JUNE.isoformat()}, tz=UTC) == ""
 
 
 def test_asset_date_from_metadata():

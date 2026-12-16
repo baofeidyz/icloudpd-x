@@ -185,6 +185,7 @@ def test_t17_remote_removed_kept_not_deleted(env):
                 role="original_image", expected_size=100,
             )
         )
+        s.flush()  # 父行先落
         s.add(
             LocalFile(
                 resource_id=209, storage_root_id=1, relative_path="removed.jpg",
@@ -205,3 +206,78 @@ def test_t17_remote_removed_kept_not_deleted(env):
     )
     # 也不产生针对它的下载任务
     assert 209 not in plan.task_resource_ids  # 不产生针对已删除资源的下载任务
+
+
+def test_remote_removed_scoped_to_library_multi_account(env):
+    """多账号隔离（审计 B1）：账号 B(库 2) 的本地资源绝不进账号 A 库 1 的
+    远端删除判定——修好前 B 的资源会被误标 REMOTE_REMOVED（数据安全级）。"""
+    from sqlalchemy import select
+
+    from backend.app.reconciliation.reconciler import Reconciler
+
+    with Session(env["engine"]) as s, s.begin():
+        s.add(Account(id=2, opaque_account_key="t2"))
+        s.add(Library(id=2, account_id=2, external_library_id="l2"))
+        s.flush()  # 无 relationship，父行需先落
+        s.add(
+            CloudResource(
+                id=301, library_id=2, external_resource_key="res-b", version_key="v1",
+                role="original_image", expected_size=100,
+            )
+        )
+        s.flush()  # 父行先落
+        s.add(
+            LocalFile(
+                resource_id=301, storage_root_id=1, relative_path="b.jpg",
+                size_bytes=100, verify_level="TRANSFER_VERIFIED", state="ACTIVE",
+            )
+        )
+    (env["storage"] / "b.jpg").write_bytes(b"x" * 100)
+
+    rec = Reconciler(env["session_factory"], TaskQueue(env["session_factory"]))
+    plan = rec.build_plan(1)  # 账号 A 库 1 的扫描
+    assert 301 not in plan.remote_removed_resource_ids
+    # B 的 local_file 完全不受影响
+    with Session(env["engine"]) as s:
+        lf = s.scalars(select(LocalFile).where(LocalFile.resource_id == 301)).one()
+        assert lf.state == "ACTIVE"
+
+
+def test_remote_removed_same_account_still_marked(env):
+    """同库历史资源（有本地文件、不在当前扫描）仍正常标记 REMOTE_REMOVED。"""
+    from backend.app.reconciliation.reconciler import Reconciler
+
+    with Session(env["engine"]) as s, s.begin():
+        s.add(Account(id=2, opaque_account_key="t2"))
+        s.add(Library(id=2, account_id=2, external_library_id="l2"))
+        s.flush()  # 无 relationship，父行需先落
+        s.add(
+            CloudResource(
+                id=209, library_id=1, external_resource_key="res-removed", version_key="v1",
+                role="original_image", expected_size=100,
+            )
+        )
+        s.flush()  # 父行先落
+        s.add(
+            LocalFile(
+                resource_id=209, storage_root_id=1, relative_path="removed.jpg",
+                size_bytes=100, verify_level="TRANSFER_VERIFIED", state="ACTIVE",
+            )
+        )
+        s.add(
+            CloudResource(
+                id=302, library_id=2, external_resource_key="res-b2", version_key="v1",
+                role="original_image", expected_size=100,
+            )
+        )
+        s.add(
+            LocalFile(
+                resource_id=302, storage_root_id=1, relative_path="b2.jpg",
+                size_bytes=100, verify_level="TRANSFER_VERIFIED", state="ACTIVE",
+            )
+        )
+    (env["storage"] / "removed.jpg").write_bytes(b"x" * 100)
+    (env["storage"] / "b2.jpg").write_bytes(b"x" * 100)
+
+    plan = Reconciler(env["session_factory"], TaskQueue(env["session_factory"])).build_plan(1)
+    assert plan.remote_removed_resource_ids == [209]  # 库 1 历史资源，不含库 2 的 302

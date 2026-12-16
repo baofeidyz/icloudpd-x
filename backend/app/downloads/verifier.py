@@ -15,8 +15,6 @@ from dataclasses import dataclass
 from backend.app.domain.dtos import CloudChecksum, DownloadOutcome
 from backend.app.domain.enums import ErrorCode, VerifyLevel
 
-MEDIA_CONTENT_TYPES = ("image/", "video/", "audio/", "application/octet-stream", "binary/")
-
 
 @dataclass(frozen=True, slots=True)
 class TransferEvidence:

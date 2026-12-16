@@ -412,3 +412,237 @@ def test_same_resource_redownload_reuses_same_path(env):
     assert downloader.execute(task_id2, token2).final_state == "VERIFIED"
     files = [p.name for p in env["storage"].iterdir() if p.is_file()]
     assert files == ["photo.jpg"]
+
+
+def _steal_lease(queue, task_id):
+    """模拟 lease 被回收/接管：lease 过期 → recover（state 回 PENDING，token 清空）。"""
+    with queue.session_factory() as s, s.begin():
+        task = s.get(SyncTask, task_id)
+        task.lease_until = datetime.now(UTC) - timedelta(seconds=1)
+    queue.recover_expired_leases()
+
+
+def test_heartbeat_renews_lease_during_download(env, monkeypatch):
+    """长下载心跳：每次 chunk 前续租，bytes_downloaded 持久化。"""
+    adapter, queue, downloader = make_pipeline(env)
+    downloader.LEASE_HEARTBEAT_SECONDS = 0.0  # 每 chunk 触发心跳
+    renewals: list[int] = []
+    orig_renew = queue.renew_lease
+
+    def tracking_renew(task_id, token, bytes_downloaded=None):
+        ok = orig_renew(task_id, token, bytes_downloaded)
+        if ok:
+            renewals.append(bytes_downloaded or 0)
+        return ok
+
+    queue.renew_lease = tracking_renew
+    queue.enqueue([301])
+    task_id, token = queue.claim_next()
+    result = downloader.execute(task_id, token)
+    assert result.final_state == "VERIFIED"
+    assert renewals, "下载过程中应至少发生一次心跳续租"
+    with Session(env["engine"]) as s:
+        task = s.get(SyncTask, task_id)
+        assert task.state == "VERIFIED"
+        assert task.bytes_downloaded == SIZE  # 心跳上报了进度
+
+
+def test_lease_lost_mid_download_aborts_without_commit(env):
+    """下载中途 lease 失效：立即中止，删 .part，不写 DB，不推进任务状态。"""
+    adapter, queue, downloader = make_pipeline(env)
+    downloader.LEASE_HEARTBEAT_SECONDS = 0.0  # 首 chunk 即心跳
+    queue.enqueue([301])
+    task_id, token = queue.claim_next()
+    # 预先偷走 lease：心跳续租将失败
+    _steal_lease(queue, task_id)
+    result = downloader.execute(task_id, token)
+    assert result.final_state == "STALE_LEASE"
+    assert not list(env["storage"].rglob(".part-*"))
+    with Session(env["engine"]) as s:
+        assert s.scalars(select(LocalFile)).all() == []
+        # 任务状态由接管方管理，本 worker 不改写（仍是 PENDING）
+        assert s.get(SyncTask, task_id).state == "PENDING"
+
+
+def test_stale_lease_before_verify_aborts_without_rename(env):
+    """检查点 1：流结束但 mark_verifying 失败 → 不 verify 不 rename 不写 DB。"""
+    adapter, queue, downloader = make_pipeline(env)
+    queue.enqueue([301])
+    task_id, token = queue.claim_next()
+
+    orig_stream = adapter.stream_download
+
+    def stream_then_steal(instruction, write_chunk):
+        outcome = orig_stream(instruction, write_chunk)
+        _steal_lease(queue, task_id)  # 流结束后、mark_verifying 前被接管
+        return outcome
+
+    adapter.stream_download = stream_then_steal
+    result = downloader.execute(task_id, token)
+    assert result.final_state == "STALE_LEASE"
+    assert not list(env["storage"].rglob(".part-*"))
+    final = env["storage"] / build_relative_path("photo.jpg")
+    assert not final.exists()
+    with Session(env["engine"]) as s:
+        assert s.scalars(select(LocalFile)).all() == []
+
+
+def test_stale_lease_before_commit_aborts_without_rename(env):
+    """检查点 2：verify 通过但提交前 lease 失效 → 不 rename 不写 local_file。"""
+    adapter, queue, downloader = make_pipeline(env)
+    queue.enqueue([301])
+    task_id, token = queue.claim_next()
+
+    orig_mark_verifying = queue.mark_verifying
+
+    def verifying_then_steal(tid, tok, bytes_downloaded=None):
+        ok = orig_mark_verifying(tid, tok, bytes_downloaded)
+        if ok:
+            _steal_lease(queue, tid)  # VERIFYING 后、提交前被接管
+        return ok
+
+    queue.mark_verifying = verifying_then_steal
+    result = downloader.execute(task_id, token)
+    assert result.final_state == "STALE_LEASE"
+    final = env["storage"] / build_relative_path("photo.jpg")
+    assert not final.exists()
+    with Session(env["engine"]) as s:
+        assert s.scalars(select(LocalFile)).all() == []
+
+
+def test_integrity_error_race_falls_back_to_dedup_path(env):
+    """同名提交竞态：SELECT（无冲突）与 INSERT 之间另一 worker 插入同路径 →
+    IntegrityError 兜底，确定性 -hash8 回退（rename + 重插一次）。"""
+    from sqlalchemy import event, text
+    from sqlalchemy.orm import Session as SASession
+
+    import backend.app.downloads.downloader as dl_mod
+
+    adapter, queue, downloader = make_pipeline(env)
+    # 冲突方资源必须真实存在（否则触发的是 FK 而非唯一路径约束）
+    with Session(env["engine"]) as s, s.begin():
+        s.add(
+            CloudResource(
+                id=999, library_id=1, external_resource_key="res-other",
+                version_key="v1", role="original_image", original_filename="other.jpg",
+            )
+        )
+    queue.enqueue([301])
+    task_id, token = queue.claim_next()
+    relative = build_relative_path("photo.jpg")
+
+    # 在 upsert 事务的 flush 前（SELECT 已执行完）注入冲突行，
+    # 精确复刻「检查通过但唯一约束冲突」的并发窗口
+    armed = {"on": False}
+
+    def inject_before_flush(session, flush_context, instances):
+        if armed["on"]:
+            armed["on"] = False
+            # 独立连接立即提交（真实竞态中冲突行来自另一个已提交的事务；
+            # 同事务注入会随 IntegrityError 一起回滚）
+            with env["engine"].begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO local_file (resource_id, storage_root_id, relative_path,"
+                        " size_bytes, sha256, verify_level, state)"
+                        " VALUES (999, 1, :rp, 1, 'b64x', 'TRANSFER_VERIFIED', 'ACTIVE')"
+                    ),
+                    {"rp": relative},
+                )
+
+    event.listen(SASession, "before_flush", inject_before_flush)
+
+    orig_commit = dl_mod._atomic_commit
+
+    def commit_then_arm(part_path, fpath):
+        armed["on"] = True  # rename 后、DB upsert 前激活注入
+        return orig_commit(part_path, fpath)
+
+    import pytest
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(dl_mod, "_atomic_commit", commit_then_arm)
+    try:
+        result = downloader.execute(task_id, token)
+    finally:
+        monkeypatch.undo()
+        event.remove(SASession, "before_flush", inject_before_flush)
+
+    assert result.final_state == "VERIFIED"
+    import hashlib as _hashlib
+
+    tag = _hashlib.sha256(b"res-a").hexdigest()[:8]
+    dedup_name = f"photo-{tag}.jpg"
+    dedup = env["storage"] / dedup_name
+    assert dedup.exists()
+    assert dedup.read_bytes() == fake_content("res-a", "v1", SIZE)
+    assert not (env["storage"] / relative).exists()  # 文件已让位给先到者
+    with Session(env["engine"]) as s:
+        rows = {r.resource_id: r for r in s.scalars(select(LocalFile)).all()}
+        assert rows[301].relative_path == dedup_name  # 回退路径落库
+        assert rows[999].relative_path == relative  # 先到者保留干净文件名
+
+
+def test_recover_orphans_walks_full_tree(env):
+    """孤儿恢复全树：子目录下的 .part 删除，未登记深层文件计孤儿，已登记不误计。"""
+    adapter, queue, downloader = make_pipeline(env)
+    # 先正常完成一次下载：子目录布局下 final 路径登记入 DB
+    downloader._layout_prefix_resolver = lambda r: "shared/SharedSync-DA4CA56F"
+    queue.enqueue([301])
+    task_id, token = queue.claim_next()
+    assert downloader.execute(task_id, token).final_state == "VERIFIED"
+
+    root = env["storage"]
+    nested = root / "shared" / "SharedSync-DA4CA56F"
+    (nested / "sub").mkdir(parents=True, exist_ok=True)
+    (nested / "sub" / ".part-abcdef-z.jpg").write_bytes(b"partial")  # 深层 .part
+    (nested / "sub" / "orphan.jpg").write_bytes(b"orphan")  # 深层未登记文件
+    known_rel = "shared/SharedSync-DA4CA56F/photo.jpg"  # env fixture 的资源名
+    assert (root / known_rel).exists()
+
+    stats = recover_orphans(env["session_factory"], 1)
+    assert stats["part_removed"] == 1
+    assert stats["orphan_committed"] == 1  # registered.jpg 已登记，不计
+    assert not (nested / "sub" / ".part-abcdef-z.jpg").exists()
+    assert (nested / "sub" / "orphan.jpg").exists()  # 孤儿保留
+
+
+def test_auth_transient_judgement_uses_routed_adapter(env):
+    """多账号隔离（审计 B3）：_auth 的 CONNECTING 瞬时态判断必须用按资源路由后
+    的 adapter——主账号 CONNECTING 不能让其他账号把真实认证失效误判为短退避。"""
+    adapter_main, queue, downloader = make_pipeline(env)
+    adapter_b, _queue_b, _dl_b = make_pipeline(env)
+    adapter_main.auth_state = lambda: "CONNECTING"  # 主账号：初始化中
+    adapter_b.auth_state = lambda: "AUTHENTICATED"  # 账号 B：会话正常
+
+    downloader.target_resolver = None
+    downloader._target_resolver = lambda resource: (adapter_b, 1)
+    faults = FakeFaults(auth_expired_on_download=True)
+    adapter_b.faults = faults
+
+    queue.enqueue([301])
+    task_id, token = queue.claim_next()
+    result = downloader.execute(task_id, token)
+    # 路由后 adapter（B）非 CONNECTING → 真实认证失效，标 AUTH_REQUIRED
+    # （修复前：读主账号 adapter 的 CONNECTING → 误判瞬时态，5s 短退避死循环）
+    assert result.final_state == "AUTH_REQUIRED"
+    with Session(env["engine"]) as s:
+        assert s.get(SyncTask, task_id).state == "AUTH_REQUIRED"
+
+
+def test_auth_transient_backoff_when_routed_adapter_connecting(env):
+    """反向：路由后 adapter 确实 CONNECTING → 瞬时态短退避，不冻结账号。"""
+    adapter_main, queue, downloader = make_pipeline(env)
+    adapter_b, _queue_b, _dl_b = make_pipeline(env)
+    adapter_main.auth_state = lambda: "AUTHENTICATED"
+    adapter_b.auth_state = lambda: "CONNECTING"
+    downloader._target_resolver = lambda resource: (adapter_b, 1)
+    adapter_b.faults = FakeFaults(auth_expired_on_download=True)
+
+    queue.enqueue([301])
+    task_id, token = queue.claim_next()
+    result = downloader.execute(task_id, token)
+    assert result.final_state == "RETRY_WAIT"
+    with Session(env["engine"]) as s:
+        assert s.get(SyncTask, task_id).state == "RETRY_WAIT"
+    assert queue.paused_account_ids() == set()

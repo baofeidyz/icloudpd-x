@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.domain.enums import LocalFileState, VerifyLevel
@@ -44,15 +44,44 @@ class ScrubService:
         self.session_factory = session_factory
         self.queue = queue
         self.batch_limit = batch_limit
+        # 轮转锚点：上一批次最后一条的 (verified_at|epoch, id)——keyset 分页锚点；
+        # None 表示从头开始。重启归零可接受（仍最终全覆盖）。
+        self._anchor: tuple[datetime, int] | None = None
 
     def run(self) -> ScrubReport:
         report = ScrubReport()
+        epoch = datetime(1970, 1, 1, tzinfo=UTC)
         with self.session_factory() as session:
-            files = session.scalars(
+            # 按 (verified_at, id) 升序（NULL 视作 epoch 优先，最久未校验先查）
+            # + keyset 游标轮转：纯 LIMIT 会固定队头——快筛命中的文件不更新
+            # verified_at，会永久占住名额，尾部文件永不被校验；游标推进让全部
+            # 文件多轮内被覆盖。全量重算 ok 的文件 verified_at=now 自然沉底。
+            sort_key = (func.coalesce(LocalFile.verified_at, epoch), LocalFile.id)
+            query = (
                 select(LocalFile)
                 .where(LocalFile.state == LocalFileState.ACTIVE.value)
+                .order_by(*sort_key)
                 .limit(self.batch_limit)
-            ).all()
+            )
+            if self._anchor is not None:
+                query = query.where(
+                    tuple_(
+                        func.coalesce(LocalFile.verified_at, epoch), LocalFile.id
+                    ) > self._anchor
+                )
+            files = session.scalars(query).all()
+            if not files and self._anchor is not None:
+                # 锚点之后无剩余 → 本轮直接回绕到队头（最久未校验的一批）
+                self._anchor = None
+                files = session.scalars(
+                    select(LocalFile)
+                    .where(LocalFile.state == LocalFileState.ACTIVE.value)
+                    .order_by(*sort_key)
+                    .limit(self.batch_limit)
+                ).all()
+            if files:
+                last = files[-1]
+                self._anchor = (last.verified_at or epoch, last.id)
             for lf in files:
                 report.checked += 1
                 outcome = self._check_file(session, lf)

@@ -1,0 +1,59 @@
+"""账号运行时与同步暂停控制（service 域共享的纯数据结构）。"""
+
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass, field
+
+
+@dataclass
+class SyncControl:
+    paused: bool = False
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def set_paused(self, value: bool) -> None:
+        with self._lock:
+            self.paused = value
+
+    def is_paused(self) -> bool:
+        with self._lock:
+            return self.paused
+
+
+@dataclass
+class AccountRuntime:
+    """一个 Apple 账号的运行时装配：适配器会话、库、存储根、扫描指针。"""
+
+    account_id: int
+    account_key: str
+    adapter: object | None
+    library_external_id: str
+    storage_root_id: int
+    display_name: str | None = None
+    # 备份范围：per-library 扫描指针（external_library_id → {last_scan_run_id, confirmation_run_id}）
+    library_runs: dict[str, dict[str, int | None]] = field(default_factory=dict)
+
+    def run_pointers(self, external_library_id: str) -> dict[str, int | None]:
+        """取（或初始化）某库的扫描指针。"""
+        return self.library_runs.setdefault(
+            external_library_id, {"last_scan_run_id": None, "confirmation_run_id": None}
+        )
+
+    # 主库兼容别名（api-router-split 单源化）：不再存镜像字段，直接读写
+    # primary-library 指针——镜像值与真实指针永不脱节
+    @property
+    def last_scan_run_id(self) -> int | None:
+        return self.run_pointers(self.library_external_id)["last_scan_run_id"]
+
+    @last_scan_run_id.setter
+    def last_scan_run_id(self, value: int | None) -> None:
+        self.run_pointers(self.library_external_id)["last_scan_run_id"] = value
+
+    @property
+    def confirmation_run_id(self) -> int | None:
+        return self.run_pointers(self.library_external_id)["confirmation_run_id"]
+
+    @confirmation_run_id.setter
+    def confirmation_run_id(self, value: int | None) -> None:
+        self.run_pointers(self.library_external_id)["confirmation_run_id"] = value
+

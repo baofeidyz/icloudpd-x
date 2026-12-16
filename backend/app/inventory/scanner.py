@@ -71,7 +71,6 @@ class ScanContext:
     cross_page_duplicate_count: int = 0  # 同路由跨页重复（协议异常）
     unknown_component_count: int = 0
     expected_by_route: dict[str, int] = field(default_factory=dict)  # 云端计数（按路由，可能缺失）
-    current_route: str = "library"
     routes: list[str] = field(default_factory=list)
     problems: list[ScanProblem] = field(default_factory=list)
     final_state: str | None = None  # _finalize 落库后的终态（供进度回调）
@@ -184,9 +183,7 @@ class InventoryScanner:
     ) -> None:
         """多路由顺序枚举（备份范围）：每路由独立分页协议校验与去重。"""
         for route in ctx.routes:
-            ctx.current_route = route
             self._enumerate_pages(session_factory, ctx, route, on_progress)
-        ctx.current_route = ctx.routes[0] if ctx.routes else "library"
 
     def _enumerate_pages(
         self,

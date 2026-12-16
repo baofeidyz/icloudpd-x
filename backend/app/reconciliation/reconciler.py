@@ -241,8 +241,12 @@ def _file_exists_on_disk(session: Session, local_file: LocalFile) -> bool:
 
 
 def _find_remote_removed(session: Session, library_id: int, scan_run_id: int) -> list[int]:
-    """历史备份过、但当前成功扫描不再包含的必需资源 → 仅标记（T17）。"""
+    """历史备份过、但当前成功扫描不再包含的必需资源 → 仅标记（T17）。
 
+    资源集按 library 作用域过滤（多账号隔离，审计主题 B1）：其他账号/库的
+    本地文件绝不进入本库的远端删除判定——否则账号 A 重扫会把账号 B 的
+    已备份资源误标 REMOTE_REMOVED（数据安全级）。
+    """
     current_ids = set(
         session.scalars(
             select(ScanAssetResource.resource_id).where(
@@ -251,7 +255,12 @@ def _find_remote_removed(session: Session, library_id: int, scan_run_id: int) ->
         ).all()
     )
     local_resource_ids = set(
-        session.scalars(select(LocalFile.resource_id).distinct()).all()
+        session.scalars(
+            select(LocalFile.resource_id)
+            .join(CloudResource, CloudResource.id == LocalFile.resource_id)
+            .where(CloudResource.library_id == library_id)
+            .distinct()
+        ).all()
     )
     # 历史见过的资源（任意旧扫描成员）∩ 有本地文件 ∖ 当前扫描
     return sorted(local_resource_ids - current_ids)

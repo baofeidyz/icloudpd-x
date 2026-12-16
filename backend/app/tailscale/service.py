@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import collections
 import json
 import logging
 import os
@@ -212,10 +213,15 @@ class TailscaleService:
             except FileNotFoundError as exc:
                 raise TailscaleError("CLI_MISSING", f"tailscale cli not found: {exc}", 503) from exc
             session = self._new_session(proc)
+            # stderr 排水缓冲：_drain_stderr 线程逐行写入（security-contract-fixes D2）
+            session["stderr_tail"] = collections.deque(maxlen=8)
             self._session = session
 
         reader = threading.Thread(target=self._read_login_output, args=(session,), daemon=True)
         reader.start()
+        # stderr 必须持续排水：PIPE 缓冲（~64KB）写满后 `up` 进程阻塞，会话永久 pending
+        err_reader = threading.Thread(target=self._drain_stderr, args=(session,), daemon=True)
+        err_reader.start()
         return self._snapshot(session)
 
     def _read_login_output(self, session: dict) -> None:
@@ -241,6 +247,24 @@ class TailscaleService:
         rc = proc.wait()
         self._finalize(session, proc_rc=rc)
 
+    def _drain_stderr(self, session: dict) -> None:
+        """stderr 排水线程：写入有界环形缓冲（尾 8 行），进程退出后自然结束。
+
+        内容零日志（可能含网络拓扑细节），仅 _finalize 取错误尾行用。
+        """
+        proc = session["proc"]
+        stderr = proc.stderr
+        if stderr is None:
+            return
+        try:
+            for line in stderr:
+                session["stderr_tail"].append(line.strip()[:300])
+        finally:
+            try:
+                stderr.close()
+            except OSError:
+                pass
+
     def _finalize(self, session: dict, *, proc_rc: int | None = None, error: str | None = None) -> None:
         with self._lock:
             if session["state"] in TERMINAL_STATES:
@@ -256,9 +280,9 @@ class TailscaleService:
                 return
             session["state"] = "failed"
             if error is None and proc_rc is not None:
-                stderr = ""
-                if session["proc"].stderr is not None:
-                    stderr = session["proc"].stderr.read() or ""
+                # 错误尾行取自排水线程的缓冲（不再直接 read stderr——
+                # 排水线程持有管道且 read 可能阻塞/拿不到数据）
+                stderr = "\n".join(session.get("stderr_tail") or [])
                 error = self._err_tail(stderr) or f"up exited with rc={proc_rc}"
             session["error"] = error or "login failed"
             self._stop_proc(session)

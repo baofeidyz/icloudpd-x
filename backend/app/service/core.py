@@ -1,0 +1,211 @@
+"""ServiceContainer 核心：依赖装配与跨域的容器级辅助。"""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+from collections import deque
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
+from backend.app.adapters.base import ICloudAdapter
+from backend.app.domain.completion_evaluator import CompletionEvaluator
+from backend.app.downloads.downloader import ResourceDownloader
+from backend.app.downloads.scrub import ScrubService
+from backend.app.events import EventHub
+from backend.app.inventory.scanner import InventoryScanner
+from backend.app.jobs.queue import TaskQueue
+from backend.app.jobs.worker import DownloadWorker
+from backend.app.persistence.db import create_db_engine
+from backend.app.persistence.models import Base, CloudResource
+from backend.app.persistence.repos import resource_metadata_json
+from backend.app.reconciliation.reconciler import Reconciler
+from backend.app.service.accounts import AccountsMixin
+from backend.app.service.pacing import PacingMixin
+from backend.app.service.runtime import AccountRuntime, SyncControl
+from backend.app.service.scanning import ScanningMixin
+from backend.app.service.syncing import SyncingMixin
+
+logger = logging.getLogger(__name__)
+
+
+class ServiceContainer(AccountsMixin, ScanningMixin, SyncingMixin, PacingMixin):
+    """服务容器：装配 Adapter / 扫描器 / 队列 / Worker / 差异 / 判定。
+
+    按域分模块（service-completion-refactor）：账号装配见 accounts.py、
+    适配器选择见 adapters.py、扫描编排见 scanning.py、同步编排见 syncing.py、
+    节流画像见 pacing.py。本类只保留装配与容器级辅助。
+    """
+
+    def __init__(
+        self,
+        db_url: str | None = None,
+        adapter: ICloudAdapter | None = None,
+        storage_root_path: str = "/photos",
+        storage_root_id: int = 1,
+        worker_count: int = 1,
+    ) -> None:
+        engine = create_db_engine(db_url)
+        Base.metadata.create_all(engine)  # 迁移由 alembic 负责；此处兜底（测试环境）
+        self.session_factory: sessionmaker[Session] = sessionmaker(
+            bind=engine, expire_on_commit=False
+        )
+        self.hub = EventHub()
+        self.sync_control = SyncControl()
+        from backend.app.service.adapters import _default_fake_adapter
+
+        self.adapter = adapter or _default_fake_adapter()
+        # 适配器种类（real/fake/unavailable）：经 API 诚实披露，防止假登录误导
+        self.adapter_kind: str = getattr(self.adapter, "kind", "fake")
+        # 下载 URL 持久化兜底（审计 C2）：real adapter 重启后注册表为空，
+        # 经此回调从 DB metadata_json 恢复扫描时登记的下载 URL
+        provider = getattr(self.adapter, "set_metadata_provider", None)
+        if provider is not None:
+            provider(self._resource_metadata_provider)
+        self.queue = TaskQueue(self.session_factory, hub=self.hub)
+        self.downloader = ResourceDownloader(
+            self.adapter,
+            self.session_factory,
+            self.queue,
+            storage_root_id=storage_root_id,
+            target_resolver=self.resolve_download_target,
+            layout_prefix_resolver=self._download_relative_prefix,
+        )
+        self.worker = DownloadWorker(self.session_factory, self.queue, self.downloader)
+        # 暂停检查注入：用户点「暂停同步」后，进行中的流式下载立即中断（chunk 级）
+        pause_setter = getattr(self.downloader, "set_pause_check", None)
+        if callable(pause_setter):
+            pause_setter(self.sync_control.is_paused)
+        self.reconciler = Reconciler(self.session_factory, self.queue)
+        self.evaluator = CompletionEvaluator(self.session_factory)
+        self.scrub = ScrubService(self.session_factory, self.queue)
+        self.scanner = InventoryScanner(self.adapter)
+        self.storage_root_path = storage_root_path
+        self.storage_root_id = storage_root_id
+        # 迁移 preview 登记表（内存）：migration_id -> {"path", "candidate_ids"}
+        # 候选明细本身持久化在 migration_candidate 表；此表仅支撑 apply 的 id 寻址。
+        self.migration_previews: dict[str, dict] = {}
+        # ---------- 多账号体系 ----------
+        # account_id → 运行时（adapter、库、存储根、最近扫描）。单账号部署行为
+        # 与旧版完全一致（首个账号沿用 storage_root_id=1 / PHOTOS_DIR 根）。
+        self.account_runtimes: dict[int, AccountRuntime] = {}
+        self.account_order: list[int] = []
+        self._accounts_lock = threading.Lock()
+        # 主账号兼容别名（account_id/library_id/last_scan_run_id/confirmation_run_id）
+        # 为派生 property（见类尾部）：单一事实源 = primary_runtime 的库指针；
+        # 无主账号时的写入落入 _legacy_* 兜底位（测试/装配前赋值路径）
+        self._legacy_account_id: int | None = None
+        self._legacy_library_id: str | None = None
+        self._legacy_last_scan_run_id: int | None = None
+        self._legacy_confirmation_run_id: int | None = None
+        self._workers: list[threading.Thread] = []
+        # 批次节流画像（WebUI 展示）：每个 worker 的本批进度/上限/批间休息截止
+        self._pacing_lock = threading.Lock()
+        self._pacing_states: list[dict] = []
+        # 全局在途下载数（正在 execute 的任务）：批间休息须等其归零再倒计时
+        self._inflight_downloads = 0
+        self._scan_lock = threading.Lock()  # 禁止并发扫描（spec §13，全局）
+        # ---------- 扫描实时进度（WebUI 进度面板与日志的数据源） ----------
+        # account_id → 最近一次扫描的实时进度（含终态，直到下次扫描覆盖）
+        self._scan_progress: dict[int, dict] = {}
+        self._scan_logs: deque[dict] = deque(maxlen=500)  # 环形日志，seq 单调递增
+        self._scan_log_seq = 0
+        self._scan_progress_lock = threading.Lock()
+
+    def _resource_metadata_provider(self, resource_key: str, version_key: str):
+        """从 DB 读取资源元数据（含扫描时登记的下载 URL）。"""
+
+
+        with self.session_factory() as session:
+            record = session.scalars(
+                select(CloudResource).where(
+                    CloudResource.external_resource_key == resource_key,
+                    CloudResource.version_key == version_key,
+                )
+            ).first()
+            if record is None:
+                return None
+            return resource_metadata_json(record) or None
+
+    # ---------- 容器级辅助 ----------
+
+    def adapter_ready(self) -> bool:
+        """adapter 初始化完成与否：后台会话恢复进行中时为 CONNECTING。
+
+        fake 等无 auth_state 能力的适配器视为始终就绪。
+        """
+        state = getattr(self.adapter, "auth_state", None)
+        if state is None:
+            return True
+        try:
+            return state() != "CONNECTING"
+        except Exception:  # noqa: BLE001 —— 状态查询失败不阻塞启动
+            return True
+
+    # ---------- 主账号兼容别名（派生 property，单一事实源见 runtime.library_runs）----------
+
+    @property
+    def account_id(self) -> int | None:
+        rt = self.primary_runtime()
+        return rt.account_id if rt is not None else self._legacy_account_id
+
+    @account_id.setter
+    def account_id(self, value: int | None) -> None:
+        if self.primary_runtime() is None:
+            self._legacy_account_id = value
+
+    @property
+    def library_id(self) -> str | None:
+        rt = self.primary_runtime()
+        return rt.library_external_id if rt is not None else self._legacy_library_id
+
+    @library_id.setter
+    def library_id(self, value: str | None) -> None:
+        if self.primary_runtime() is None:
+            self._legacy_library_id = value
+
+    @property
+    def last_scan_run_id(self) -> int | None:
+        rt = self.primary_runtime()
+        if rt is not None:
+            return rt.last_scan_run_id
+        return self._legacy_last_scan_run_id
+
+    @last_scan_run_id.setter
+    def last_scan_run_id(self, value: int | None) -> None:
+        rt = self.primary_runtime()
+        if rt is None:
+            self._legacy_last_scan_run_id = value
+        else:
+            rt.last_scan_run_id = value
+
+    @property
+    def confirmation_run_id(self) -> int | None:
+        rt = self.primary_runtime()
+        if rt is not None:
+            return rt.confirmation_run_id
+        return self._legacy_confirmation_run_id
+
+    @confirmation_run_id.setter
+    def confirmation_run_id(self, value: int | None) -> None:
+        rt = self.primary_runtime()
+        if rt is None:
+            self._legacy_confirmation_run_id = value
+        else:
+            rt.confirmation_run_id = value
+
+    def _dir_timezone(self):
+        """目录时间换算的显式时区：TZ 环境变量 → ZoneInfo，失败回退 UTC。
+
+        审计遗留修复：存储布局的拍摄时间换算不再依赖宿主进程隐式本地时区。
+        """
+        name = os.environ.get("TZ", "").strip()
+        if name:
+            try:
+                return ZoneInfo(name)
+            except Exception:  # noqa: BLE001 —— 非法 TZ 名诚实回退 UTC
+                logger.warning("invalid TZ %r; directory time conversion falls back to UTC", name)
+        return ZoneInfo("UTC")

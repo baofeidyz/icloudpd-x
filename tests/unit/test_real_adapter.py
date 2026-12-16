@@ -535,3 +535,109 @@ def test_fetch_page_reuses_generator(tmp_path):
     assert page3.terminal is True
     assert album.requests == 1  # 未重放
     assert page1.expected_total == 10
+
+
+def _fake_album(assets):
+    class FakeAlbum:
+        def __init__(self):
+            self._assets = assets
+
+        @property
+        def photos(self):
+            yield from self._assets
+
+        def __len__(self):
+            return len(self._assets)
+
+    return FakeAlbum()
+
+
+def test_expected_total_resolved_for_album_route(tmp_path):
+    """审计 #4：非主库路由（album:）此前 _album 未赋值 → expected_total 静默 None。
+    修复后相簿路由也返回真实云端计数。"""
+    adapter, _ = _authenticated_adapter(tmp_path)
+    fake_pa = FakePhotoAsset(
+        {"recordName": "M", "fields": {}}, {"recordName": "A", "fields": {}}, {}, filename="x.jpg"
+    )
+    album = _fake_album([fake_pa] * 7)
+
+    class Photos:
+        albums = {"旅行": album}
+
+    adapter._service.photos = Photos()
+    page = adapter.fetch_page("album:旅行", None, 4)
+    assert len(page.assets) == 4
+    assert page.expected_total == 7  # 相簿自己的计数，而非 None
+
+
+def test_expected_total_resolved_for_shared_lib_route(tmp_path):
+    """shared-lib: 路由同样统一赋值 _album，计数校验生效。"""
+    adapter, _ = _authenticated_adapter(tmp_path)
+    fake_pa = FakePhotoAsset(
+        {"recordName": "M", "fields": {}}, {"recordName": "A", "fields": {}}, {}, filename="x.jpg"
+    )
+    shared_album = _fake_album([fake_pa] * 3)
+
+    class Lib:
+        @property
+        def all(self):
+            return shared_album
+
+    class Photos:
+        shared_libraries = {"SharedSync-AB": Lib()}
+        private_libraries = {}
+
+    adapter._service.photos = Photos()
+    page = adapter.fetch_page("shared-lib:SharedSync-AB", None, 2)
+    assert page.expected_total == 3
+
+
+def test_expected_total_cache_isolated_per_route(tmp_path):
+    """审计 #4：计数缓存按路由键控——路由切换不得读到其他路由的总数。"""
+    adapter, _ = _authenticated_adapter(tmp_path)
+    fake_pa = FakePhotoAsset(
+        {"recordName": "M", "fields": {}}, {"recordName": "A", "fields": {}}, {}, filename="x.jpg"
+    )
+    primary = _fake_album([fake_pa] * 10)
+    album = _fake_album([fake_pa] * 4)
+
+    class Lib:
+        @property
+        def all(self):
+            return primary
+
+    class Photos:
+        private_libraries = {"lib": Lib()}
+        albums = {"X": album}
+
+    adapter._service.photos = Photos()
+    page_lib = adapter.fetch_page("library", None, 4)  # 非终端页 → 缓存 library=10
+    page_album = adapter.fetch_page("album:X", None, 4)
+    assert page_lib.expected_total == 10
+    assert page_album.expected_total == 4  # 不串 library 的缓存值
+
+
+def test_resume_attempt_does_not_override_manual_login(tmp_path):
+    """审计 #5：手动登录接管（_resuming=False）后，在途恢复尝试直接放弃，
+    不触碰 _service/_state。"""
+    calls = {"built": 0}
+
+    class MockService:
+        requires_2fa = False
+
+    def factory(u, p, c):
+        calls["built"] += 1
+        return MockService()
+
+    adapter = RealICloudAdapter(
+        config_dir=str(tmp_path / "config"), service_factory=factory
+    )
+    # 模拟手动登录已接管：状态为认证态、_resuming 被清
+    adapter._resuming = False
+    adapter._state = "AUTHENTICATED"
+    adapter._service = MockService()
+    adapter._domain = "com"
+
+    adapter._resume_attempt("user@icloud.com", "com")
+    assert calls["built"] == 0  # service factory 未被调用（未触碰恢复流程）
+    assert adapter.auth_state() == "AUTHENTICATED"

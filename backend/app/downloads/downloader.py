@@ -17,13 +17,16 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.adapters.base import (
@@ -53,7 +56,15 @@ class ExecutionResult:
     retry_after_seconds: int | None = None
 
 
+class LeaseLostError(Exception):
+    """下载中途 lease 失效（被回收/被新 worker 接管）：立即中止，不落盘不写库。"""
+
+
 class ResourceDownloader:
+    # 心跳续租间隔：默认 lease 600s，30s 续一次余量充足；
+    # 续租同时持久化 bytes_downloaded（进度上报点）
+    LEASE_HEARTBEAT_SECONDS = 30.0
+
     def __init__(
         self,
         adapter: ICloudAdapter,
@@ -149,7 +160,7 @@ class ResourceDownloader:
         except RateLimitedError as exc:
             return self._retry(task_id, lease_token, ErrorCode.RATE_LIMITED, "rate limited on URL resolve", exc.retry_after_seconds)
         except AuthRequiredError as exc:
-            return self._auth(task_id, lease_token, exc.message)
+            return self._auth(task_id, lease_token, exc.message, adapter)
         except DownloadURLExpiredError:
             return self._retry(task_id, lease_token, ErrorCode.TRANSFER_FAILED, "url expired on resolve", None)
         except AdapterError as exc:
@@ -158,12 +169,20 @@ class ResourceDownloader:
         sha = hashlib.sha256()
         bytes_written = 0
         outcome: DownloadOutcome | None = None
+        last_heartbeat = time.monotonic()
         try:
             def write_chunk(chunk: bytes) -> None:
-                nonlocal bytes_written
+                nonlocal bytes_written, last_heartbeat
                 # 暂停检查（每 chunk 级）：用户点暂停后，正在下载的文件立即中断
                 if self._pause_check is not None and self._pause_check():
                     raise DownloadPausedError("PAUSED", "paused by user")
+                # 心跳续租（节流）：长下载（>lease 时长的大视频）不因租约过期
+                # 被回收回队、再被新 worker 双写；续租失败立即中止本次执行
+                now = time.monotonic()
+                if now - last_heartbeat >= self.LEASE_HEARTBEAT_SECONDS:
+                    if not self.queue.renew_lease(task_id, lease_token, bytes_written):
+                        raise LeaseLostError(f"task {task_id}: lease lost mid-download")
+                    last_heartbeat = now
                 with open(part_path, "ab") as f:
                     f.write(chunk)
                 sha.update(chunk)
@@ -174,6 +193,10 @@ class ResourceDownloader:
                         entry["bytes_written"] = bytes_written
 
             outcome = adapter.stream_download(instruction, write_chunk)
+        except LeaseLostError:
+            _cleanup(part_path)
+            logger.warning("task %s aborted: lease lost mid-download", task_id)
+            return ExecutionResult(task_id, "STALE_LEASE", error_code=ErrorCode.UNKNOWN)
         except OSError as exc:
             # 磁盘满/只读卷/权限错误：暂停相关任务并告警（spec §8；T13）
             _cleanup(part_path)
@@ -191,7 +214,7 @@ class ResourceDownloader:
             return ExecutionResult(task_id, "PENDING", error_code=None)
         except AuthRequiredError as exc:
             _cleanup(part_path)
-            return self._auth(task_id, lease_token, exc.message)
+            return self._auth(task_id, lease_token, exc.message, adapter)
         except DownloadURLExpiredError as exc:
             _cleanup(part_path)
             # URL 过期（410/401/403/421）：先单查刷新该资源的新鲜 URL，
@@ -215,42 +238,32 @@ class ResourceDownloader:
 
         # ---- 校验 ----
         assert outcome is not None
-        self.queue.mark_verifying(task_id, lease_token)
+        # 检查点 1：流结束时 lease 已被接管 → 立即中止（不 verify 不 rename 不写 DB）
+        if not self.queue.mark_verifying(task_id, lease_token, bytes_written):
+            _cleanup(part_path)
+            logger.warning("task %s aborted before verify: lease lost", task_id)
+            return ExecutionResult(task_id, "STALE_LEASE", error_code=ErrorCode.UNKNOWN)
         evidence = TransferEvidence(sha256_hex=sha.hexdigest(), bytes_written=bytes_written, outcome=outcome)
         verdict = verify_transfer(evidence, resource.expected_size, _cloud_checksum(resource))
 
         if verdict.level in (VerifyLevel.TRANSFER_VERIFIED, VerifyLevel.REMOTE_HASH_VERIFIED):
+            # 检查点 2：提交前二次校验 lease 归属（renew 顺带续租，把残窗缩到最小）
+            if not self.queue.renew_lease(task_id, lease_token, bytes_written):
+                _cleanup(part_path)
+                logger.warning("task %s aborted before commit: lease lost", task_id)
+                return ExecutionResult(task_id, "STALE_LEASE", error_code=ErrorCode.UNKNOWN)
             # ---- 原子提交：fsync → rename → fsync 目录 ----
             _atomic_commit(part_path, final_path)
-            with self.session_factory() as session, session.begin():
-                existing = session.scalars(
-                    select(LocalFile).where(
-                        LocalFile.storage_root_id == storage_root_id,
-                        LocalFile.relative_path == relative,
-                    )
-                ).first()
-                if existing is not None:
-                    # 同路径重下（原子 rename 已覆盖）：更新记录而非新增
-                    existing.size_bytes = bytes_written
-                    existing.sha256 = sha.hexdigest()
-                    existing.verify_level = verdict.level.value
-                    existing.state = "ACTIVE"
-                    existing.verified_at = datetime.now(UTC)
-                else:
-                    session.add(
-                        LocalFile(
-                            resource_id=resource.id,
-                            storage_root_id=storage_root_id,
-                            relative_path=relative,
-                            size_bytes=bytes_written,
-                            sha256=sha.hexdigest(),
-                            verify_level=verdict.level.value,
-                            state="ACTIVE",
-                            verified_at=datetime.now(UTC),
-                        )
-                    )
+            # DB 落库；同名竞态由 IntegrityError 兜底（确定性回退，见方法 docstring）
+            self._upsert_local_file(
+                storage_root_id, resource, relative, final_path, bytes_written, verdict,
+                sha.hexdigest(),
+            )
             if self.queue.mark_verified(task_id, lease_token):
                 return ExecutionResult(task_id, "VERIFIED", verify_level=verdict.level)
+            # 检查点 3（残窗）：文件已提交但终态推进被拒。文件与记录均已落盘，
+            # 新 worker 重下同一资源时原子 rename 同路径覆盖（T06 既有语义，安全）
+            logger.warning("task %s verified but lease lost at final transition", task_id)
             return ExecutionResult(task_id, "STALE_LEASE", error_code=ErrorCode.UNKNOWN)
 
         # ---- 校验失败：清理 .part，按退避重试 ----
@@ -261,6 +274,67 @@ class ResourceDownloader:
 
     # ---------- 失败路径 ----------
 
+    def _upsert_local_file(
+        self,
+        storage_root_id: int,
+        resource: CloudResource,
+        relative: str,
+        final_path: Path,
+        bytes_written: int,
+        verdict: Any,
+        sha_hex: str,
+    ) -> None:
+        """local_file 落库（含同名提交竞态兜底）。
+
+        `_dedup_relative_path` 是 check-then-act：检查与插入之间另一 worker 可能
+        插入同路径。DB 对 (storage_root_id, relative_path) 的唯一约束是最终防线：
+        捕 IntegrityError 后按 resource_key hash8 计算确定性去重路径（与下载顺序
+        无关），rename 已提交文件后重插一次。同资源重下走 UPDATE 分支，不受影响。
+        """
+        for attempt in (0, 1):
+            try:
+                with self.session_factory() as session, session.begin():
+                    existing = session.scalars(
+                        select(LocalFile).where(
+                            LocalFile.storage_root_id == storage_root_id,
+                            LocalFile.relative_path == relative,
+                        )
+                    ).first()
+                    if existing is not None:
+                        # 同路径重下（原子 rename 已覆盖）：更新记录而非新增
+                        existing.size_bytes = bytes_written
+                        existing.sha256 = sha_hex
+                        existing.verify_level = verdict.level.value
+                        existing.state = "ACTIVE"
+                        existing.verified_at = datetime.now(UTC)
+                    else:
+                        session.add(
+                            LocalFile(
+                                resource_id=resource.id,
+                                storage_root_id=storage_root_id,
+                                relative_path=relative,
+                                size_bytes=bytes_written,
+                                sha256=sha_hex,
+                                verify_level=verdict.level.value,
+                                state="ACTIVE",
+                                verified_at=datetime.now(UTC),
+                            )
+                        )
+                return
+            except IntegrityError:
+                if attempt == 1:
+                    # 第二次仍冲突（理论不可能：同资源仅一个活动任务 + 确定性后缀）
+                    raise
+                dedup = _dedup_name(resource, relative)
+                dedup_path = final_path.parent / PurePosixPath(dedup).name
+                logger.warning(
+                    "unique-path race on %s; resource %s falls back to %s",
+                    relative, resource.external_resource_key, dedup,
+                )
+                os.replace(final_path, dedup_path)
+                relative = dedup
+                final_path = dedup_path
+
     def _dedup_relative_path(
         self, storage_root_id: int, resource: CloudResource, relative: str
     ) -> str:
@@ -269,7 +343,8 @@ class ResourceDownloader:
         - 同资源重下：路径不变（原子 rename 覆盖，既有语义）；
         - 不同资源同名（如两台设备的 IMG_1234.HEIC）：hash 取自 resource_key，
           确定性且与下载顺序无关；先到者保留干净文件名，后到者带后缀落盘。
-        DB 对 (storage_root_id, relative_path) 有唯一约束，此检查防止 IntegrityError。
+        DB 对 (storage_root_id, relative_path) 有唯一约束，此检查防止 IntegrityError；
+        检查与插入之间的竞态由 _upsert_local_file 的 IntegrityError 兜底。
         """
         with self.session_factory() as session:
             clash = session.scalars(
@@ -280,10 +355,7 @@ class ResourceDownloader:
             ).first()
         if clash is None or clash.resource_id == resource.id:
             return relative
-        path = PurePosixPath(relative)
-        tag = hashlib.sha256(resource.external_resource_key.encode()).hexdigest()[:8]
-        dedup_name = f"{path.stem}-{tag}{path.suffix}"
-        dedup = str(path.with_name(dedup_name))
+        dedup = _dedup_name(resource, relative)
         logger.info(
             "filename collision on %s; resource %s falls back to %s",
             relative, resource.external_resource_key, dedup,
@@ -297,10 +369,14 @@ class ResourceDownloader:
         self.queue.mark_retry_wait(task_id, lease_token, code, message, retry_after)
         return ExecutionResult(task_id, "RETRY_WAIT", error_code=code, retry_after_seconds=retry_after)
 
-    def _auth(self, task_id: int, lease_token: str, message: str) -> ExecutionResult:
+    def _auth(
+        self, task_id: int, lease_token: str, message: str, adapter: ICloudAdapter
+    ) -> ExecutionResult:
         # adapter 初始化中（后台会话恢复未完成）属瞬时态：短退避重试，
-        # 不标 AUTH_REQUIRED——单个僵尸标记会经 paused_by_auth 冻结整个队列
-        state = getattr(self.adapter, "auth_state", lambda: "")()
+        # 不标 AUTH_REQUIRED——单个僵尸标记会冻结其所属账号的任务认领。
+        # 必须用【按资源路由后】的 adapter 判断（多账号隔离，审计主题 B3）：
+        # 主账号 CONNECTING 与其他账号的认证失效互不相干。
+        state = getattr(adapter, "auth_state", lambda: "")()
         if state == "CONNECTING":
             return self._retry(
                 task_id, lease_token, ErrorCode.AUTH_REQUIRED,
@@ -313,12 +389,22 @@ class ResourceDownloader:
 # ---------- 崩溃恢复（T06） ----------
 
 
-def recover_orphans(session_factory: sessionmaker[Session], storage_root_id: int) -> dict[str, int]:
-    """识别 .part 残留与孤儿已提交文件。
+def _dedup_name(resource: CloudResource, relative: str) -> str:
+    """确定性去重路径：-<hash8(resource_key)> 后缀，与下载顺序无关。"""
+    path = PurePosixPath(relative)
+    tag = hashlib.sha256(resource.external_resource_key.encode()).hexdigest()[:8]
+    dedup_name = f"{path.stem}-{tag}{path.suffix}"
+    return str(path.with_name(dedup_name))
 
-    - .part 文件：直接删除（内容未验证，且源任务会重新下载）。
-    - 已提交但无 local_file 记录的确定性路径文件：保留（rename 安全覆盖），
-      记录计数。不得仅凭其存在认定成功。
+
+def recover_orphans(session_factory: sessionmaker[Session], storage_root_id: int) -> dict[str, int]:
+    """识别 .part 残留与孤儿已提交文件（os.walk 全树，覆盖子目录布局）。
+
+    - .part 文件：任意深度直接删除（内容未验证，且源任务会重新下载）。
+    - 已提交但无 local_file 记录的文件：保留（rename 安全覆盖），记录计数。
+      判定键为相对存储根的 POSIX 路径（与 DB relative_path 一致）。
+      隔离文件 .corrupt-* 的路径在隔离时已更新入 DB，不会误计。
+    不得仅凭文件存在认定成功。
     """
     stats = {"part_removed": 0, "orphan_committed": 0}
     with session_factory() as session:
@@ -336,12 +422,16 @@ def recover_orphans(session_factory: sessionmaker[Session], storage_root_id: int
 
     if not root_path.exists():
         return stats
-    for entry in root_path.iterdir():
-        if entry.name.startswith(".part-"):
-            _cleanup(entry)
-            stats["part_removed"] += 1
-        elif entry.is_file() and entry.name not in known_relative:
-            stats["orphan_committed"] += 1  # 保留；重新下载时原子覆盖
+    for dirpath, _dirnames, filenames in os.walk(root_path):
+        for name in filenames:
+            entry = Path(dirpath) / name
+            if name.startswith(".part-"):
+                _cleanup(entry)
+                stats["part_removed"] += 1
+                continue
+            rel = entry.relative_to(root_path).as_posix()
+            if rel not in known_relative:
+                stats["orphan_committed"] += 1  # 保留；重新下载时原子覆盖
     return stats
 
 

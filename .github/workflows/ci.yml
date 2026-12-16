@@ -14,6 +14,10 @@ jobs:
         with:
           python-version: "3.13"
       - run: uv sync
+      # 依赖双轨门禁：按 requirements.txt 头部的原始命令重新导出，diff 非空 = pyproject 改动后忘 re-export
+      - run: |
+          uv export --format requirements-txt --no-dev --no-emit-project --project . -o requirements.txt
+          git diff --exit-code -- requirements.txt
       - run: uv run ruff check backend tests
       - run: uv run pytest -q -m "not real_icloud"
 
@@ -24,10 +28,17 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
       - run: npm ci
+        working-directory: frontend
+      # 测试防线先于构建：纯函数（节流/CSRF 重试）失败即阻断
+      - run: npm run test
         working-directory: frontend
       - run: npm run build
         working-directory: frontend
+      # i18n 键一致性门禁：五 locale 键集合必须一致且无重复键
+      - run: node scripts/check-i18n-keys.mjs
 
   docker-multiarch:
     runs-on: ubuntu-latest
@@ -42,9 +53,13 @@ jobs:
           context: .
           platforms: linux/amd64
           push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
       - name: Build arm64
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/arm64
           push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
