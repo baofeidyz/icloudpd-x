@@ -1,0 +1,119 @@
+"""Scrub 测试：T10 场景（截断/损坏/移除）→ 校验失败 → 修复任务，原件保留。"""
+
+from __future__ import annotations
+
+import hashlib
+
+import pytest
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import Session, sessionmaker
+
+from backend.app.domain.enums import LocalFileState, VerifyLevel
+from backend.app.downloads.scrub import ScrubService
+from backend.app.jobs.queue import TaskQueue
+from backend.app.persistence.db import _set_sqlite_pragmas
+from backend.app.persistence.models import (
+    Account,
+    Base,
+    CloudResource,
+    Library,
+    LocalFile,
+    StorageRoot,
+)
+
+CONTENT = b"A" * 2048
+
+
+@pytest.fixture()
+def env(tmp_path):
+    eng = create_engine(f"sqlite+pysqlite:///{tmp_path/'s.db'}")
+    event.listen(eng, "connect", _set_sqlite_pragmas)
+    Base.metadata.create_all(eng)
+    storage = tmp_path / "photos"
+    storage.mkdir()
+    with Session(eng) as s, s.begin():
+        s.add(Account(id=1, opaque_account_key="t"))
+        s.add(Library(id=1, account_id=1, external_library_id="l"))
+        s.add(StorageRoot(id=1, label="photos", root_path=str(storage)))
+        s.flush()
+        s.add(
+            CloudResource(
+                id=401, library_id=1, external_resource_key="res-scrub", version_key="v1",
+                role="original_image", original_filename="img.jpg", expected_size=len(CONTENT),
+            )
+        )
+    sf = sessionmaker(bind=eng, expire_on_commit=False)
+
+    def add_local(rel, content, with_mtime=True):
+        p = storage / rel
+        p.write_bytes(content)
+        stat = p.stat()
+        with Session(eng) as s, s.begin():
+            s.add(
+                LocalFile(
+                    resource_id=401, storage_root_id=1, relative_path=rel,
+                    size_bytes=len(content), sha256=hashlib.sha256(content).hexdigest(),
+                    verify_level=VerifyLevel.TRANSFER_VERIFIED.value, state="ACTIVE",
+                    mtime_ns=stat.st_mtime_ns if with_mtime else None,
+                )
+            )
+
+    return {"engine": eng, "session_factory": sf, "storage": storage, "add_local": add_local}
+
+
+def test_intact_file_passes_fast(env):
+    env["add_local"]("ok.jpg", CONTENT)
+    report = ScrubService(env["session_factory"], TaskQueue(env["session_factory"])).run()
+    assert report.checked == 1
+    assert report.corrupt == []
+    assert report.fast_screen_hit == 0  # mtime/size 未变 → 直接跳过
+
+
+def test_corrupt_file_detected_and_repair_task_created(env):
+    """T10：内容损坏 → CORRUPT + 修复任务；异常原件保留（隔离）。"""
+    env["add_local"]("bad.jpg", CONTENT, with_mtime=False)
+    # 篡改内容（同大小不同字节，T09 精神）
+    (env["storage"] / "bad.jpg").write_bytes(b"B" * len(CONTENT))
+    report = ScrubService(env["session_factory"], TaskQueue(env["session_factory"])).run()
+    assert report.corrupt == [1]
+    assert report.repair_task_ids  # 修复任务已生成
+
+    with Session(env["engine"]) as s:
+        lf = s.get(LocalFile, 1)
+        assert lf.state == LocalFileState.QUARANTINED.value
+        assert lf.verify_level == VerifyLevel.CORRUPT.value
+    # 原件仍在（隔离命名），未删除
+    quarantined = list(env["storage"].glob(".corrupt-*"))
+    assert len(quarantined) == 1
+
+
+def test_truncated_file_detected(env):
+    """T10：文件截断（大小变化）→ 重算哈希不符 → CORRUPT。"""
+    env["add_local"]("trunc.jpg", CONTENT, with_mtime=False)
+    (env["storage"] / "trunc.jpg").write_bytes(CONTENT[:100])
+    report = ScrubService(env["session_factory"], TaskQueue(env["session_factory"])).run()
+    assert report.corrupt == [1]
+
+
+def test_removed_file_marked_missing(env):
+    """T10：文件被移除 → MISSING（不删除 DB 记录，等待差异计算）。"""
+    env["add_local"]("gone.jpg", CONTENT, with_mtime=False)
+    (env["storage"] / "gone.jpg").unlink()
+    report = ScrubService(env["session_factory"], TaskQueue(env["session_factory"])).run()
+    assert report.missing_on_disk == [1]
+    with Session(env["engine"]) as s:
+        assert s.get(LocalFile, 1).state == LocalFileState.MISSING.value
+
+
+def test_mtime_change_with_same_content_ok(env):
+    """mtime 变化触发重算，但内容未变 → 不误报。"""
+    env["add_local"]("touched.jpg", CONTENT, with_mtime=False)
+    import os
+
+    os.utime(env["storage"] / "touched.jpg", ns=(1_000_000_000, 1_000_000_000))
+    report = ScrubService(env["session_factory"], TaskQueue(env["session_factory"])).run()
+    assert report.corrupt == []
+    with Session(env["engine"]) as s:
+        lf = s.get(LocalFile, 1)
+        assert lf.state == LocalFileState.ACTIVE.value
+        assert lf.verified_at is not None

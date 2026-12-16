@@ -1,0 +1,386 @@
+"""下载执行器（spec §8 下载流程）。
+
+时序（防假成功核心）：
+  claim(DOWNLOADING) → 流式写 .part + 计 SHA-256 → VERIFYING
+  → verify_transfer → fsync → 原子 rename（同文件系统）→ fsync 父目录
+  → DB 插入 local_file → VERIFIED
+
+崩溃窗口与恢复（T06）：
+- 流中崩溃 → .part 残留，lease 过期回收 → PENDING；恢复时清理 .part。
+- rename 后、DB 前崩溃 → 孤儿已提交文件；恢复阶段识别后保留并重新走
+  下载（原子 rename 同路径覆盖的是同资源未验证文件，非静默跨资源覆盖）。
+- 不得仅凭路径存在认定成功。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
+from backend.app.adapters.base import (
+    AdapterError,
+    AuthRequiredError,
+    DownloadPausedError,
+    DownloadURLExpiredError,
+    ICloudAdapter,
+    RateLimitedError,
+)
+from backend.app.domain.dtos import DownloadOutcome
+from backend.app.domain.enums import ErrorCode, VerifyLevel
+from backend.app.domain.path_policy import build_relative_path
+from backend.app.downloads.verifier import TransferEvidence, verify_transfer
+from backend.app.jobs.queue import TaskQueue
+from backend.app.persistence.models import CloudResource, LocalFile, StorageRoot, SyncTask
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ExecutionResult:
+    task_id: int
+    final_state: str
+    verify_level: VerifyLevel | None = None
+    error_code: ErrorCode | None = None
+    retry_after_seconds: int | None = None
+
+
+class ResourceDownloader:
+    def __init__(
+        self,
+        adapter: ICloudAdapter,
+        session_factory: sessionmaker[Session],
+        queue: TaskQueue,
+        storage_root_id: int,
+        target_resolver: Callable[[CloudResource], tuple[ICloudAdapter, int]] | None = None,
+        layout_prefix_resolver: Callable[[CloudResource], str] | None = None,
+    ) -> None:
+        self.adapter = adapter
+        self.session_factory = session_factory
+        self.queue = queue
+        self.storage_root_id = storage_root_id
+        # 多账号路由：按资源所属账号解析 (adapter, storage_root_id)；None → 单账号
+        self._target_resolver = target_resolver
+        # 存储布局：按资源所属图库解析子目录前缀（personal/shared/<图库名>）；None → 平铺（旧布局兼容）
+        self._layout_prefix_resolver = layout_prefix_resolver
+        # 暂停检查（由容器注入 sync_control.is_paused）：中断进行中的流式下载
+        self._pause_check: Callable[[], bool] | None = None
+        # 实时下载画像（仅内存）：task_id → {file_name, bytes_written, total_bytes}；
+        # 经 /api/v1/status 暴露给 WebUI 进度面板，重启即清空（不影响正确性）
+        import threading as _threading
+
+        self._active_lock = _threading.Lock()
+        self._active_downloads: dict[int, dict] = {}
+        self._recent_completed: deque[dict] = deque(maxlen=8)
+
+    def snapshot_active_downloads(self) -> list[dict]:
+        with self._active_lock:
+            rows = [dict(entry, task_id=tid) for tid, entry in self._active_downloads.items()]
+        return sorted(rows, key=lambda r: r["task_id"])
+
+    def snapshot_recent_completed(self) -> list[dict]:
+        with self._active_lock:
+            return [dict(entry) for entry in reversed(self._recent_completed)]
+
+    def set_pause_check(self, pause_check: Callable[[], bool] | None) -> None:
+        """注入暂停检查回调（容器装配时调用）：返回 True 表示应中断当前下载。"""
+        self._pause_check = pause_check
+
+    # ---------- 单任务执行 ----------
+
+    def execute(self, task_id: int, lease_token: str) -> ExecutionResult:
+        result = None
+        try:
+            result = self._execute(task_id, lease_token)
+            return result
+        finally:
+            with self._active_lock:
+                entry = self._active_downloads.pop(task_id, None)
+            # 最近完成列表（WebUI 进度面板「已完成」区，最多 8 条）
+            if entry is not None and result is not None and result.final_state == "VERIFIED":
+                self._recent_completed.appendleft(entry)
+
+    def _execute(self, task_id: int, lease_token: str) -> ExecutionResult:
+        with self.session_factory() as session:
+            task = session.get(SyncTask, task_id)
+            resource = session.get(CloudResource, task.resource_id)
+        # 多账号：按资源账号路由适配器与存储根；未装配账号回退默认（单账号兼容）
+        adapter = self.adapter
+        storage_root_id = self.storage_root_id
+        if self._target_resolver is not None:
+            adapter, storage_root_id = self._target_resolver(resource)
+        with self.session_factory() as session:
+            root = session.get(StorageRoot, storage_root_id)
+            root_path = Path(root.root_path)
+        root_path.mkdir(parents=True, exist_ok=True)
+
+        relative = build_relative_path(resource.original_filename or "file.bin")
+        prefix = ""
+        if self._layout_prefix_resolver is not None:
+            prefix = self._layout_prefix_resolver(resource)
+            relative = f"{prefix}/{relative}" if prefix else relative
+        relative = self._dedup_relative_path(storage_root_id, resource, relative)
+        final_path = root_path / relative
+        if prefix:
+            # 子目录布局：.part 与最终文件同目录，确保原子 rename 跨同一文件系统
+            final_path.parent.mkdir(parents=True, exist_ok=True)
+        # 上报实时进度（WebUI 进度面板数据源）：已知云端大小时可算百分比
+        with self._active_lock:
+            self._active_downloads[task_id] = {
+                "file_name": resource.original_filename or final_path.name,
+                "bytes_written": 0,
+                "total_bytes": resource.expected_size,
+            }
+        part_path = final_path.parent / f".part-{lease_token[:12]}-{final_path.name}"
+
+        # ---- 流式下载 + 哈希 ----
+        try:
+            instruction = adapter.build_download(
+                resource.external_resource_key, resource.version_key
+            )
+        except RateLimitedError as exc:
+            return self._retry(task_id, lease_token, ErrorCode.RATE_LIMITED, "rate limited on URL resolve", exc.retry_after_seconds)
+        except AuthRequiredError as exc:
+            return self._auth(task_id, lease_token, exc.message)
+        except DownloadURLExpiredError:
+            return self._retry(task_id, lease_token, ErrorCode.TRANSFER_FAILED, "url expired on resolve", None)
+        except AdapterError as exc:
+            return self._retry(task_id, lease_token, ErrorCode.TRANSFER_FAILED, exc.message, None)
+
+        sha = hashlib.sha256()
+        bytes_written = 0
+        outcome: DownloadOutcome | None = None
+        try:
+            def write_chunk(chunk: bytes) -> None:
+                nonlocal bytes_written
+                # 暂停检查（每 chunk 级）：用户点暂停后，正在下载的文件立即中断
+                if self._pause_check is not None and self._pause_check():
+                    raise DownloadPausedError("PAUSED", "paused by user")
+                with open(part_path, "ab") as f:
+                    f.write(chunk)
+                sha.update(chunk)
+                bytes_written += len(chunk)
+                with self._active_lock:
+                    entry = self._active_downloads.get(task_id)
+                    if entry is not None:
+                        entry["bytes_written"] = bytes_written
+
+            outcome = adapter.stream_download(instruction, write_chunk)
+        except OSError as exc:
+            # 磁盘满/只读卷/权限错误：暂停相关任务并告警（spec §8；T13）
+            _cleanup(part_path)
+            code = ErrorCode.DISK_FULL if _looks_disk_full(exc) else ErrorCode.LOCAL_IO
+            logger.error("local IO error on task %s: %s", task_id, exc)
+            self.queue.mark_retry_wait(task_id, lease_token, code, str(exc), None)
+            return ExecutionResult(task_id, "RETRY_WAIT", error_code=code)
+        except RateLimitedError as exc:
+            _cleanup(part_path)
+            return self._retry(task_id, lease_token, ErrorCode.RATE_LIMITED, "rate limited mid-stream", exc.retry_after_seconds)
+        except DownloadPausedError:
+            # 用户暂停：任务无损退回队列（不消耗重试次数），恢复同步后自动继续
+            _cleanup(part_path)
+            self.queue.release_to_pending(task_id, lease_token)
+            return ExecutionResult(task_id, "PENDING", error_code=None)
+        except AuthRequiredError as exc:
+            _cleanup(part_path)
+            return self._auth(task_id, lease_token, exc.message)
+        except DownloadURLExpiredError as exc:
+            _cleanup(part_path)
+            # URL 过期（410/401/403/421）：先单查刷新该资源的新鲜 URL，
+            # 刷新成功立即重试（retry_after=0，不消耗退避等待）；刷新失败才退避
+            refreshed = False
+            refresh = getattr(adapter, "refresh_download_url", None)
+            if callable(refresh):
+                try:
+                    refreshed = refresh(resource.external_resource_key, resource.version_key) is not None
+                except Exception:  # noqa: BLE001 —— 刷新失败退回普通重试路径
+                    logger.warning("download url refresh failed for task %s", task_id, exc_info=True)
+            if refreshed:
+                return self._retry(
+                    task_id, lease_token, ErrorCode.TRANSFER_FAILED,
+                    "url refreshed after expiry; retrying immediately", 1,
+                )
+            return self._retry(task_id, lease_token, ErrorCode.TRANSFER_FAILED, str(exc), None)
+        except AdapterError as exc:
+            _cleanup(part_path)
+            return self._retry(task_id, lease_token, ErrorCode.TRANSFER_FAILED, exc.message, None)
+
+        # ---- 校验 ----
+        assert outcome is not None
+        self.queue.mark_verifying(task_id, lease_token)
+        evidence = TransferEvidence(sha256_hex=sha.hexdigest(), bytes_written=bytes_written, outcome=outcome)
+        verdict = verify_transfer(evidence, resource.expected_size, _cloud_checksum(resource))
+
+        if verdict.level in (VerifyLevel.TRANSFER_VERIFIED, VerifyLevel.REMOTE_HASH_VERIFIED):
+            # ---- 原子提交：fsync → rename → fsync 目录 ----
+            _atomic_commit(part_path, final_path)
+            with self.session_factory() as session, session.begin():
+                existing = session.scalars(
+                    select(LocalFile).where(
+                        LocalFile.storage_root_id == storage_root_id,
+                        LocalFile.relative_path == relative,
+                    )
+                ).first()
+                if existing is not None:
+                    # 同路径重下（原子 rename 已覆盖）：更新记录而非新增
+                    existing.size_bytes = bytes_written
+                    existing.sha256 = sha.hexdigest()
+                    existing.verify_level = verdict.level.value
+                    existing.state = "ACTIVE"
+                    existing.verified_at = datetime.now(UTC)
+                else:
+                    session.add(
+                        LocalFile(
+                            resource_id=resource.id,
+                            storage_root_id=storage_root_id,
+                            relative_path=relative,
+                            size_bytes=bytes_written,
+                            sha256=sha.hexdigest(),
+                            verify_level=verdict.level.value,
+                            state="ACTIVE",
+                            verified_at=datetime.now(UTC),
+                        )
+                    )
+            if self.queue.mark_verified(task_id, lease_token):
+                return ExecutionResult(task_id, "VERIFIED", verify_level=verdict.level)
+            return ExecutionResult(task_id, "STALE_LEASE", error_code=ErrorCode.UNKNOWN)
+
+        # ---- 校验失败：清理 .part，按退避重试 ----
+        _cleanup(part_path)
+        return self._retry(
+            task_id, lease_token, verdict.error_code or ErrorCode.VERIFY_FAILED, verdict.detail, None
+        )
+
+    # ---------- 失败路径 ----------
+
+    def _dedup_relative_path(
+        self, storage_root_id: int, resource: CloudResource, relative: str
+    ) -> str:
+        """跨资源同名去重：同路径已被【不同资源】占用时，确定性追加 -<hash8>。
+
+        - 同资源重下：路径不变（原子 rename 覆盖，既有语义）；
+        - 不同资源同名（如两台设备的 IMG_1234.HEIC）：hash 取自 resource_key，
+          确定性且与下载顺序无关；先到者保留干净文件名，后到者带后缀落盘。
+        DB 对 (storage_root_id, relative_path) 有唯一约束，此检查防止 IntegrityError。
+        """
+        with self.session_factory() as session:
+            clash = session.scalars(
+                select(LocalFile).where(
+                    LocalFile.storage_root_id == storage_root_id,
+                    LocalFile.relative_path == relative,
+                )
+            ).first()
+        if clash is None or clash.resource_id == resource.id:
+            return relative
+        path = PurePosixPath(relative)
+        tag = hashlib.sha256(resource.external_resource_key.encode()).hexdigest()[:8]
+        dedup_name = f"{path.stem}-{tag}{path.suffix}"
+        dedup = str(path.with_name(dedup_name))
+        logger.info(
+            "filename collision on %s; resource %s falls back to %s",
+            relative, resource.external_resource_key, dedup,
+        )
+        return dedup
+
+    def _retry(
+        self, task_id: int, lease_token: str, code: ErrorCode, message: str,
+        retry_after: int | None,
+    ) -> ExecutionResult:
+        self.queue.mark_retry_wait(task_id, lease_token, code, message, retry_after)
+        return ExecutionResult(task_id, "RETRY_WAIT", error_code=code, retry_after_seconds=retry_after)
+
+    def _auth(self, task_id: int, lease_token: str, message: str) -> ExecutionResult:
+        # adapter 初始化中（后台会话恢复未完成）属瞬时态：短退避重试，
+        # 不标 AUTH_REQUIRED——单个僵尸标记会经 paused_by_auth 冻结整个队列
+        state = getattr(self.adapter, "auth_state", lambda: "")()
+        if state == "CONNECTING":
+            return self._retry(
+                task_id, lease_token, ErrorCode.AUTH_REQUIRED,
+                f"adapter still connecting; {message}", 5,
+            )
+        self.queue.mark_auth_required(task_id, lease_token, message)
+        return ExecutionResult(task_id, "AUTH_REQUIRED", error_code=ErrorCode.AUTH_REQUIRED)
+
+
+# ---------- 崩溃恢复（T06） ----------
+
+
+def recover_orphans(session_factory: sessionmaker[Session], storage_root_id: int) -> dict[str, int]:
+    """识别 .part 残留与孤儿已提交文件。
+
+    - .part 文件：直接删除（内容未验证，且源任务会重新下载）。
+    - 已提交但无 local_file 记录的确定性路径文件：保留（rename 安全覆盖），
+      记录计数。不得仅凭其存在认定成功。
+    """
+    stats = {"part_removed": 0, "orphan_committed": 0}
+    with session_factory() as session:
+        root = session.get(StorageRoot, storage_root_id)
+        if root is None:
+            return stats  # 存储根未配置：无可恢复内容
+        root_path = Path(root.root_path)
+        known_relative = set(
+            session.scalars(
+                select(LocalFile.relative_path).where(
+                    LocalFile.storage_root_id == storage_root_id
+                )
+            ).all()
+        )
+
+    if not root_path.exists():
+        return stats
+    for entry in root_path.iterdir():
+        if entry.name.startswith(".part-"):
+            _cleanup(entry)
+            stats["part_removed"] += 1
+        elif entry.is_file() and entry.name not in known_relative:
+            stats["orphan_committed"] += 1  # 保留；重新下载时原子覆盖
+    return stats
+
+
+# ---------- 辅助 ----------
+
+
+def _cloud_checksum(resource: CloudResource):
+    from backend.app.domain.dtos import CloudChecksum
+
+    if resource.checksum_algorithm and resource.checksum_value:
+        return CloudChecksum(
+            algorithm=resource.checksum_algorithm,
+            value=resource.checksum_value,
+            verified_semantics=resource.checksum_verified_semantics,
+        )
+    return None
+
+
+def _cleanup(part_path: Path) -> None:
+    try:
+        part_path.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("failed to clean part file %s", part_path)
+
+
+def _looks_disk_full(exc: OSError) -> bool:
+    import errno
+
+    return exc.errno in (errno.ENOSPC, errno.EDQUOT)
+
+
+def _atomic_commit(part_path: Path, final_path: Path) -> None:
+    """flush/fsync → rename → fsync 父目录（spec §8）。"""
+    with open(part_path, "rb+") as f:
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(part_path, final_path)  # 同文件系统原子提交
+    dir_fd = os.open(final_path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)

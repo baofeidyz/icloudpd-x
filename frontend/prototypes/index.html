@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>iCloudPD X · UI 原型画廊（Liquid Glass）</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    min-height: 100vh;
+    font-family: -apple-system, "SF Pro Display", "PingFang SC", system-ui, sans-serif;
+    color: #fff;
+    background:
+      radial-gradient(60vw 60vw at 15% 20%, rgba(94, 129, 244, .35), transparent 70%),
+      radial-gradient(50vw 50vw at 85% 15%, rgba(236, 100, 170, .28), transparent 70%),
+      radial-gradient(55vw 55vw at 70% 85%, rgba(64, 200, 180, .25), transparent 70%),
+      linear-gradient(160deg, #0b0f1e, #141a2e 60%, #0b0f1e);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .wrap { max-width: 960px; padding: 4rem 2rem; width: 100%; }
+  h1 { font-size: 2rem; font-weight: 700; letter-spacing: -.02em; }
+  p.sub { color: rgba(255,255,255,.65); margin: .75rem 0 2.5rem; line-height: 1.7; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1.25rem; }
+  a.card {
+    display: block; text-decoration: none; color: #fff;
+    background: rgba(255,255,255,.08);
+    border: 1px solid rgba(255,255,255,.18);
+    border-radius: 24px; padding: 1.5rem;
+    backdrop-filter: blur(24px) saturate(1.5);
+    -webkit-backdrop-filter: blur(24px) saturate(1.5);
+    box-shadow: 0 20px 50px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.28);
+    transition: transform .25s ease, background .25s ease;
+  }
+  a.card:hover { transform: translateY(-4px); background: rgba(255,255,255,.12); }
+  a.card h2 { font-size: 1.1rem; margin-bottom: .5rem; }
+  a.card p { font-size: .85rem; color: rgba(255,255,255,.6); line-height: 1.6; }
+  .tag {
+    display: inline-block; font-size: .7rem; padding: .25rem .6rem; border-radius: 99px;
+    background: rgba(255,255,255,.12); margin-bottom: .75rem; letter-spacing: .05em;
+  }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>iCloudPD X · UI 原型画廊</h1>
+    <p class="sub">
+      四个 Liquid Glass 方向的静态原型（纯 HTML/CSS + 模拟数据，双击即可查看）。
+      每个都可以直接与真实数据结合 —— 选定方向后我会把它落到 Vue 应用里。
+    </p>
+    <div class="grid">
+      <a class="card" href="a-aurora-dark.html">
+        <span class="tag">方案 A · 深色</span>
+        <h2>Aurora 极光玻璃</h2>
+        <p>深色极光壁纸 + 左侧悬浮玻璃侧栏。状态光晕、大圆角卡片、主指标带动态呼吸感。最接近 iOS 26 深色模式。</p>
+      </a>
+      <a class="card" href="b-light-frost.html">
+        <span class="tag">方案 B · 浅色</span>
+        <h2>Light Frost 晨霜</h2>
+        <p>浅色柔和壁纸 + 白霜玻璃卡片。清爽明亮，NAS 常驻仪表盘的低疲劳选择，信息密度略高。</p>
+      </a>
+      <a class="card" href="c-vision-dock.html">
+        <span class="tag">方案 C · 深色</span>
+        <h2>Vision 悬浮 Dock</h2>
+        <p>visionOS 式：无侧栏，底部中央悬浮 Dock 导航，卡片自由网格 + 环形进度。最"玻璃"，最沉浸。</p>
+      </a>
+      <a class="card" href="d-login-flow.html">
+        <span class="tag">通用 · 登录/2FA</span>
+        <h2>登录与 2FA 流程</h2>
+        <p>管理员登录 + iCloud 认证 + 验证码输入的三步玻璃卡片流程，深浅两态预览。</p>
+      </a>
+    </div>
+  </div>
+</body>
+</html>

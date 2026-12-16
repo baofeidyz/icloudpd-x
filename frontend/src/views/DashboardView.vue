@@ -1,0 +1,461 @@
+<script setup lang="ts">
+import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { api } from '../api'
+import Icon from '../components/Icon.vue'
+import ScanDetailsPanel from '../components/ScanDetailsPanel.vue'
+import { SSE_FALLBACK_POLL_MS, createThrottled, subscribeEvents } from '../events'
+import { formatClock } from '../format'
+import { tState, useI18n } from '../i18n'
+import { selectedAccountId } from '../accountStore'
+
+const { t } = useI18n()
+
+interface ScanRunInfo {
+  id: number
+  state: string
+  error_code: string | null
+  error_detail: string | null
+}
+
+interface Status {
+  completion: {
+    complete: boolean
+    state_label: string
+    asset_rate: number | null
+    resource_rate: number | null
+    // 分子（后端 2026-12 新增；旧响应缺失时前端按 0 兜底）
+    asset_complete?: number
+    resource_complete?: number
+    denominators: { assets: number; resources: number }
+    byte_progress: {
+      bytes: number
+      expected_bytes?: number
+      known_resources: number
+      unknown_resources: number
+    }
+    empty_library: boolean
+    problems: string[]
+  }
+  sync_paused: boolean
+  queue?: { pending: number; retry_wait: number }
+  failed_tasks?: number
+  recent_failures?: Array<{ task_id: number; file_name: string; state: string; error_code: string | null; error_message: string }>
+  download_pacing?: { workers: number; processed: number; limit: number; pause_remaining: number | null } | null
+  active_downloads?: Array<{ task_id: number; file_name: string; bytes_written: number; total_bytes: number | null }>
+  recent_downloads?: Array<{ task_id: number; file_name: string; bytes_written: number }>
+  scan_in_progress: boolean
+  active_tasks: number
+  last_scan_run_id: number | null
+  // 多账号：逐账号完成判定（多账号时展示分账号进度）
+  accounts?: Array<{
+    account_id: number
+    display_name: string | null
+    completion: {
+      state_label: string
+      asset_rate: number | null
+      resource_rate: number | null
+      denominators: { assets: number; resources: number }
+    }
+  }>
+  // 扫描实时进度（扫描中逐页更新；含最近终态摘要）
+  scan_progress?: ScanProgressEntry[]
+}
+
+interface ScanProgressEntry {
+  account_id: number
+  display_name: string | null
+  scan_run_id: number
+  phase: 'started' | 'scanning' | 'validating' | 'done'
+  state: string | null
+  pages_done: number
+  observed_unique: number
+  duplicate_count: number
+  expected_total: number | null
+  problem_count: number
+}
+
+const status = ref<Status | null>(null)
+const lastScan = ref<ScanRunInfo | null>(null)
+const error = ref('')
+const actionNotice = ref('')
+// 「开始同步」loading 态：请求发出至界面反映队列为止按钮转圈禁用
+const syncStarting = ref(false)
+const timer = ref<number | null>(null)
+// 完成判定最近一次成功刷新的时刻（页面副标题如实展示，不再写死「刚刚」）
+const updatedAt = ref<number | null>(null)
+
+async function refresh() {
+  try {
+    status.value = await api.get<Status>('/api/v1/status')
+    updatedAt.value = Date.now()
+    error.value = ''
+    // 最近一次扫描若失败/不完整，必须可见——这是「点了扫描没反应」的可见性保障
+    const rid = status.value.last_scan_run_id
+    if (rid != null && !status.value.scan_in_progress) {
+      try {
+        const run = await api.get<ScanRunInfo>(`/api/v1/scans/${rid}`)
+        lastScan.value = run.state === 'FAILED' || run.state === 'INCOMPLETE' ? run : null
+      } catch {
+        lastScan.value = null
+      }
+    } else {
+      lastScan.value = null
+    }
+  } catch (e: any) {
+    if (e.status !== 401) error.value = e.message
+  }
+}
+
+let noticeTimer: number | null = null
+function showNotice(msg: string) {
+  actionNotice.value = msg
+  if (noticeTimer) clearTimeout(noticeTimer)
+  noticeTimer = window.setTimeout(() => { actionNotice.value = '' }, 4000)
+}
+
+async function action(path: string, body?: unknown, successKey?: string) {
+  try {
+    const r = await api.post<{ planned?: Record<string, number> }>(path, body)
+    // 操作成功也要可见：幂等成功（数字不变）时尤其需要反馈；toast 4s 自动消失
+    if (path === '/api/v1/sync/start' && r?.planned) {
+      showNotice(t('dash.syncPlanned', { n: Object.keys(r.planned).length }))
+    } else if (successKey) {
+      showNotice(t(successKey))
+    }
+  } catch (e: any) {
+    // 操作失败必须可见：扫描/同步/校验的 4xx/5xx 不允许静默丢弃
+    error.value = e?.message ?? String(e)
+    actionNotice.value = ''
+  }
+  await refresh()
+}
+
+async function startSync(accountId: number | null) {
+  syncStarting.value = true
+  try {
+    await action('/api/v1/sync/start', accountId != null ? { account_id: accountId } : {})
+  } finally {
+    syncStarting.value = false
+  }
+}
+
+// 同步单按钮状态机：队列有活动（执行中/待执行/重试等待/扫描中）即视为「同步进行中」，
+// 展示「暂停同步」；否则展示「开始同步」。批间休息（pending>0）仍算进行中。
+const syncRunning = computed(
+  () =>
+    (status.value?.active_tasks ?? 0) > 0 ||
+    (status.value?.queue?.pending ?? 0) > 0 ||
+    (status.value?.queue?.retry_wait ?? 0) > 0 ||
+    status.value?.scan_in_progress === true,
+)
+
+const firstProblemDetail = computed(() => {
+  if (!lastScan.value?.error_detail) return ''
+  try {
+    const problems = JSON.parse(lastScan.value.error_detail) as Array<{ detail?: string }>
+    return problems.find((p) => p.detail)?.detail ?? ''
+  } catch {
+    return ''
+  }
+})
+
+function fmtBytes(n: number): string {
+  if (n > 1 << 30) return (n / (1 << 30)).toFixed(1) + ' GiB'
+  if (n > 1 << 20) return (n / (1 << 20)).toFixed(1) + ' MiB'
+  if (n > 1 << 10) return (n / (1 << 10)).toFixed(1) + ' KiB'
+  return n + ' B'
+}
+
+function labelClass(label: string): string {
+  if (label.startsWith('已验证备份')) return 'ok'
+  if (label.includes('等待') || label === '待确认扫描' || label === '下载中') return 'warn'
+  if (label === '存在失败' || label === '覆盖不确定') return 'bad'
+  return ''
+}
+
+// ---------- 进度卡（2026-12 重构：三卡，每卡百分比 + 进度条 + 分子/分母脚注） ----------
+// 同步运行/暂停状态不再单独成卡：操作按钮形态（开始/暂停/恢复）与失败横幅已完整表达
+
+function pct(rate: number | null): string {
+  return rate === null ? '—' : (rate * 100).toFixed(1) + '%'
+}
+
+function barStyle(rate: number | null): Record<string, string> {
+  return { width: Math.min(100, (rate ?? 0) * 100).toFixed(1) + '%' }
+}
+
+const completion = computed(() => status.value?.completion ?? null)
+
+const assetFoot = computed(() => {
+  const c = completion.value
+  if (!c) return ''
+  if (c.denominators.assets === 0) return t('dash.nothingTracked')
+  return t('dash.assetFoot', { done: c.asset_complete ?? 0, n: c.denominators.assets })
+})
+
+const resourceFoot = computed(() => {
+  const c = completion.value
+  if (!c) return ''
+  if (c.denominators.resources === 0) return t('dash.nothingTracked')
+  return t('dash.resourceFoot', { done: c.resource_complete ?? 0, n: c.denominators.resources })
+})
+
+// 字节进度分母：已知大小资源的期望字节总和（后端新字段；旧响应缺失时回退为 0）
+const expectedBytes = computed(() => completion.value?.byte_progress?.expected_bytes ?? 0)
+
+const byteBarStyle = computed(() => {
+  const b = completion.value?.byte_progress
+  if (!b || expectedBytes.value <= 0) return { width: '0%' }
+  return { width: Math.min(100, (b.bytes / expectedBytes.value) * 100).toFixed(1) + '%' }
+})
+
+const byteFoot = computed(() => {
+  const b = completion.value?.byte_progress
+  if (!b) return ''
+  if (b.unknown_resources > 0) return t('dash.unknownNotCounted', { n: b.unknown_resources })
+  return t('dash.allSizesKnown')
+})
+
+// 下载行百分比：总大小未知时返回空串（由流动条表达）
+function dlPercent(d: { bytes_written: number; total_bytes: number | null }): string {
+  if (!d.total_bytes) return ''
+  return Math.min(100, (d.bytes_written / d.total_bytes) * 100).toFixed(0) + '%'
+}
+
+// 批次节流行：下载进行中才展示（本批 X/Y 条 · 批间休息 Zs / 全速下载中）
+const pacingLine = computed(() => {
+  const s = status.value
+  const p = s?.download_pacing
+  if (!s || !p || s.scan_in_progress) return ''
+  if ((s.active_tasks ?? 0) === 0 && !p.pause_remaining) return ''
+  if (p.pause_remaining) return t('dash.batchPause', { p: p.processed, l: p.limit, s: Math.ceil(p.pause_remaining) })
+  return t('dash.batchProgress', { p: p.processed, l: p.limit })
+})
+
+// 完成判定由 SSE 事件驱动：任一状态变化事件到达即刷新（节流，事件风暴下至多每秒一次）。
+const throttledRefresh = createThrottled(refresh, 1000)
+let unsubscribers: Array<() => void> = []
+let fastTimer: number | null = null
+
+onMounted(() => {
+  throttledRefresh.call()
+  // snapshot 覆盖建连与每次断线重连；task/scan/plan 覆盖任务终态、扫描终态与计划生成；
+  // scan_progress 覆盖扫描中的逐页进度
+  for (const type of ['snapshot', 'task', 'scan', 'plan', 'scan_progress']) {
+    unsubscribers.push(subscribeEvents(type, throttledRefresh.call))
+  }
+  // 兜底：无事件覆盖的状态变化（如经 Telegram 暂停/恢复、会话过期）最迟 30 秒收敛
+  timer.value = window.setInterval(throttledRefresh.call, SSE_FALLBACK_POLL_MS)
+  // 下载/扫描进行中：SSE 无事件也 2s 一拉，实时进度条不卡顿
+  fastTimer = window.setInterval(() => {
+    const s = status.value
+    if (!s) return
+    if ((s.active_downloads?.length ?? 0) > 0 || s.active_tasks > 0 || s.scan_in_progress) {
+      throttledRefresh.call()
+    }
+  }, 2000)
+})
+onUnmounted(() => {
+  if (timer.value) clearInterval(timer.value)
+  unsubscribers.forEach((u) => u())
+  unsubscribers = []
+  if (fastTimer !== null) clearInterval(fastTimer)
+  throttledRefresh.cancel()
+})
+</script>
+
+<template>
+  <h1>{{ t('dash.title') }}</h1>
+  <div class="page-sub">{{ t('dash.updatedAt', { time: updatedAt ? formatClock(updatedAt) : '—' }) }}</div>
+  <div v-if="error" class="error-box" style="margin-top: 1rem">{{ error }}</div>
+  <div v-if="lastScan" class="banner bad" style="margin-top: 1rem">
+    <Icon name="verify" :size="20" />
+    <div>
+      <b>{{ t('dash.lastScanFailed') }} ({{ lastScan.error_code || lastScan.state }})</b>
+      <p v-if="firstProblemDetail">{{ firstProblemDetail }}</p>
+    </div>
+  </div>
+
+  <template v-if="status">
+    <div v-if="status.completion.complete" class="banner ok">
+      <Icon name="verify" :size="20" />
+      <div><b>{{ tState(status.completion.state_label) }}</b></div>
+    </div>
+    <div v-else class="banner warn">
+      <div>
+        <b>{{ t('dash.conclusion') }}: {{ tState(status.completion.state_label) }}</b>
+        <p v-if="status.completion.empty_library">{{ t('dash.emptyLibrary') }}</p>
+        <p v-else>{{ t('dash.hint') }}</p>
+      </div>
+    </div>
+
+    <div class="cards" style="margin-top: 0.4rem">
+      <!-- 照片/视频完成度：一张照片（含 Live Photo 等）的全部必需组件都已下载且校验达标 -->
+      <div class="tile">
+        <div class="label">{{ t('dash.assetRate') }} <span class="pulse" v-if="status.scan_in_progress"></span></div>
+        <div class="value grad">{{ pct(status.completion.asset_rate) }}</div>
+        <div class="tile-bar"><div class="tile-fill" :style="barStyle(status.completion.asset_rate)" /></div>
+        <div class="foot">{{ assetFoot }}</div>
+      </div>
+      <!-- 文件完成度：单个文件（Live Photo 的视频、RAW 等各算一个）维度 -->
+      <div class="tile">
+        <div class="label">{{ t('dash.resourceRate') }}</div>
+        <div class="value">{{ pct(status.completion.resource_rate) }}</div>
+        <div class="tile-bar"><div class="tile-fill" :style="barStyle(status.completion.resource_rate)" /></div>
+        <div class="foot">{{ resourceFoot }}</div>
+      </div>
+      <!-- 已下载体积：分母为云端已知大小的总和；大小未知的文件如实注明不计入 -->
+      <div class="tile">
+        <div class="label">{{ t('dash.byteTitle') }}</div>
+        <div class="value">
+          {{ fmtBytes(status.completion.byte_progress.bytes) }}
+          <small v-if="expectedBytes > 0">/ {{ fmtBytes(expectedBytes) }}</small>
+        </div>
+        <div class="tile-bar"><div class="tile-fill" :style="byteBarStyle" /></div>
+        <div class="foot">{{ byteFoot }}</div>
+      </div>
+    </div>
+
+    <h2 class="section">{{ t('dash.actions') }}</h2>
+    <div class="actions">
+      <!-- 扫描组：只读云端，产出不可变清单，绝不自动下载 -->
+      <button
+        class="btn primary"
+        :disabled="status.scan_in_progress"
+        @click="action('/api/v1/scans', selectedAccountId != null ? { account_id: selectedAccountId } : {}, 'dash.scanStarted')"
+      >
+        <Icon name="scan" :size="15" /> {{ status.scan_in_progress ? t('dash.scanningNow') : t('dash.scanNow') }}
+      </button>
+      <!-- 同步组：单按钮多状态（2026-12）。同一时刻只出现一个同步操作：
+           暂停中 → 恢复同步；队列有活动（执行中/待执行/重试等待）→ 暂停同步；
+           空闲 → 开始同步（生成差异计划）。开始后下一次轮询自动切为「暂停」。 -->
+      <button v-if="status.sync_paused" class="btn primary" @click="action('/api/v1/sync/resume')">
+        <Icon name="play" :size="15" /> {{ t('dash.resumeSync') }}
+      </button>
+      <button v-else-if="syncRunning" class="btn" @click="action('/api/v1/sync/pause')">
+        <Icon name="pause" :size="15" /> {{ t('dash.pauseSync') }}
+      </button>
+      <button v-else class="btn primary" :disabled="syncStarting" @click="startSync(selectedAccountId)">
+        <Icon name="download" :size="15" :class="{ spin: syncStarting }" />
+        {{ syncStarting ? t('dash.syncing') : t('dash.startSync') }}
+      </button>
+      <button class="btn" @click="action('/api/v1/tasks/retry-failed')">
+        <Icon name="retry" :size="15" /> {{ t('dash.retryAllFailed') }}
+      </button>
+      <button class="btn" @click="action('/api/v1/verifications')">
+        <Icon name="verify" :size="15" /> {{ t('dash.reverify') }}
+      </button>
+    </div>
+    <div v-if="actionNotice" class="toast-ok">
+      <Icon name="check" :size="13" /> {{ actionNotice }}
+    </div>
+    <div class="notice" style="margin-top: 0.45rem">{{ t('dash.actionsHint') }}</div>
+    <!-- 批次节流状态：本批进度 + 批间休息倒计时（有活动时才展示） -->
+    <div v-if="pacingLine" class="notice" style="margin-top: 0.3rem">{{ pacingLine }}</div>
+
+    <!-- 失败通知：有失败/重试中的任务时醒目展示，不让失败静默 -->
+    <div v-if="(status.failed_tasks ?? 0) > 0 || (status.queue?.retry_wait ?? 0) > 0" class="banner bad" style="margin-top: 1rem">
+      <template v-if="(status.failed_tasks ?? 0) > 0">
+        {{ t('dash.failedBanner', { n: status.failed_tasks ?? 0 }) }}
+        <button class="btn" style="margin-left: 0.8rem; padding: 0.2rem 0.6rem; font-size: 0.76rem" @click="action('/api/v1/tasks/retry-failed')">
+          {{ t('dash.retryAllFailed') }}
+        </button>
+      </template>
+      <template v-else>
+        {{ t('dash.retryingBanner', { n: status.queue?.retry_wait ?? 0 }) }}
+      </template>
+    </div>
+
+    <!-- 实时下载进度：正在下载 + 最近完成 + 最近失败（未知总大小时为流动条） -->
+    <template v-if="(status.active_downloads?.length ?? 0) > 0 || (status.recent_downloads?.length ?? 0) > 0 || (status.recent_failures?.length ?? 0) > 0">
+      <h2 class="section">{{ t('dash.activeDownloads') }}</h2>
+      <div class="glass panel">
+        <div v-for="d in status.active_downloads" :key="d.task_id" class="dl-row">
+          <span class="dl-name" :title="d.file_name">{{ d.file_name }}</span>
+          <div class="dl-bar" :class="{ indeterminate: !d.total_bytes }">
+            <div
+              class="dl-fill"
+              :style="{ width: d.total_bytes ? Math.min(100, (d.bytes_written / d.total_bytes) * 100).toFixed(1) + '%' : '' }"
+            />
+          </div>
+          <span class="dl-bytes">
+            {{ dlPercent(d) }} · {{ fmtBytes(d.bytes_written) }}<template v-if="d.total_bytes"> / {{ fmtBytes(d.total_bytes) }}</template>
+          </span>
+        </div>
+        <div v-for="r in status.recent_downloads ?? []" :key="'r' + r.task_id" class="dl-row done">
+          <span class="dl-name" :title="r.file_name">{{ r.file_name }}</span>
+          <span class="dl-done-mark"><Icon name="check" :size="12" /> {{ t('dash.done') }}</span>
+          <span class="dl-bytes">{{ fmtBytes(r.bytes_written) }}</span>
+        </div>
+        <div v-for="f in status.recent_failures ?? []" :key="'f' + f.task_id" class="dl-row failed-row">
+          <span class="dl-name" :title="f.error_message || f.file_name">{{ f.file_name }}</span>
+          <span class="dl-fail-reason" :title="f.error_message">{{ f.error_message || f.error_code }}</span>
+          <span class="dl-fail-mark"><Icon name="x" :size="12" /> {{ f.state === 'FAILED' ? t('dash.failed') : t('dash.retrying') }}</span>
+        </div>
+      </div>
+    </template>
+
+    <!-- 扫描实时进度：扫描中逐账号可见（页数/观察计数/云端计数），不再只有"扫描中" -->
+    <template v-if="status.scan_in_progress && (status.scan_progress?.length ?? 0) > 0">
+      <h2 class="section">{{ t('scan.progressTitle') }}</h2>
+      <div class="glass panel">
+        <div
+          v-for="p in status.scan_progress"
+          :key="p.account_id"
+          style="display: flex; align-items: center; gap: 0.8rem; padding: 0.4rem 0; flex-wrap: wrap; font-size: 0.88rem"
+        >
+          <span style="min-width: 10rem">{{ p.display_name || t('auth.unnamedAccount') }}</span>
+          <span class="state-badge run">{{ t(`scan.phase.${p.phase}`) }}</span>
+          <span style="margin-left: auto; color: var(--text-dim)">
+            {{ t('scan.pagesDone', { n: p.pages_done }) }}
+            · {{ t('scan.observedN', { n: p.observed_unique }) }}
+            <span
+              class="hint-icon"
+              :title="t('scan.itemsHint')"
+              aria-label="items"
+              role="img"
+            >
+              <Icon name="info" :size="13" />
+            </span>
+            <template v-if="p.expected_total != null">
+              · {{ t('scan.expectedN', { n: p.expected_total }) }}
+            </template>
+            <template v-if="p.problem_count > 0">
+              · <span style="color: var(--warn)">{{ t('scan.problemsN', { n: p.problem_count }) }}</span>
+            </template>
+          </span>
+        </div>
+      </div>
+      <!-- 扫描详情与日志：默认直接展开在仪表盘内，不再跳转到 /scans -->
+      <ScanDetailsPanel />
+    </template>
+
+    <!-- 多账号：逐账号进度（单账号聚合口径已足够，不重复展示） -->
+    <template v-if="(status.accounts?.length ?? 0) > 1">
+      <h2 class="section">{{ t('dash.accounts') }}</h2>
+      <div class="glass panel">
+        <div
+          v-for="acc in status.accounts"
+          :key="acc.account_id"
+          :style="{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '0.8rem',
+            padding: '0.45rem 0',
+            flexWrap: 'wrap',
+            opacity: selectedAccountId != null && acc.account_id !== selectedAccountId ? 0.45 : 1,
+          }"
+        >
+          <span style="font-size: 0.9rem; min-width: 10rem">{{ acc.display_name || t('auth.unnamedAccount') }}</span>
+          <span class="state-badge" :class="acc.completion.state_label.startsWith('已验证备份') ? 'ok' : ''">
+            {{ tState(acc.completion.state_label) }}
+          </span>
+          <span style="margin-left: auto; font-size: 0.85rem">
+            {{ acc.completion.asset_rate === null ? '—' : (acc.completion.asset_rate * 100).toFixed(1) + '%' }}
+            <span style="color: var(--text-dim)">· {{ acc.completion.denominators.resources }}</span>
+          </span>
+        </div>
+      </div>
+    </template>
+  </template>
+</template>

@@ -1,0 +1,40 @@
+{
+  "records": [
+    {
+      "recordType": "CPLMaster",
+      "recordName": "MASTER-UUID-1",
+      "fields": {
+        "itemType": {"value": 0},
+        "filenameEnc": {"value": "BASE64PLACEHOLDER"},
+        "resOriginalRes": {"value": {"size": 1024, "downloadURL": "https://fixtures.invalid/dl/1?[REDACTED]", "fileChecksum": "Q0hFQ0tTVU0="}},
+        "resOriginalFileType": {"value": "public.jpeg"},
+        "resOriginalVidComplRes": {"value": {"size": 2048, "downloadURL": "https://fixtures.invalid/dl/1mov?[REDACTED]", "fileChecksum": "Q0hFQ0tTVjI="}},
+        "resOriginalVidComplFileType": {"value": "com.apple.quicktime-movie"}
+      }
+    },
+    {
+      "recordType": "CPLAsset",
+      "recordName": "ASSET-UUID-1",
+      "fields": {
+        "masterRef": {"value": {"recordName": "MASTER-UUID-1"}},
+        "itemType": {"value": 0}
+      }
+    },
+    {
+      "recordType": "CPLAsset",
+      "recordName": "ASSET-UUID-2",
+      "fields": {
+        "masterRef": {"value": {"recordName": "MASTER-UUID-1"}},
+        "itemType": {"value": 0}
+      }
+    },
+    {
+      "recordType": "CPLAsset",
+      "recordName": "ASSET-UUID-3",
+      "fields": {
+        "masterRef": {"value": {"recordName": "MASTER-MISSING"}},
+        "itemType": {"value": 1}
+      }
+    }
+  ]
+}

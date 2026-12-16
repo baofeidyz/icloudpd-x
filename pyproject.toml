@@ -1,0 +1,60 @@
+[project]
+name = "icloud-backup"
+version = "0.1.0"
+description = "Reliable iCloud Photos backup service based on icloudpd upstream capabilities"
+readme = "README.md"
+requires-python = ">=3.11,<3.16"
+license = { text = "MIT" }
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "sqlalchemy>=2.0",
+    "alembic>=1.13",
+    "apscheduler>=3.10,<4",
+    "pydantic>=2.7",
+    "sse-starlette>=2.1",
+    "srp==1.0.22",
+    "fido2==2.2.1",
+    "keyring==25.7.0",
+    "keyrings-alt==5.0.2",
+    "pytz>=2026.6",
+    "tzlocal>=5.4.5",
+    "requests>=2.34.2",
+    "schema>=0.7.8",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.23",
+    "httpx>=0.27",
+    "ruff>=0.6",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["backend/app"]
+
+[tool.setuptools.packages.find]
+where = ["backend"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "real_icloud: tests requiring a real iCloud account (deselected by default)",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["backend/vendor", ".upstream"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+# E501 长行容忍（中文注释/测试夹具）；E702 测试中的分号风格暂缓
+ignore = ["E501", "E702", "B905"]

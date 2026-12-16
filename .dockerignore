@@ -1,0 +1,14 @@
+.git
+.upstream
+.venv
+node_modules
+frontend/node_modules
+__pycache__
+*.pyc
+.pytest_cache
+*.db
+*.sqlite*
+.env
+docs
+openspec
+tests

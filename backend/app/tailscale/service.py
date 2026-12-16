@@ -1,0 +1,333 @@
+"""Tailscale 管理服务：CLI subprocess 封装 + 登录会话状态机。
+
+设计（design.md D2/D3/D5）：
+- 所有操作经 ``tailscale --socket=<path> <sub>`` subprocess，CLI 是唯一稳定契约；
+- 登录 = 后台 ``up`` 进程 + 读者线程逐行解析认证 URL + poll 状态机；
+- 秘密零泄露：认证 URL/auth key 只存内存并仅经鉴权 API 返回，日志只记状态变迁。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import subprocess
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+AUTH_URL_RE = re.compile(r"https://login\.tailscale\.com/a/[0-9A-Za-z]+")
+LOGIN_TIMEOUT_S = 600  # 会话级超时：登录进程超过即 kill 并判失败
+CLI_TIMEOUT_S = 15
+
+TERMINAL_STATES = ("running", "failed")
+
+
+def in_container() -> bool:
+    """Docker/podman 容器内运行时为 True；非容器部署（裸机/venv）时 Tailscale 模块不出现。"""
+    if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
+        return True
+    return os.environ.get("ICLOUDPX_FORCE_TS_UI", "").lower() == "true"
+
+
+class TailscaleError(Exception):
+    """业务错误 → API 层映射为统一错误结构。"""
+
+    def __init__(self, code: str, message: str, status: int = 409) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+
+
+@dataclass
+class TailscaleConfig:
+    enabled: bool
+    mode: str  # 生效模式：builtin / external（entrypoint 探测后经 TS_EFFECTIVE_MODE 传入）
+    socket: str
+    extra_args: str
+    serve_port: int
+    binary: str = "tailscale"
+
+    @classmethod
+    def from_env(cls, env: dict | None = None) -> TailscaleConfig:
+        e = env if env is not None else os.environ
+        return cls(
+            enabled=e.get("TAILSCALE_ENABLED", "false").lower() == "true",
+            mode=e.get("TS_EFFECTIVE_MODE", e.get("TAILSCALE_MODE", "auto")).lower(),
+            socket=e.get("TS_SOCKET", "/var/run/tailscale/tailscaled.sock"),
+            extra_args=e.get("TAILSCALE_EXTRA_ARGS", ""),
+            serve_port=int(e.get("TAILSCALE_SERVE_PORT", e.get("PORT", "8080"))),
+            binary=e.get("TS_CLI_PATH", "tailscale"),
+        )
+
+
+class TailscaleService:
+    """无状态 CLI 封装 + 单一进行中登录会话。"""
+
+    def __init__(self, config: TailscaleConfig, cli_timeout: int = CLI_TIMEOUT_S) -> None:
+        self._cfg = config
+        self._cli_timeout = cli_timeout
+        self._lock = threading.Lock()
+        self._session: dict | None = None  # 见 _new_session / _snapshot
+
+    # ---------- CLI 基础 ----------
+
+    def _cli(self, args: list[str], timeout: int | None = None) -> tuple[int, str, str]:
+        cmd = [self._cfg.binary, f"--socket={self._cfg.socket}", *args]
+        try:
+            proc = subprocess.run(  # noqa: S603
+                cmd, capture_output=True, text=True, timeout=timeout or self._cli_timeout
+            )
+        except FileNotFoundError as exc:
+            raise TailscaleError("CLI_MISSING", f"tailscale cli not found: {exc}", 503) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise TailscaleError("CLI_TIMEOUT", "tailscale cli timed out", 504) from exc
+        return proc.returncode, proc.stdout, proc.stderr
+
+    @staticmethod
+    def _err_tail(stderr: str, lines: int = 3) -> str:
+        kept = [ln for ln in stderr.strip().splitlines() if ln.strip()]
+        return " | ".join(kept[-lines:])[:300]
+
+    @staticmethod
+    def _classify_failure(stderr: str) -> str:
+        low = stderr.lower()
+        if "permission denied" in low or "access denied" in low:
+            return "permission"
+        return "no-socket"
+
+    # ---------- 状态 ----------
+
+    def status(self) -> dict:
+        # 非 Docker 部署：模块整体不出现（前端据此隐藏导航），API 返回 unsupported
+        if not in_container():
+            return {"available": False, "reason": "unsupported-host", "mode": self._cfg.mode}
+        if not self._cfg.enabled:
+            return {"available": False, "reason": "disabled", "mode": self._cfg.mode}
+
+        rc, out, err = self._cli(["status", "--json"], timeout=10)
+        if rc != 0:
+            return {
+                "available": False,
+                "reason": self._classify_failure(err),
+                "mode": self._cfg.mode,
+                "detail": self._err_tail(err, lines=1),
+            }
+
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError:
+            return {"available": False, "reason": "no-socket", "mode": self._cfg.mode}
+
+        backend_state = str(data.get("BackendState", "Unknown"))
+        running = backend_state == "Running"
+        ips = [ip for ip in data.get("TailscaleIPs", []) if isinstance(ip, str)]
+        ipv4 = next((ip for ip in ips if "." in ip and not ip.startswith("fd")), None)
+        self_info = data.get("Self") or {}
+        dns_name = str(self_info.get("DNSName", "") or "").removesuffix(".")
+        tailnet = ((data.get("CurrentTailnet") or {}).get("Name")) or None
+
+        result: dict = {
+            "available": True,
+            "mode": self._cfg.mode,
+            "running": running,
+            "backend_state": backend_state,
+            "ipv4": ipv4,
+            "dns_name": dns_name or None,
+            "tailnet": tailnet,
+        }
+        if running and self._cfg.mode != "external":
+            result["serve"] = self._serve_status()
+        return result
+
+    def _serve_status(self) -> dict:
+        rc, out, err = self._cli(["serve", "status", "--json"], timeout=10)
+        if rc != 0:
+            return {"enabled": None, "detail": self._err_tail(err, lines=1)}
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError:
+            return {"enabled": None}
+        web = data.get("Web") if isinstance(data, dict) else None
+        tcp = data.get("TCP") if isinstance(data, dict) else None
+        entries = web if isinstance(web, dict) else (tcp if isinstance(tcp, dict) else {})
+        url = next(iter(entries), None) if entries else None
+        return {"enabled": bool(entries), "url": url}
+
+    # ---------- 登录会话（D3：后台进程 + 内存单例 + 轮询） ----------
+
+    def _new_session(self, proc: subprocess.Popen[str]) -> dict:
+        return {
+            "session_id": uuid.uuid4().hex[:12],
+            "proc": proc,
+            "state": "pending",  # pending → waiting-url → url-ready → running / failed
+            "url": None,
+            "error": None,
+            "started_at": time.monotonic(),
+        }
+
+    def _snapshot(self, session: dict, include_url: bool = True) -> dict:
+        snap = {
+            "session_id": session["session_id"],
+            "state": session["state"],
+            "elapsed": round(time.monotonic() - session["started_at"], 1),
+        }
+        if session["error"]:
+            snap["error"] = session["error"]
+        # URL 只对已鉴权会话经本接口透出，绝不入日志
+        if include_url and session["url"]:
+            snap["url"] = session["url"]
+        return snap
+
+    def start_login(self) -> dict:
+        st = self.status()
+        if not st.get("available"):
+            raise TailscaleError(
+                "UNAVAILABLE", f"tailscale unavailable: {st.get('reason')}", 503
+            )
+        if st.get("running"):
+            raise TailscaleError("ALREADY_LOGGED_IN", "tailscale already logged in", 409)
+
+        with self._lock:
+            session = self._session
+            if session is not None and session["state"] not in TERMINAL_STATES:
+                return self._snapshot(session)  # 幂等：复用进行中的会话
+
+            cmd = [self._cfg.binary, f"--socket={self._cfg.socket}", "up"]
+            cmd.extend(self._cfg.extra_args.split())
+            logger.info("tailscale login: starting up process (mode=%s)", self._cfg.mode)
+            try:
+                proc = subprocess.Popen(  # noqa: S603
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            except FileNotFoundError as exc:
+                raise TailscaleError("CLI_MISSING", f"tailscale cli not found: {exc}", 503) from exc
+            session = self._new_session(proc)
+            self._session = session
+
+        reader = threading.Thread(target=self._read_login_output, args=(session,), daemon=True)
+        reader.start()
+        return self._snapshot(session)
+
+    def _read_login_output(self, session: dict) -> None:
+        """读者线程：逐行解析认证 URL；进程退出后落终态。日志不回显 stdout 内容。"""
+        proc = session["proc"]
+        assert proc.stdout is not None
+        with self._lock:
+            if session["state"] == "pending":
+                session["state"] = "waiting-url"
+        try:
+            for line in proc.stdout:
+                m = AUTH_URL_RE.search(line)
+                if m:
+                    with self._lock:
+                        if session["state"] in ("pending", "waiting-url"):
+                            session["url"] = m.group(0)
+                            session["state"] = "url-ready"
+                            logger.info("tailscale login: auth url ready")
+                    break  # URL 已拿到，不再读（避免后续输出进任何处理路径）
+        finally:
+            proc.stdout.close()
+
+        rc = proc.wait()
+        self._finalize(session, proc_rc=rc)
+
+    def _finalize(self, session: dict, *, proc_rc: int | None = None, error: str | None = None) -> None:
+        with self._lock:
+            if session["state"] in TERMINAL_STATES:
+                return
+            try:
+                st = self.status()
+            except TailscaleError:
+                st = {}
+            if st.get("running"):
+                session["state"] = "running"
+                self._stop_proc(session)
+                logger.info("tailscale login: success")
+                return
+            session["state"] = "failed"
+            if error is None and proc_rc is not None:
+                stderr = ""
+                if session["proc"].stderr is not None:
+                    stderr = session["proc"].stderr.read() or ""
+                error = self._err_tail(stderr) or f"up exited with rc={proc_rc}"
+            session["error"] = error or "login failed"
+            self._stop_proc(session)
+            logger.info("tailscale login: failed (%s)", session["error"])
+
+    @staticmethod
+    def _stop_proc(session: dict) -> None:
+        proc = session["proc"]
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    def poll_login(self) -> dict:
+        with self._lock:
+            session = self._session
+            if session is None:
+                raise TailscaleError("NO_SESSION", "no login session", 404)
+            if session["state"] in TERMINAL_STATES:
+                return self._snapshot(session)
+            if time.monotonic() - session["started_at"] > LOGIN_TIMEOUT_S:
+                self._finalize(session, error="login timed out (10 min)")
+                return self._snapshot(session)
+        # 锁外查 daemon 状态：Running 即成功（up 进程可能仍阻塞，finalize 内终止）
+        st = self.status()
+        if st.get("running"):
+            self._finalize(session)
+        return self._snapshot(session)
+
+    # ---------- 登出 / serve ----------
+
+    def logout(self) -> dict:
+        st = self.status()
+        if not st.get("available"):
+            raise TailscaleError("UNAVAILABLE", f"tailscale unavailable: {st.get('reason')}", 503)
+        if not st.get("running"):
+            raise TailscaleError("NOT_LOGGED_IN", "tailscale not logged in", 409)
+
+        rc, out, err = self._cli(["logout"])
+        if rc != 0:
+            raise TailscaleError("UPSTREAM_ERROR", self._err_tail(err) or "logout failed", 502)
+        logger.info("tailscale: logged out")
+        return {"status": "logged_out"}
+
+    def set_serve(self, enabled: bool) -> dict:
+        if self._cfg.mode == "external":
+            # D5 补充：serve 代理目标是宿主机 daemon 的 127.0.0.1，非本容器
+            raise TailscaleError(
+                "UNSUPPORTED_IN_EXTERNAL_MODE",
+                "serve management requires builtin mode (daemon runs on host in external mode)",
+                409,
+            )
+        st = self.status()
+        if not st.get("available"):
+            raise TailscaleError("UNAVAILABLE", f"tailscale unavailable: {st.get('reason')}", 503)
+        if not st.get("running"):
+            raise TailscaleError("NOT_LOGGED_IN", "tailscale not logged in", 409)
+
+        args = (
+            ["serve", "--bg", f"http://127.0.0.1:{self._cfg.serve_port}"]
+            if enabled
+            else ["serve", "reset"]
+        )
+        rc, out, err = self._cli(args)
+        if rc != 0:
+            raise TailscaleError(
+                "UPSTREAM_ERROR", self._err_tail(err) or "serve command failed", 502
+            )
+        logger.info("tailscale serve: %s", "enabled" if enabled else "disabled")
+        return {"status": "serve_enabled" if enabled else "serve_disabled"}

@@ -1,0 +1,9 @@
+{
+  "batch": [
+    {
+      "records": [
+        {"fields": {"itemCount": {"value": 42}}}
+      ]
+    }
+  ]
+}
