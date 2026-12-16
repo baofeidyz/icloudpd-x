@@ -268,10 +268,13 @@ class MigrationCandidate(Base):
     __tablename__ = "migration_candidate"
     __table_args__ = (
         Index("ix_migration_candidate_state", "state"),
+        Index("ix_migration_candidate_root", "legacy_root"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     resource_id: Mapped[int | None] = mapped_column(ForeignKey("cloud_resource.id"), index=True)
+    # 旧目录根（多 legacy root 隔离，审计主题 B4）：候选作用域 = (legacy_root, relative_path)
+    legacy_root: Mapped[str | None] = mapped_column(String(1024))
     relative_path: Mapped[str] = mapped_column(String(1024))
     match_level: Mapped[str] = mapped_column(String(32))
     state: Mapped[str] = mapped_column(String(32), default="DISCOVERED")

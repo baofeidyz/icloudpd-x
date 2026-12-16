@@ -1,7 +1,8 @@
 """下载 worker 循环：认领 → 执行 → 恢复。
 
 - SIGTERM：停止领新任务，当前任务由 lease 过期机制自然恢复（安全收尾）。
-- AUTH_REQUIRED 出现即暂停领新任务，等待用户在 WebUI 重新认证。
+- 认证失效按账号隔离：仅冻结失效账号的任务认领（多账号下其他账号照常），
+  全部到期任务都被冻结时返回 paused_auth 等待用户在 WebUI 重新认证。
 - 定期回收过期 lease。
 """
 
@@ -34,17 +35,20 @@ class DownloadWorker:
         self._iterations = 0
 
     def run_once(self) -> str | None:
-        """单步：处理一个任务。返回状态摘要或 None（无事可做）。"""
+        """单步：处理一个任务。返回状态摘要或 None（无事可做）。
+
+        多账号隔离（审计主题 B2）：认证冻结发生在认领侧（claim_next 排除
+        冻结账号的任务），worker 不再做全局判定——账号 A 掉线时账号 B 的
+        任务照常认领执行。仅当【所有】到期任务都因认证被阻塞时才返回
+        paused_auth（等待认证恢复），与队列空闲（None）可区分。
+        """
         self._iterations += 1
         if self._iterations % self.lease_recover_every == 0:
             self.queue.recover_expired_leases()
 
-        if self.queue.paused_by_auth():
-            return "paused_auth"
-
         claimed = self.queue.claim_next()
         if claimed is None:
-            return None
+            return "paused_auth" if self.queue.auth_paused_waiting() else None
         task_id, lease_token = claimed
         logger.info("worker executing task %s", task_id)
         try:

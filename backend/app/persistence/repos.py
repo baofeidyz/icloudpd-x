@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
+
+if TYPE_CHECKING:
+    from backend.app.domain.completion import CompletionInputs
 
 from backend.app.domain.dtos import AssetDTO, ResourceDTO
 from backend.app.domain.identity import normalize_external_asset_id
@@ -128,3 +131,134 @@ def resource_metadata_json(record: CloudResource) -> dict[str, Any]:
     import json
 
     return json.loads(record.metadata_json) if record.metadata_json else {}
+
+
+# ---------- 完成判定查询层（spec §11） ----------
+# 判定纯函数在 domain/completion.py（零框架 import）；本层只负责把 SQL 产物
+# 组装为 CompletionInputs 纯数据。目标集查询经 ScanAssetResource join/distinct
+# 子查询而非 IN 展开（SQLite 32766 绑定参数上限，见 multi-account change）。
+
+
+def load_completion_inputs(
+    session: Session,
+    scan_run_id: int,
+    confirmation_run_id: int | None = None,
+) -> CompletionInputs | None:  # noqa: F821 —— TYPE_CHECKING 延迟导入
+    """装载一次完成判定所需的全部查询产物；scan run 不存在 → None。"""
+    from backend.app.domain.completion import CompletionInputs
+    from backend.app.domain.enums import ScanState
+    from backend.app.persistence.models import (
+        CloudAsset,
+        CloudResource,
+        LocalFile,
+        ScanAssetResource,
+        ScanRun,
+        SyncTask,
+    )
+
+    run = session.get(ScanRun, scan_run_id)
+    if run is None:
+        return None
+
+    inputs = CompletionInputs(
+        scan_found=True,
+        scan_state=run.state,
+        coverage_state=run.coverage_state,
+        terminal_observed=run.terminal_observed,
+        scan_error_code=run.error_code,
+        observed_unique_count=run.observed_unique_count,
+        scan_finished_at=run.finished_at,
+        manifest_digest=run.manifest_digest,
+    )
+
+    if confirmation_run_id is not None:
+        conf = session.get(ScanRun, confirmation_run_id)
+        inputs.confirmation_matches = bool(
+            conf
+            and conf.state == ScanState.COMPLETE.value
+            and conf.manifest_digest
+            and conf.manifest_digest == run.manifest_digest
+        )
+
+    # 目标集（asset_id, resource_id, required）
+    inputs.sar_rows = [
+        (row[0], row[1], bool(row[2]))
+        for row in session.execute(
+            select(
+                ScanAssetResource.asset_id,
+                ScanAssetResource.resource_id,
+                ScanAssetResource.required,
+            ).where(ScanAssetResource.scan_id == run.id)
+        ).all()
+    ]
+
+    # 必需资产的期望组件（join + distinct，不做 IN 展开）
+    inputs.asset_rows = list(
+        session.execute(
+            select(CloudAsset.id, CloudAsset.external_asset_id, CloudAsset.expected_roles_json)
+            .join(ScanAssetResource, ScanAssetResource.asset_id == CloudAsset.id)
+            .where(
+                ScanAssetResource.scan_id == run.id,
+                ScanAssetResource.required.is_(True),
+            )
+            .distinct()
+        ).all()
+    )
+
+    # 角色映射（全部目标行，含非必需——与拆分前口径一致）
+    inputs.role_rows = list(
+        session.execute(
+            select(CloudResource.id, CloudResource.role)
+            .join(ScanAssetResource, ScanAssetResource.resource_id == CloudResource.id)
+            .where(ScanAssetResource.scan_id == run.id)
+            .distinct()
+        ).all()
+    )
+
+    # 本地校验状态（join 必需目标集子查询，不做 IN 展开）
+    scope = (
+        select(ScanAssetResource.resource_id)
+        .where(
+            ScanAssetResource.scan_id == run.id,
+            ScanAssetResource.required.is_(True),
+        )
+        .distinct()
+        .subquery()
+    )
+    inputs.local_rows = [
+        (row[0], row[1], row[2])
+        for row in session.execute(
+            select(LocalFile.resource_id, LocalFile.verify_level, LocalFile.state)
+            .join(scope, scope.c.resource_id == LocalFile.resource_id)
+        ).all()
+    ]
+
+    # 字节进度：两条批量查询经 scan_asset_resource 关联（常量次查询）
+    inputs.expected_sizes = dict(
+        session.execute(
+            select(CloudResource.id, CloudResource.expected_size)
+            .join(ScanAssetResource, ScanAssetResource.resource_id == CloudResource.id)
+            .where(ScanAssetResource.scan_id == run.id, ScanAssetResource.required.is_(True))
+        ).all()
+    )
+    local_byte_rows = session.execute(
+        select(LocalFile.resource_id, func.sum(LocalFile.size_bytes))
+        .join(ScanAssetResource, ScanAssetResource.resource_id == LocalFile.resource_id)
+        .where(
+            ScanAssetResource.scan_id == run.id,
+            ScanAssetResource.required.is_(True),
+            LocalFile.state == "ACTIVE",
+        )
+        .group_by(LocalFile.resource_id)
+    ).all()
+    inputs.local_bytes = {rid: int(total or 0) for rid, total in local_byte_rows}
+
+    # 任务面：join 必需目标集子查询（不展开 IN）
+    inputs.task_state_counts = list(
+        session.execute(
+            select(SyncTask.state, func.count())
+            .join(scope, scope.c.resource_id == SyncTask.resource_id)
+            .group_by(SyncTask.state)
+        ).all()
+    )
+    return inputs

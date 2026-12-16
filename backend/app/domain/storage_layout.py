@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
+from datetime import datetime, tzinfo
 from pathlib import Path
 
 from backend.app.domain.path_policy import sanitize_filename
@@ -116,15 +116,19 @@ def asset_date_from_metadata(metadata: object) -> datetime | None:
         return None
 
 
-def date_relative_prefix(asset_date: datetime | None) -> str:
-    """拍摄时间 → YYYY/MM 两级目录（本地时区；拍摄时间缺失 → 平铺根目录）。"""
+def date_relative_prefix(asset_date: datetime | None, *, tz: tzinfo) -> str:
+    """拍摄时间 → YYYY/MM 两级目录（显式时区；拍摄时间缺失 → 平铺根目录）。
+
+    tz 必须显式传入（审计遗留修复）：不再依赖 `.astimezone()` 的宿主进程
+    隐式本地时区——跨时区部署/测试的目录结构因此确定可复现。
+    """
     if asset_date is None:
         return ""
-    local = asset_date.astimezone() if asset_date.tzinfo else asset_date
+    local = asset_date.astimezone(tz) if asset_date.tzinfo else asset_date
     return f"{local.year:04d}/{local.month:02d}"
 
 
-def structure_prefix(layout: dict, metadata: object) -> str:
+def structure_prefix(layout: dict, metadata: object, *, tz: tzinfo) -> str:
     """布局配置 + 资源元数据 → 该资源在布局目录下的相对子目录前缀。
 
     - 目录即最终目录：不再按图库名追加子目录；
@@ -133,18 +137,20 @@ def structure_prefix(layout: dict, metadata: object) -> str:
     """
     structure = layout.get("dir_structure")
     if structure == "year_month":
-        return date_relative_prefix(asset_date_from_metadata(metadata))
+        return date_relative_prefix(asset_date_from_metadata(metadata), tz=tz)
     if structure == "custom":
-        return render_dir_template(layout.get("dir_template"), asset_date_from_metadata(metadata))
+        return render_dir_template(
+            layout.get("dir_template"), asset_date_from_metadata(metadata), tz=tz
+        )
     return ""
 
 
-def render_dir_template(template: object, asset_date: datetime | None) -> str:
+def render_dir_template(template: object, asset_date: datetime | None, *, tz: tzinfo) -> str:
     """按拍摄时间渲染自定义模板 → 相对子目录；模板非法或时间缺失 → ""。"""
     template = normalize_dir_template(template)
     if not template or asset_date is None:
         return ""
-    local = asset_date.astimezone() if asset_date.tzinfo else asset_date
+    local = asset_date.astimezone(tz) if asset_date.tzinfo else asset_date
     parts = []
     for part in template.split("/"):
         rendered = (

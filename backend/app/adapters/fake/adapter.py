@@ -14,6 +14,7 @@ import itertools
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
 
 from backend.app.adapters.base import (
     AdapterError,
@@ -110,6 +111,10 @@ class FakeAssetSpec:
     albums: list[str] = field(default_factory=list)
     # 拍摄时间（目录结构 year_month 测试用）；None = 云端未提供（诚实缺失）
     created_at: datetime | None = None
+    # 上游期望组件（fake/real 对齐）；None = 从 resources 角色派生
+    expected_resource_roles: tuple[str, ...] | None = None
+    # 上游未确认的关联关系（fake/real 对齐：real 参考解析对 master 缺失产标记）
+    uncategorized_components: tuple[str, ...] = ()
 
 
 @dataclass
@@ -123,6 +128,11 @@ class FakeFaults:
     # 认证故障
     require_mfa: bool = False
     auth_expired_on_download: bool = False
+    # fake/real 对齐（vendor-gateway-hardening）：认证状态机细分
+    login_stays_connecting: bool = False  # begin_login 后停在 CONNECTING（resolve_login 推进）
+    login_error_code: str | None = None  # 注入登录失败（INVALID_CREDENTIALS 等）
+    mfa_via_sms: bool = False  # PENDING_MFA 细分：有可信号码（WebUI 引导走 SMS）
+    use_2sa: bool = False  # 旧版两步验证路径（优先于 require_mfa 语义）
     # 下载故障：按调用序号触发
     fail_download_calls: dict[int, str] = field(default_factory=dict)  # transfer_error/html/429/truncate/url_expired
     rate_limit_retry_after: int | None = 30
@@ -137,6 +147,9 @@ class FakeAdapter:
         library_id: str = "primary-library",
         streaming: bool = False,
         shared_libraries: dict[str, list[FakeAssetSpec]] | None = None,
+        trusted_phone_numbers: list[dict[str, Any]] | None = None,
+        trusted_devices: list[dict[str, Any]] | None = None,
+        mfa_code: str = "123456",
     ) -> None:
         self.assets = assets
         self.faults = faults or FakeFaults()
@@ -147,33 +160,139 @@ class FakeAdapter:
         self.streaming = streaming
         # 备份范围：共享图库（name → 资产）
         self.shared_libraries = shared_libraries or {}
+        # fake/real 对齐：SMS 2FA / 2SA 路径（确定性验证码，默认 "123456"）
+        self.trusted_phone_numbers = trusted_phone_numbers or [
+            {"id": 1, "obfuscated_number": "(•••) •••-1234"}
+        ]
+        self.trusted_devices = trusted_devices or [{"deviceId": "fake-device-1"}]
+        self.mfa_code = mfa_code
+        self._auth_method: str | None = None
+        self._login_error: str | None = None
+        self._login_error_code: str | None = None
         # 供测试断言的观测记录
         self.observed_mfa_codes: list[str] = []
         self.observed_cursors: list[str | None] = []
         self.observed_download_chunks: list[int] = []
         self.observed_routes: list[str] = []
+        self.observed_sms_code_requests: list[int] = []
+        self.observed_2sa_code_requests: list[dict[str, Any]] = []
 
     # ---------- 认证 ----------
 
     def auth_state(self) -> str:
         return self._auth
 
+    def start(self) -> None:
+        """与真实适配器签名对齐：fake 无后台生命周期，幂等空操作。"""
+        self._auth_started = True
+
     def store_password(self, password: str) -> None:
         """与真实适配器签名对齐（API 层接受密码字段）；fake 不持久化任何凭据。"""
         self._stored_password = "set"  # 仅标记，不保留明文
 
-    def begin_login(self, username: str, domain: str = "com") -> str:
-        _ = username, domain  # fake 不区分区域；domain 仅为签名兼容（com/cn）
+    def _login_outcome(self) -> str:
+        """require_mfa/use_2sa 的即时收敛结果（fake 同步建模真实后台线程）。"""
+        if self.faults.use_2sa:
+            self._auth = "PENDING_MFA"
+            self._auth_method = "2sa"
+            return "2sa_required"
         if self.faults.require_mfa:
             self._auth = "PENDING_MFA"
+            self._auth_method = "2fa"
+            if self.faults.mfa_via_sms and self.trusted_phone_numbers:
+                return "mfa_sms_available"
             return "mfa_required"
         self._auth = "AUTHENTICATED"
         return "authenticated"
+
+    def begin_login(self, username: str, domain: str = "com") -> str:
+        _ = username, domain  # fake 不区分区域；domain 仅为签名兼容（com/cn）
+        self._login_error = None
+        self._login_error_code = None
+        if self.faults.login_error_code:
+            # 真实适配器：begin_login 立即返回 connecting，失败由后台线程落 ERROR
+            self._auth = "ERROR"
+            self._login_error_code = self.faults.login_error_code
+            self._login_error = f"injected login failure ({self.faults.login_error_code})"
+            return "connecting"
+        if self.faults.login_stays_connecting:
+            self._auth = "CONNECTING"
+            return "connecting"
+        return self._login_outcome()
+
+    def resolve_login(self) -> str:
+        """CONNECTING 态的确定性推进（对应真实适配器后台认证线程完成）。"""
+        if self._auth == "CONNECTING":
+            return self._login_outcome()
+        return self.auth_next()
+
+    def auth_next(self) -> str:
+        """WebUI 引导信号（与真实适配器 auth_next 映射一致）。"""
+        if self._auth == "CONNECTING":
+            return "connecting"
+        if self._auth == "PENDING_MFA":
+            if self._auth_method == "2sa":
+                return "2sa_required"
+            if self._auth_method == "2fa" and self.trusted_phone_numbers and self.faults.mfa_via_sms:
+                return "mfa_sms_available"
+            return "mfa_required"
+        if self._auth == "AUTHENTICATED":
+            return "authenticated"
+        if self._auth == "ERROR":
+            return "login_failed"
+        return "not_configured"
+
+    def login_error(self) -> str | None:
+        return self._login_error
+
+    def login_error_code(self) -> str | None:
+        return self._login_error_code
 
     def submit_mfa(self, code: str) -> str:
         self.observed_mfa_codes.append(code)
         self._auth = "AUTHENTICATED"
         return "authenticated"
+
+    def _require_session(self, label: str) -> None:
+        """SMS/2SA 方法与会话对齐（真实实现要求已发起登录）。"""
+        if self._auth in ("NOT_CONFIGURED", "ERROR", "EXPIRED", "CONNECTING"):
+            raise AuthRequiredError("AUTH_REQUIRED", f"fake adapter has no session for {label}")
+
+    # ---------- SMS 2FA / 2SA（fake/real 对齐，确定性验证码） ----------
+
+    def list_trusted_phone_numbers(self) -> list[dict[str, Any]]:
+        self._require_session("trusted phone numbers")
+        return [dict(n) for n in self.trusted_phone_numbers]
+
+    def send_sms_code(self, device_id: int) -> bool:
+        self._require_session("sms code")
+        self.observed_sms_code_requests.append(device_id)
+        return True
+
+    def submit_sms_code(self, device_id: int, code: str) -> str:
+        self._require_session("sms code validation")
+        _ = device_id
+        if code != self.mfa_code:
+            raise AuthRequiredError("AUTH_EXPIRED", "sms 2fa code rejected by fake")
+        self._auth = "AUTHENTICATED"
+        return "AUTHENTICATED"
+
+    def list_2sa_devices(self) -> list[dict[str, Any]]:
+        self._require_session("2sa devices")
+        return [dict(d) for d in self.trusted_devices]
+
+    def send_2sa_code(self, device: dict[str, Any]) -> bool:
+        self._require_session("2sa code")
+        self.observed_2sa_code_requests.append(dict(device))
+        return True
+
+    def submit_2sa(self, device: dict[str, Any], code: str) -> str:
+        self._require_session("2sa code validation")
+        _ = device
+        if code != self.mfa_code:
+            raise AuthRequiredError("AUTH_EXPIRED", "2sa code rejected by fake")
+        self._auth = "AUTHENTICATED"
+        return "AUTHENTICATED"
 
     def ensure_authenticated(self) -> None:
         if self._auth != "AUTHENTICATED":
@@ -244,8 +363,16 @@ class FakeAdapter:
         return list(self.assets)
 
     def fetch_page(self, library_id: str, cursor: str | None, page_size: int) -> ScanPageDTO:
+        """offset 语义（与 real / ADR-0001 对齐）：cursor = 已取条数。
+
+        page_no 仍为 offset // page_size（故障注入键与 ScanPageDTO.page_no）。
+        """
         self.ensure_authenticated()
-        page_no = int(cursor) if cursor else 0
+        try:
+            offset = int(cursor) if cursor else 0
+        except ValueError as exc:
+            raise PaginationProtocolError("PAGINATION_INCOMPLETE", f"bad cursor {cursor!r}") from exc
+        page_no = offset // page_size if page_size else 0
         self.observed_cursors.append(cursor)
         route_assets = self._resolve_route(library_id)
         if page_no in self.faults.page_error_on:
@@ -263,7 +390,7 @@ class FakeAdapter:
                 )
             raise AdapterError("UNKNOWN", f"unknown fault {fault}")
 
-        start = page_no * page_size
+        start = offset
         page_assets = route_assets[start : start + page_size]
         is_last = start + page_size >= len(route_assets)
         duplicates = 0
@@ -279,17 +406,23 @@ class FakeAdapter:
         return ScanPageDTO(
             page_no=page_no,
             assets=tuple(dtos),
-            next_cursor=None if is_last else str(page_no + 1),
+            next_cursor=None if is_last else str(start + page_size),
             terminal=is_last,
             expected_total=len(route_assets),
             duplicate_ids_in_page=duplicates,
         )
 
     def _asset_dto(self, spec: FakeAssetSpec) -> AssetDTO:
+        expected = spec.expected_resource_roles
+        if expected is None:
+            # 缺省从资源角色派生（真实适配器由上游 master 记录判定）
+            expected = tuple(dict.fromkeys(r.role.value for r in spec.resources))
         return AssetDTO(
             external_asset_id=spec.asset_id,
             media_type=spec.media_type,
             resources=tuple(r.to_dto(spec.created_at) for r in spec.resources),
+            expected_resource_roles=expected,
+            uncategorized_components=spec.uncategorized_components,
         )
 
     # ---------- 下载 ----------
@@ -302,6 +435,11 @@ class FakeAdapter:
             download_url=f"https://fake.invalid/download/{resource_key}/{version_key}",
             range_resume_supported=False,
         )
+
+    def refresh_download_url(self, resource_key: str, version_key: str) -> str | None:
+        """与真实适配器签名对齐；fake 的 URL 恒不过期 → 诚实返回 None（无刷新能力）。"""
+        _ = resource_key, version_key
+        return None
 
     def stream_download(
         self,

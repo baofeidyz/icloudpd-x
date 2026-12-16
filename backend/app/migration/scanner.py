@@ -42,6 +42,9 @@ class LegacyDirectoryScanner:
     def __init__(self, session_factory: sessionmaker[Session], legacy_root: str) -> None:
         self.session_factory = session_factory
         self.root = Path(legacy_root)
+        # 候选作用域键（多 legacy root 隔离，审计主题 B4）：
+        # upsert/清理/apply 均按 (legacy_root, relative_path)，不同根互不覆盖
+        self._root_key = str(self.root)
 
     # ---------- 只读遍历 ----------
 
@@ -81,8 +84,9 @@ class LegacyDirectoryScanner:
     def preview(self) -> MigrationCounts:
         """dry-run：生成 migration_candidate 记录与计数。可重复执行（幂等）。
 
-        每次预览以本次扫描结果为准重建候选表：清除本次目录中已不存在的旧候选，
-        防止上一次预览（不同目录/已改名的文件）的陈旧记录混入候选列表被误 apply。
+        每次预览以本次扫描结果为准重建【本 root】候选：只清理本 root 下本次
+        目录已不存在的旧候选（多 root 隔离，审计主题 B4）——其他 root 的候选
+        不受影响。清理用主键分块删除，不以全量路径集展开 SQL 绑定参数。
         """
         counts = MigrationCounts()
         with self.session_factory() as session:
@@ -104,7 +108,7 @@ class LegacyDirectoryScanner:
                     c = size_matches[0]
                     rid = c.id
                     if c.checksum_verified_semantics and c.checksum_value:
-                        digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+                        digest = _sha256_of_file(file_path)  # 流式分块，不整读大文件
                         if digest == c.checksum_value:
                             level, reason = MatchLevel.CONTENT_VERIFIED, "cloud checksum matched"
                         else:
@@ -135,17 +139,10 @@ class LegacyDirectoryScanner:
                 relative = str(file_path.relative_to(self.root.resolve()))
                 current_relative_paths.add(relative)
                 _upsert_candidate(
-                    session, rid, relative, level, reason
+                    session, self._root_key, rid, relative, level, reason
                 )
-            # 清理陈旧候选：仅保留本次扫描仍存在的路径（幂等重建语义）
-            if current_relative_paths:
-                session.execute(
-                    delete(MigrationCandidate).where(
-                        MigrationCandidate.relative_path.not_in(current_relative_paths)
-                    )
-                )
-            else:
-                session.execute(delete(MigrationCandidate))
+            # 清理陈旧候选：仅限本 root，且本次扫描仍存在的路径保留（幂等重建语义）
+            _delete_stale_candidates(session, self._root_key, current_relative_paths)
             session.commit()
         return counts
 
@@ -153,9 +150,8 @@ class LegacyDirectoryScanner:
         """用户确认后纳管 CONTENT_VERIFIED 候选：写入 local_file 映射（只读纳管）。
 
         v0.1 不移动/不删除文件；未验证候选保持原样，按策略另行重下到独立路径。
+        多 root 隔离：不属于本 scanner root 的候选 id 直接拒绝（防跨 root 误纳管）。
         """
-        import hashlib as _hashlib
-
         from backend.app.persistence.models import LocalFile, StorageRoot
 
         applied = 0
@@ -169,12 +165,19 @@ class LegacyDirectoryScanner:
                     continue
                 if cand.match_level != MatchLevel.CONTENT_VERIFIED.value or cand.resource_id is None:
                     continue
+                # root 归属校验：candidate id 被跨 root 误传时不产生 local_file
+                if (cand.legacy_root or "") != self._root_key:
+                    logger.warning(
+                        "migration candidate %s belongs to other legacy root (%r), skipped",
+                        cid, cand.legacy_root,
+                    )
+                    continue
                 # apply 前再次核验：文件仍存在且内容一致（不信任 preview 时刻）
                 path = root / cand.relative_path
                 if not path.is_file():
                     continue
                 resource = session.get(CloudResource, cand.resource_id)
-                digest = _hashlib.sha256(path.read_bytes()).hexdigest()
+                digest = _sha256_of_file(path)  # 流式分块，不整读大文件
                 if resource.checksum_value and digest != resource.checksum_value:
                     cand.reason = "apply-time recheck failed; content changed"
                     continue
@@ -204,6 +207,16 @@ class LegacyDirectoryScanner:
 
 # ---------- 辅助 ----------
 
+_HASH_BLOCK = 1 << 20  # 1 MiB：流式哈希块大小（绝不整读大文件）
+
+
+def _sha256_of_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(_HASH_BLOCK), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
 
 def _resource_index(session: Session) -> dict[str, list[CloudResource]]:
     resources = session.scalars(select(CloudResource)).all()
@@ -214,16 +227,46 @@ def _resource_index(session: Session) -> dict[str, list[CloudResource]]:
     return index
 
 
+def _delete_stale_candidates(
+    session: Session, legacy_root: str, current_relative_paths: set[str]
+) -> None:
+    """删除【本 root】内本次扫描已不存在的候选（幂等重建语义）。
+
+    主键分块删除（块 ≤ 500）而非 NOT IN 全量路径展开：候选路径集可达数万，
+    会撞 SQLite 32766 绑定参数上限；其他 root 的候选不受影响。
+    """
+    rows = session.execute(
+        select(MigrationCandidate.id, MigrationCandidate.relative_path).where(
+            MigrationCandidate.legacy_root == legacy_root
+        )
+    ).all()
+    stale_ids = [rid for rid, rel in rows if rel not in current_relative_paths]
+    for start in range(0, len(stale_ids), 500):
+        chunk = stale_ids[start : start + 500]
+        session.execute(
+            delete(MigrationCandidate).where(MigrationCandidate.id.in_(chunk))
+        )
+
+
 def _upsert_candidate(
-    session: Session, resource_id: int | None, relative: str, level: MatchLevel, reason: str
+    session: Session,
+    legacy_root: str,
+    resource_id: int | None,
+    relative: str,
+    level: MatchLevel,
+    reason: str,
 ) -> None:
     existing = session.scalars(
-        select(MigrationCandidate).where(MigrationCandidate.relative_path == relative)
+        select(MigrationCandidate).where(
+            MigrationCandidate.legacy_root == legacy_root,
+            MigrationCandidate.relative_path == relative,
+        )
     ).first()
     if existing is None:
         session.add(
             MigrationCandidate(
                 resource_id=resource_id,
+                legacy_root=legacy_root,
                 relative_path=relative,
                 match_level=level.value,
                 state=MigrationCandidateState.DISCOVERED.value,

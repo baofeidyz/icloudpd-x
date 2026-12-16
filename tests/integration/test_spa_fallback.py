@@ -55,9 +55,12 @@ def test_history_routes_fallback_to_index(client):
 
 
 def test_unknown_api_path_still_json_404(client):
+    """未知 API 路径 404 走统一错误信封（security-contract-fixes #8，替代 {"detail":...}）。"""
     r = client.get("/api/v1/nonexistent")
     assert r.status_code == 404
-    assert r.json()["detail"] == "Not Found"
+    err = r.json()["error"]
+    assert err["code"] == "NOT_FOUND"
+    assert err["request_id"]
 
 
 def test_unknown_health_path_json_404(client):

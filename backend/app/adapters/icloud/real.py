@@ -5,21 +5,29 @@
   受限 /config 文件读取；2FA 走 validate_2fa_code（源码确认路径，真实行为待验收）。
 - 枚举：offset 分页 + 空 CPLAsset 页终止（ADR-0001）。
 - 下载：即用即取临时 URL；v0.1 不做 Range 续传（ADR-0003）。
+
+vendor 边界（架构还债 5.3）：对 pyicloud_ipd 的全部字段级依赖
+（``PhotoAsset._asset_record``/``_master_record``、PhotoAsset/PyiCloudService
+构造、photos 库 zone 结构、versions 属性）统一经
+:mod:`backend.app.adapters.icloud.vendor_gateway` 访问——gateway 对每项依赖做
+存在性断言，结构漂移显式报错（VENDOR_INCOMPATIBLE），绝不 getattr 静默产空数据。
+
+构造副作用：``__init__`` 不再自动启动会话恢复（避免无人操作时触发 2FA 推送），
+改显式幂等 :meth:`RealICloudAdapter.start`。装配路径（ServiceContainer 构造后
+必调 ``set_metadata_provider``）经其惰性触发 start()，行为等价；**任何绕过
+set_metadata_provider 的新调用方必须显式调 start()，否则重启静默恢复不生效**。
 """
 
 from __future__ import annotations
 
 import base64
-import json
 import logging
 import os
-import sys
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
 
 from backend.app.adapters.base import (
     AdapterError,
@@ -27,6 +35,11 @@ from backend.app.adapters.base import (
     DownloadURLExpiredError,
     PaginationProtocolError,
     RateLimitedError,
+)
+from backend.app.adapters.icloud import vendor_gateway
+from backend.app.adapters.icloud.vendor_gateway import (  # noqa: F401 —— 兼容再导出
+    VendorCompatibilityError,
+    ensure_vendor_on_path,
 )
 from backend.app.domain.dtos import (
     AssetDTO,
@@ -42,16 +55,11 @@ from backend.app.domain.enums import AuthState, ResourceRole
 
 logger = logging.getLogger(__name__)
 
+# 上游 PHOTO_VERSION_LOOKUP 的原始版本字段前缀（审计 §3）——
+# 单一事实来源在 vendor_gateway.VERSION_SPECS，此处为兼容再导出
+VERSION_FIELDS = vendor_gateway.master_field_version_table()
 
-def ensure_vendor_on_path() -> None:
-    """将 backend/vendor 加入 sys.path。
-
-    pyicloud_ipd 以 vendored 源码随仓库分发（backend/vendor/pyicloud_ipd，
-    见 PROVENANCE.md），不是 pip 依赖；Docker 镜像与源码运行均需此路径。
-    """
-    vendor_dir = Path(__file__).resolve().parents[3] / "vendor"
-    if vendor_dir.is_dir() and str(vendor_dir) not in sys.path:
-        sys.path.insert(0, str(vendor_dir))
+DOWNLOADABLE_ROLES = vendor_gateway.DOWNLOADABLE_ROLE_KEYS
 
 
 def real_adapter_available() -> tuple[bool, str]:
@@ -92,13 +100,23 @@ def parse_cpl_page(
     response: dict[str, Any],
     expected_roles_versions: set[str] | None = None,
 ) -> tuple[list[AssetDTO], bool]:
-    """将 /records/query 响应转换为 DTO。
+    """将 /records/query 响应转换为 DTO（记录级**参考解析**）。
 
     返回 (assets, terminal)。
     - 多 Asset 共享 Master：分别产出 Asset（逻辑照片数不丢失，T03）。
     - Master 缺失的 Asset：产出带 uncategorized_components 标记的 Asset，
       由扫描器记为问题 —— 上游是跳过+warning，我们绝不静默（审计 §6.4）。
     - 空 CPLAsset 页 = 正常终止（ADR-0001）。
+
+    与生产路径（fetch_page → vendor PhotoAsset → _convert_photo_asset）的关系
+    —— 架构还债 5.3 决策（见 change vendor-gateway-hardening design G4）：
+    保留两条路径、字段级逻辑经 vendor_gateway 强制共用（VERSION_FIELDS 版本表、
+    expected_roles、cpl_checksum_to_hex），角色/校验和/期望组件输出由构造保证
+    一致。唯一的残差语义分叉：**master 缺失的 asset 在生产路径根本不可见**——
+    vendor 枚举生成器（photos.py:798）对其「跳过 + warning」，无法产
+    uncategorized_components；本函数是响应级解析，能看见并标记。合并（生产改走
+    记录级解析）需自研 vendor 的分页/跨页 master 缓存/文件名解密，风险过大，
+    故显式记录而非冒充「已消除」。
     """
     master_records: dict[str, dict[str, Any]] = {}
     asset_records: list[dict[str, Any]] = []
@@ -127,7 +145,7 @@ def parse_cpl_page(
         item_type = asset.get("fields", {}).get("itemType", {}).get("value", "")
         is_video = item_type == "com.apple.quicktime-movie"
         media_type = MediaType.VIDEO if is_video else MediaType.IMAGE
-        expected_roles = _expected_roles(master, is_video)
+        expected_roles = vendor_gateway.expected_roles(master, is_video)
 
         assets.append(
             AssetDTO(
@@ -186,18 +204,8 @@ def _parse_master_versions(master: dict[str, Any]) -> list[ResourceDTO]:
 
 
 def _expected_roles(master: dict[str, Any] | None, is_video: bool) -> tuple[str, ...]:
-    """上游期望组件（T04）：Live Photo（照片 + 伴随视频）。"""
-    if master is None:
-        return ()
-    if is_video:
-        return ("original_video",)
-    fields = master.get("fields", {})
-    has_companion = any(
-        entry for key, entry in fields.items() if key.startswith("resOriginalVidCompl")
-    )
-    if has_companion:
-        return ("original_image", "live_motion")
-    return ("original_image",)
+    """（兼容保留）已收敛至 vendor_gateway.expected_roles 的薄委托。"""
+    return vendor_gateway.expected_roles(master, is_video)
 
 
 class RealICloudAdapter:
@@ -247,18 +255,38 @@ class RealICloudAdapter:
         self._photos_gen: Any = None
         self._gen_pos = 0
         self._route: str = "library"
-        self._expected_total_cache: int | None = None
+        # 云端期望总数缓存：按路由键控（路由切换不得串值；terminal 清当前路由）
+        self._expected_total_cache: dict[str, int | None] = {}
         # 下载 URL 持久化兜底：容器注入回调 (resource_key, version_key) -> dict | None
         # （扫描时 URL 落库 metadata_json；重启后注册表为空，由此恢复）
         self._metadata_provider: Callable[[str, str], dict[str, Any] | None] | None = None
-        # 进程重启后静默恢复登录态（复用落盘 session token，见方法 docstring）
-        self._try_resume_session()
+        # 构造不再自动启动 resume（架构还债 5.3：构造副作用可能在无人操作时
+        # 触发 2FA 推送）；显式 start() / set_metadata_provider 惰性触发
+        self._resume_started = False
 
     def set_metadata_provider(
         self, provider: Callable[[str, str], dict[str, Any] | None]
     ) -> None:
-        """注入持久化元数据回调（容器装配时调用，见 ServiceContainer）。"""
+        """注入持久化元数据回调（容器装配时调用，见 ServiceContainer）。
+
+        装配契约的一部分：既有装配路径（service.py 两条构造路径）构造后必调
+        本方法 → 此处惰性触发 start()，保持 resume 行为等价（design G6）。
+        """
         self._metadata_provider = provider
+        self.start()
+
+    def start(self) -> None:
+        """显式启动后台会话恢复（幂等）。
+
+        2026-12 架构还债 5.3：``__init__`` 直接起 resume 线程意味着任何构造
+        （包括测试与多账号装配）都可能触发 2FA 推送。现在恢复只能经本方法启动；
+        经 set_metadata_provider 装配的路径自动获得旧行为，绕过装配契约的调用方
+        必须显式调用，否则重启静默恢复不生效（取舍已记录于模块 docstring）。
+        """
+        if self._resume_started:
+            return
+        self._resume_started = True
+        self._try_resume_session()
 
     def _pcs_consent_async(self) -> None:
         """ADP（高级数据保护）账号解锁 PCS 保护数据（审计 M4）。
@@ -330,26 +358,7 @@ class RealICloudAdapter:
         self._state = "CONNECTING"
 
         def _resume_once() -> None:
-            """单次恢复尝试；成功置 AUTHENTICATED，失败回 NOT_CONFIGURED。"""
-            try:
-                service = self._build_service(username, lambda: None)
-                if getattr(service, "requires_2fa", False) or getattr(
-                    service, "requires_2sa", False
-                ):
-                    raise RuntimeError("resumed session still requires mfa")  # token 半失效
-                with self._lock:
-                    self._service = service
-                    self._username = username
-                    self._domain = domain
-                    self._auth_method = None
-                    self._state = AuthState.AUTHENTICATED.value
-                self._pcs_consent_async()
-                logger.info("icloud session resumed silently (%s)", username)
-            except Exception as exc:  # noqa: BLE001 —— 恢复失败静默回退，不打扰用户
-                logger.info("icloud session resume not possible: %s", type(exc).__name__)
-                with self._lock:
-                    if self._resuming:
-                        self._state = AuthState.NOT_CONFIGURED.value
+            self._resume_attempt(username, domain)
 
         def _resume_with_retry() -> None:
             """恢复失败后自动重试：刚完成 2FA 的 token（尤其 cn 域）在 Apple 服务端
@@ -376,6 +385,36 @@ class RealICloudAdapter:
             self._auto_relogin_with_stored_password(username, domain)
 
         threading.Thread(target=_resume_with_retry, name="icloud-resume", daemon=True).start()
+
+    def _resume_attempt(self, username: str, domain: str) -> None:
+        """单次恢复尝试；成功置 AUTHENTICATED，失败回 NOT_CONFIGURED。
+
+        入口互斥（审计 #5）：手动 begin_login 已接管（_resuming 被清）则直接放弃
+        本次尝试——重试循环在 sleep 后唤醒的窗口内用户可能已完成手动登录，
+        绝不能覆盖手动登录写入的 _service/_state。
+        """
+        with self._lock:
+            if not self._resuming:
+                return
+        try:
+            service = self._build_service(username, lambda: None)
+            if getattr(service, "requires_2fa", False) or getattr(
+                service, "requires_2sa", False
+            ):
+                raise RuntimeError("resumed session still requires mfa")  # token 半失效
+            with self._lock:
+                self._service = service
+                self._username = username
+                self._domain = domain
+                self._auth_method = None
+                self._state = AuthState.AUTHENTICATED.value
+            self._pcs_consent_async()
+            logger.info("icloud session resumed silently (%s)", username)
+        except Exception as exc:  # noqa: BLE001 —— 恢复失败静默回退，不打扰用户
+            logger.info("icloud session resume not possible: %s", type(exc).__name__)
+            with self._lock:
+                if self._resuming:
+                    self._state = AuthState.NOT_CONFIGURED.value
 
     def _auto_relogin_with_stored_password(self, username: str, domain: str) -> None:
         """恢复重试用尽后的兜底：用落盘密码自动发起完整登录（begin_login）。
@@ -428,18 +467,10 @@ class RealICloudAdapter:
         cookie_directory: str,
         domain: str = "com",
     ) -> Any:
-        # 延迟 import：仅在真实适配器使用时加载（测试/无账号环境不触碰网络栈）
-        ensure_vendor_on_path()
-        from pyicloud_ipd.base import PyiCloudService
-
-        # domain: "com"（国际）| "cn"（云上贵州运营的中国区）；上游仅支持这两个值
-        return PyiCloudService(
-            domain,
-            username,
-            password_provider,
-            None,
-            cookie_directory=cookie_directory,
-        )
+        # 构造收口在 vendor_gateway（inspect 签名断言 + 关键字构造）：
+        # 旧实现以第 4 个位置参数传 None（response_observer），vendor 改参数
+        # 顺序会静默错位；现在签名漂移显式报 VENDOR_INCOMPATIBLE
+        return vendor_gateway.build_service(username, password_provider, cookie_directory, domain)
 
     def store_password(self, password: str) -> None:
         self._secrets.set("apple_id_password", password)
@@ -577,12 +608,27 @@ class RealICloudAdapter:
         return self._service
 
     def _map_upstream(self, label: str, fn: Callable[[], Any]) -> Any:
-        """上游调用包装：异常转 AdapterError（只记录异常类型，不透传可能含敏感信息的消息）。"""
+        """上游调用包装：异常转 AdapterError（只记录异常类型，不透传可能含敏感信息的消息）。
+
+        会话失效类（421/450/AUTHENTICATION_FAILED/ACCESS_DENIED/2SA）映射为
+        AuthRequiredError：下载/扫描已有该语义的处理路径（引导重新认证），
+        不能伪装成 UPSTREAM_ERROR 走无限退避重试（审计 #6）。
+        """
         try:
             return fn()
         except (AuthRequiredError, AdapterError):
             raise
         except Exception as exc:  # noqa: BLE001
+            from backend.app.adapters.icloud.login_errors import (
+                KIND_AUTH_REQUIRED,
+                classify_upstream_exception,
+            )
+
+            if classify_upstream_exception(exc) == KIND_AUTH_REQUIRED:
+                raise AuthRequiredError(
+                    "AUTH_REQUIRED",
+                    f"{label} requires re-authentication ({type(exc).__name__})",
+                ) from exc
             raise AdapterError("UPSTREAM_ERROR", f"{label} failed: {type(exc).__name__}") from exc
 
     def _probe_sms_numbers(self) -> list[dict[str, Any]]:
@@ -839,9 +885,11 @@ class RealICloudAdapter:
         terminal = len(assets) < page_size
         if terminal:
             self._reset_pagination(keep_expected=False)
-        if self._expected_total_cache is None:
-            self._expected_total_cache = self._expected_count(self._album)
-        expected_total = self._expected_total_cache
+        # 云端计数按路由独立缓存：路由切换后不得读到其他路由的总数；
+        # terminal 时清当前路由条目，下次扫描重新获取（保留 COUNT_CHANGED 探测）
+        if self._route not in self._expected_total_cache:
+            self._expected_total_cache[self._route] = self._expected_count(self._album)
+        expected_total = self._expected_total_cache[self._route]
         return ScanPageDTO(
             page_no=offset // page_size,
             assets=tuple(assets),
@@ -856,7 +904,7 @@ class RealICloudAdapter:
         self._photos_gen = None
         self._gen_pos = 0
         if not keep_expected:
-            self._expected_total_cache = None
+            self._expected_total_cache.pop(self._route, None)
 
     def _photos_service(self) -> Any:
         """photos 服务（首次访问会做 CheckIndexingState 轮询，最长 ~60s；
@@ -864,7 +912,11 @@ class RealICloudAdapter:
         return self._map_upstream("photos service", lambda: self._service.photos)
 
     def _route_album(self, route: str) -> Any:
-        """备份范围路由 → vendor PhotoAlbum（范围选择菜单与 fetch_page 共用解析）。"""
+        """备份范围路由 → vendor PhotoAlbum（范围选择菜单与 fetch_page 共用解析）。
+
+        全分支统一赋值 self._album：fetch_page 的计数校验（_expected_count）依赖它，
+        非主库路由漏赋值会让 expected_total 静默退化为 None（审计 #4）。
+        """
         if route in ("library", "primary-library"):
             return self._get_primary_album()
         photos = self._photos_service()
@@ -875,7 +927,8 @@ class RealICloudAdapter:
                 raise PaginationProtocolError(
                     "PAGINATION_INCOMPLETE", f"album not found: {path}"
                 )
-            return albums[path]
+            self._album = albums[path]
+            return self._album
         if route.startswith("shared-lib:"):
             name = route.split(":", 1)[1]
             libraries = self._map_upstream("shared libraries", lambda: photos.shared_libraries)
@@ -891,7 +944,9 @@ class RealICloudAdapter:
                     "PAGINATION_INCOMPLETE", f"shared library not found: {name}"
                 )
             # PhotoLibrary.all 是 @property（vendor 约定，误加括号会 TypeError）
-            return self._map_upstream(f"shared library {name} album", lambda: library.all)
+            album = self._map_upstream(f"shared library {name} album", lambda: library.all)
+            self._album = album
+            return album
         raise PaginationProtocolError("PAGINATION_INCOMPLETE", f"unknown route: {route}")
 
     def _get_primary_album(self) -> Any:
@@ -924,13 +979,15 @@ class RealICloudAdapter:
           build_download 取用；持久化由 upsert_cloud_resource 落 metadata_json
         - item_type 用 vendor 的 MIME 映射（itemType.value 是 MIME 字符串，
           不是整数 2）
+        - 版本/私有记录/期望组件一律经 vendor_gateway（存在性断言：结构漂移
+          显式报 VENDOR_INCOMPATIBLE；vendor 解析单条记录的数据级异常仍按
+          既有语义告警跳过 —— 数据问题 ≠ 结构漂移）
         """
         ensure_vendor_on_path()
         from pyicloud_ipd.services.photos import AssetItemType
-        from pyicloud_ipd.version_size import AssetVersionSize, LivePhotoVersionSize
 
         # ---- asset 身份：CPLAsset recordName（master id 会合并共享 Master 的照片）----
-        asset_record = getattr(photo_asset, "_asset_record", {}) or {}
+        asset_record = vendor_gateway.asset_record_of(photo_asset)
         asset_id = asset_record.get("recordName") or photo_asset.id
 
         # ---- 媒体类型：vendor MIME 映射（photos.py ITEM_TYPES）----
@@ -961,27 +1018,19 @@ class RealICloudAdapter:
         from backend.app.domain.storage_layout import asset_metadata_with_date
 
         # ---- 版本与下载 URL ----
-        # 注意：vendored pyicloud_ipd 的 versions 是 @property（返回 dict），不是方法；
-        # 误加调用括号会对 dict 再次调用 → 每个资产都 TypeError → 零资源纳管 →
-        # 分母为 0 曾导致假"已验证备份"（诚实原则事故，2026-12 修复）
+        # versions 收口在 vendor_gateway.backup_versions：@property dict 契约断言
+        # （误当方法调用曾致零资源纳管 → 假"已验证备份"，2026-12 修复）+ size→role
+        # 单一映射（与下载刷新共用）；角色口径与 refresh_download_url 由构造一致
         resources: list[ResourceDTO] = []
         try:
-            versions = dict(photo_asset.versions)
-        except Exception as exc:  # noqa: BLE001
+            versions = vendor_gateway.backup_versions(photo_asset, is_video=is_video)
+        except vendor_gateway.VendorCompatibilityError:
+            raise
+        except Exception as exc:  # noqa: BLE001 —— vendor 解析记录的数据级失败，告警跳过
             logger.warning("asset %s versions failed: %s", asset_id, type(exc).__name__)
-            versions = {}
-        for size_key, version in versions.items():
-            url = getattr(version, "url", None)
-            if not url:
-                continue
-            if size_key == AssetVersionSize.ORIGINAL:
-                role = ResourceRole.ORIGINAL_VIDEO if is_video else ResourceRole.ORIGINAL_IMAGE
-            elif size_key == AssetVersionSize.ALTERNATIVE:
-                role = ResourceRole.EDITED_VIDEO if is_video else ResourceRole.EDITED_IMAGE
-            elif size_key == LivePhotoVersionSize.ORIGINAL:
-                role = ResourceRole.LIVE_MOTION
-            else:
-                continue  # medium/thumb/adjusted 不纳入备份集合（spec §5 默认策略）
+            versions = []
+        for version in versions:
+            role = version.role
             # 按版本修正落盘文件名（对齐上游 icloudpd 语义）：
             # - live_motion 是视频内容，必须用 .MOV 扩展名（误用照片的 .HEIC 名
             #   会让 macOS 预览打不开 → 用户侧表现为「文件损坏」）；
@@ -993,58 +1042,46 @@ class RealICloudAdapter:
             elif role in (ResourceRole.EDITED_IMAGE, ResourceRole.EDITED_VIDEO) and version_filename:
                 stem, dot, ext = version_filename.rpartition(".")
                 version_filename = f"{stem}-edited.{ext}" if dot else f"{version_filename}-edited"
-            version_name = getattr(size_key, "value", str(size_key))
             checksum = None
-            raw_checksum = getattr(version, "checksum", None)
-            if raw_checksum:
+            if version.checksum_b64:
                 try:
                     checksum = CloudChecksum(
                         algorithm="fileChecksum(hex-of-base64)",
-                        value=cpl_checksum_to_hex(raw_checksum),
+                        value=cpl_checksum_to_hex(version.checksum_b64),
                         verified_semantics=False,  # 语义未验证（审计 §4）—— 永远不冒充
                     )
                 except AdapterError:
                     checksum = None
-            resource_key = f"{photo_asset.id}:{role.value}:{version_name}"
+            resource_key = f"{photo_asset.id}:{role.value}:{version.size_key}"
             # 登记下载 URL（即用即取；build_download 由此取用，过期前自动刷新）
             with self._url_registry_lock:
-                self._url_registry[resource_key] = (url, time.time())
+                self._url_registry[resource_key] = (version.url, time.time())
             resources.append(
                 ResourceDTO(
                     external_resource_key=resource_key,
-                    version_key=str(getattr(version, "size", "unknown-size")),
+                    version_key=str(version.size) if version.size is not None else "unknown-size",
                     version_inferred=True,
                     role=role,
                     original_filename=version_filename,
-                    expected_size=getattr(version, "size", None),
+                    expected_size=version.size,
                     checksum=checksum,
                     media_type=media_type,
                     metadata=asset_metadata_with_date(
-                        {"download_prefix": str(size_key), "download_url": url}, asset_date
+                        {"download_prefix": version.download_prefix, "download_url": version.url},
+                        asset_date,
                     ),
                 )
             )
 
-        expected_roles = self._expected_roles_for(photo_asset, is_video)
+        expected_roles = vendor_gateway.expected_roles(
+            vendor_gateway.master_record_of(photo_asset), is_video
+        )
         return AssetDTO(
             external_asset_id=asset_id,
             media_type=media_type,
             resources=tuple(resources),
             expected_resource_roles=expected_roles,
         )
-
-    def _expected_roles_for(self, photo_asset: Any, is_video: bool) -> tuple[str, ...]:
-        """上游期望组件（T04）：视频 → original_video；Live Photo → 照片 + 伴随视频。"""
-        if is_video:
-            return ("original_video",)
-        master = getattr(photo_asset, "_master_record", {}) or {}
-        fields = master.get("fields", {})
-        has_companion = any(
-            entry for key, entry in fields.items() if key.startswith("resOriginalVidCompl")
-        )
-        if has_companion:
-            return ("original_image", "live_motion")
-        return ("original_image",)
 
     # ---------- 下载 ----------
 
@@ -1053,69 +1090,23 @@ class RealICloudAdapter:
 
         背景：Apple 下载 URL 时效很短（共享图库 URL 实测 <20 分钟即 410 Gone），
         扫描时缓存的 registry/metadata URL 到下载时常常已过期。vendor 没有
-        单资产 API，这里用 records/lookup 本地补丁：逐 zone 查 CPLMaster，
-        从 master 字段解析各 version 的新鲜 URL（asset_record 留空走 master 兜底），
-        全部登记进 registry，返回请求资源的那条；所有 zone 都查不到返回 None。
+        单资产 API，records/lookup 本地补丁已整体收口至
+        vendor_gateway.lookup_master_versions（zone 结构存在性断言 + 与扫描
+        共用的版本/角色映射），本方法只做 URL 登记与返回。
 
         resource_key 形如 '<masterRecordName>:<role>:<versionName>'。
         """
-        ensure_vendor_on_path()
-        from pyicloud_ipd.services.photos import AssetItemType, PhotoAsset
-        from pyicloud_ipd.version_size import AssetVersionSize, LivePhotoVersionSize
-
         master_name = resource_key.split(":", 1)[0]
         photos = self._photos_service()
-        candidates: list[Any] = [photos]
-        candidates.extend(getattr(photos, "private_libraries", {}).values())
-        candidates.extend(getattr(photos, "shared_libraries", {}).values())
-
+        versions = vendor_gateway.lookup_master_versions(photos, master_name)
         target_url: str | None = None
-        seen_zones: set[str] = set()
-        for lib in candidates:
-            endpoint = getattr(lib, "service_endpoint", None)
-            params = getattr(lib, "params", None)
-            zone_id = getattr(lib, "zone_id", None)
-            session = getattr(lib, "session", None)
-            if not (endpoint and params and zone_id and session):
-                continue
-            zone_key = json.dumps(zone_id, sort_keys=True, default=str)
-            if zone_key in seen_zones:
-                continue
-            seen_zones.add(zone_key)
-            try:
-                url = f"{endpoint}/records/lookup?{urlencode(params)}"
-                body = {
-                    "records": [{"recordName": master_name, "recordType": "CPLMaster"}],
-                    "zoneID": zone_id,
-                }
-                resp = session.post(url, data=json.dumps(body), headers={"Content-type": "text/plain"})
-                records = resp.json().get("records", [])
-                if not records:
-                    continue
-                # asset_record 留空 fields：versions 从 master 字段兜底解析
-                pa = PhotoAsset(records[0], {"fields": {}})
-                is_video = pa.item_type == AssetItemType.MOVIE
-                with self._url_registry_lock:
-                    for size_key, v in dict(pa.versions).items():
-                        u = getattr(v, "url", None)
-                        if not u:
-                            continue
-                        version_name = getattr(size_key, "value", str(size_key))
-                        if size_key == AssetVersionSize.ORIGINAL:
-                            role = ResourceRole.ORIGINAL_VIDEO if is_video else ResourceRole.ORIGINAL_IMAGE
-                        elif size_key == AssetVersionSize.ALTERNATIVE:
-                            role = ResourceRole.EDITED_VIDEO if is_video else ResourceRole.EDITED_IMAGE
-                        elif size_key == LivePhotoVersionSize.ORIGINAL:
-                            role = ResourceRole.LIVE_MOTION
-                        else:
-                            continue  # medium/thumb/adjusted 不纳入备份集合（与扫描口径一致）
-                        rkey = f"{master_name}:{role.value}:{version_name}"
-                        self._url_registry[rkey] = (u, time.time())
-                        if rkey == resource_key:
-                            target_url = u
-            except Exception:  # noqa: BLE001 —— 单 zone 失败换下一个；全部失败返回 None
-                logger.debug("download url refresh lookup failed in one zone", exc_info=True)
-                continue
+        if versions:
+            with self._url_registry_lock:
+                for version in versions:
+                    rkey = f"{master_name}:{version.role.value}:{version.size_key}"
+                    self._url_registry[rkey] = (version.url, time.time())
+                    if rkey == resource_key:
+                        target_url = version.url
         if target_url is not None:
             logger.info("download url refreshed for %s", master_name)
         return target_url

@@ -10,8 +10,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from sqlalchemy import delete, select
@@ -23,6 +26,35 @@ logger = logging.getLogger(__name__)
 
 TERMINAL_SCAN_STATES = ("COMPLETE", "INCOMPLETE", "FAILED", "CANCELLED")
 
+# 调度相关设置键（Setting 表，JSON 编码值）与默认值。
+# 注：min_verify_level 的消费方在 evaluator/scrub 装配（service.py，他人所有权），
+# 本模块不读取——已知未接项，见 change security-contract-fixes design D1。
+SCHEDULER_SETTING_DEFAULTS: dict[str, Any] = {
+    "daily_scan_enabled": True,
+    "confirmation_scan_interval_minutes": 15,
+    "scrub_interval_days": 30,
+}
+
+
+def read_scheduler_settings(container: ServiceContainer) -> dict[str, Any]:
+    """读 Setting 表中调度相关键；缺省/损坏值/库不可用一律回退默认值。"""
+    settings = dict(SCHEDULER_SETTING_DEFAULTS)
+    try:
+        from backend.app.persistence.models import Setting
+
+        with container.session_factory() as session:
+            rows = {r.key: r.value for r in session.scalars(select(Setting)).all()}
+    except Exception:  # noqa: BLE001 —— 设置读取失败绝不阻断调度启动
+        logger.exception("reading scheduler settings failed; using defaults")
+        return settings
+    for key in settings:
+        if key in rows:
+            try:
+                settings[key] = json.loads(rows[key])
+            except (TypeError, ValueError):
+                logger.warning("setting %s not valid JSON; using default", key)
+    return settings
+
 
 class BackupScheduler:
     def __init__(
@@ -33,6 +65,7 @@ class BackupScheduler:
         scrub_interval_days: int = 30,
         history_retention_days: int = 365,
         auto_scan: bool = True,
+        settings_source: Callable[[ServiceContainer], dict[str, Any]] | None = None,
     ) -> None:
         self.container = container
         self.daily_scan_hour = daily_scan_hour
@@ -40,10 +73,54 @@ class BackupScheduler:
         self.scrub_interval_days = scrub_interval_days
         self.history_retention_days = history_retention_days
         self.auto_scan = auto_scan
+        # 设置源可注入（测试传 dict 函数）；默认读 Setting 表——
+        # 写设置后调度行为真实变化（此前全项目无人读取，settings 写入不生效）
+        self._settings_source = settings_source or read_scheduler_settings
         self._scheduler = BackgroundScheduler(timezone=get_localzone())
         self._confirmation_done = False
 
+    # ---------- 设置生效（change: security-contract-fixes D1）----------
+
+    def apply_settings(self) -> None:
+        """读设置源并生效：启动时、PATCH /api/v1/settings 写库成功后调用。
+
+        未 start 时只更新属性（不起线程、不重排）；已 start 时重排
+        daily-scan / scrub 任务，确认扫描延迟属性即时生效（5 分钟 tick 读取）。
+        """
+        settings = self._settings_source(self.container)
+        self.auto_scan = bool(settings.get("daily_scan_enabled", True))
+        try:
+            self.confirmation_delay_minutes = max(
+                1, int(settings.get("confirmation_scan_interval_minutes", 15))
+            )
+            self.scrub_interval_days = max(1, int(settings.get("scrub_interval_days", 30)))
+        except (TypeError, ValueError):
+            logger.warning("invalid scheduler setting values; partial defaults kept")
+        if self._scheduler.running:
+            self._reschedule_jobs()
+        logger.info(
+            "scheduler settings applied: daily=%s confirm_delay=%dmin scrub=%dd",
+            self.auto_scan, self.confirmation_delay_minutes, self.scrub_interval_days,
+        )
+
+    def _reschedule_jobs(self) -> None:
+        """按当前属性重排可变任务（已 start 才会调用）。"""
+        if self._scheduler.get_job("daily-scan") is not None:
+            self._scheduler.remove_job("daily-scan")
+        if self.auto_scan:
+            self._scheduler.add_job(
+                self._daily_scan, "cron", hour=self.daily_scan_hour, minute=0,
+                id="daily-scan", max_instances=1, coalesce=True,
+            )
+        if self._scheduler.get_job("monthly-scrub") is not None:
+            self._scheduler.remove_job("monthly-scrub")
+        self._scheduler.add_job(
+            self._monthly_scrub, "interval", days=self.scrub_interval_days,
+            id="monthly-scrub", max_instances=1, coalesce=True,
+        )
+
     def start(self) -> None:
+        self.apply_settings()  # 设置表值优先于构造默认值
         if self.auto_scan:
             self._scheduler.add_job(
                 self._daily_scan, "cron", hour=self.daily_scan_hour, minute=0,
@@ -53,8 +130,9 @@ class BackupScheduler:
             self._maybe_confirmation_scan, "interval",
             minutes=5, id="confirmation-watch", max_instances=1,
         )
+        # interval 语义（此前固定 cron(day=1)，scrub_interval_days 设置写入无效）
         self._scheduler.add_job(
-            self._monthly_scrub, "cron", day=1, hour=4, minute=0,
+            self._monthly_scrub, "interval", days=self.scrub_interval_days,
             id="monthly-scrub", max_instances=1, coalesce=True,
         )
         self._scheduler.add_job(
@@ -76,6 +154,10 @@ class BackupScheduler:
     def _daily_scan(self) -> None:
         if self.container.sync_control.is_paused():
             logger.info("daily scan skipped: sync paused")
+            return
+        # 兜底重读设置：API 装配不可达（settings 写入路径未接 scheduler）时仍生效
+        if not bool(self._settings_source(self.container).get("daily_scan_enabled", True)):
+            logger.info("daily scan skipped: disabled by settings")
             return
         # 多账号：仅扫描已认证账号（未认证账号的扫描只会得到 AUTH_REQUIRED）
         authenticated = [

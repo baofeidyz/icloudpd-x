@@ -1,28 +1,43 @@
-# 多阶段构建；基座为 Debian 稳定版（显式 pin tag，防 latest 漂移导致构建突变）
-FROM debian:bookworm-slim AS builder
+# 多阶段构建：
+#   stage 1  node      — 前端编译（产物 dist，不进最终镜像）
+#   stage 2  builder   — Python 依赖装进 venv（与 runtime 同基座，避免 glibc/ABI 错配）
+#   stage 3  runtime   — python:3.13-slim-bookworm（与 CI 测试的 Python 3.13 对齐；
+#                        显式 pin bookworm：tailscale apt 源与 entrypoint 语义锚定 Debian 12）
+# CI/本地均无需预编译 frontend/dist——镜像构建自包含。
+
+# ---------- stage 1: 前端 ----------
+FROM node:22-alpine AS frontend-build
+WORKDIR /fe
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npm run build
+
+# ---------- stage 2: Python 依赖 ----------
+FROM python:3.13-slim-bookworm AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        python3 python3-venv python3-pip build-essential \
+    && apt-get install -y --no-install-recommends build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-RUN python3 -m venv /opt/venv
+RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
 COPY requirements.txt /build/requirements.txt
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r /build/requirements.txt
 
-# 运行阶段：非 root、最小依赖
-FROM debian:bookworm-slim
+# ---------- stage 3: 运行时 ----------
+# 非 root、最小依赖；PUID/PGID 降权语义由 entrypoint.sh 实现（本文件不承载）
+FROM python:3.13-slim-bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive
 # tailscale 来自官方 apt 源的 stable 频道（bookworm.list 即指向 /stable/debian），
 # 仅供 TAILSCALE_ENABLED=true 时使用；默认不启动，零额外进程。
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        python3 gosu tini curl ca-certificates \
+        gosu tini curl ca-certificates \
     && curl -fsSL https://pkgs.tailscale.com/stable/debian/bookworm.noarmor.gpg \
         -o /usr/share/keyrings/tailscale-archive-keyring.gpg \
     && curl -fsSL https://pkgs.tailscale.com/stable/debian/bookworm.list \
@@ -40,8 +55,8 @@ COPY backend /app/backend
 COPY alembic.ini /app/alembic.ini
 COPY entrypoint.sh /entrypoint.sh
 COPY run.sh /run.sh
-# 前端产物（CI/构建前由 npm run build 生成；本地构建同样）
-COPY frontend/dist /app/frontend/dist
+# 前端产物：来自 stage 1（镜像构建自包含，本地/CI 行为一致）
+COPY --from=frontend-build /fe/dist /app/frontend/dist
 
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \

@@ -161,3 +161,80 @@ def test_symlink_and_traversal_rejected(env):
     assert "link.txt" not in names
     assert "outside-secret.txt" not in names
     assert all("escape" not in str(f) for f in files)
+
+
+def test_multi_root_candidates_isolated(env):
+    """多账号/多 root 隔离（审计 B4）：两个 legacy root 各自 preview，
+    相同 relative_path 产生两条独立候选；root2 的陈旧清理不删 root1 的候选。"""
+    root1 = env["legacy"]
+    root2 = env["legacy"].parent / "legacy2"
+    root2.mkdir(parents=True, exist_ok=True)
+    # 两 root 顶层放同名文件 → relative_path 完全相同（旧实现会互相覆盖 upsert、
+    # 互相误删候选；修复后按 (legacy_root, relative_path) 独立存两行）
+    seed_files(env)  # root1: IMG_0001/2/3 + unknown.png
+    (root2 / "IMG_0002.JPG").write_bytes(DIFFERENT_BYTES)  # 与 root1 同路径同名
+
+    s1 = LegacyDirectoryScanner(env["session_factory"], str(root1))
+    s2 = LegacyDirectoryScanner(env["session_factory"], str(root2))
+    counts1 = s1.preview()
+    assert counts1.content_verified == 1
+    with Session(env["engine"]) as s:
+        roots = {c.legacy_root for c in s.scalars(select(MigrationCandidate)).all()}
+    assert roots == {str(root1)}
+
+    s2.preview()
+    with Session(env["engine"]) as s:
+        rows = s.scalars(select(MigrationCandidate)).all()
+        keys = {(c.legacy_root, c.relative_path) for c in rows}
+    # 同 relative_path 两行独立存在，互不覆盖
+    assert (str(root1), "IMG_0002.JPG") in keys
+    assert (str(root2), "IMG_0002.JPG") in keys
+    assert sum(1 for c in rows if c.relative_path == "IMG_0002.JPG") == 2
+
+    # root2 重扫（文件已消失）→ 仅 root2 的陈旧候选被清理，root1 不动
+    (root2 / "IMG_0002.JPG").unlink()
+    (root2 / "new.JPG").write_bytes(b"n" * 10)
+    s2.preview()
+    with Session(env["engine"]) as s:
+        paths_r1 = {
+            c.relative_path
+            for c in s.scalars(select(MigrationCandidate)).all()
+            if c.legacy_root == str(root1)
+        }
+        paths_r2 = {
+            c.relative_path
+            for c in s.scalars(select(MigrationCandidate)).all()
+            if c.legacy_root == str(root2)
+        }
+    assert paths_r1 == {"2023/01 January/IMG_0001.JPG", "IMG_0002.JPG", "IMG_0003.JPG", "unknown.png"}
+    assert paths_r2 == {"new.JPG"}
+
+
+def test_apply_rejects_candidate_from_other_root(env):
+    """跨 root apply 防护：候选 id 属于其他 legacy root 时不产生 local_file。"""
+    root1 = env["legacy"]
+    root2 = env["legacy"].parent / "legacy2b"
+    root2.mkdir(parents=True, exist_ok=True)
+    seed_files(env)
+    s1 = LegacyDirectoryScanner(env["session_factory"], str(root1))
+    s1.preview()
+
+    # 用 root2 的 scanner 实例去 apply root1 的候选 id → 必须全部拒绝
+    with Session(env["engine"]) as s:
+        ids = [c.id for c in s.scalars(select(MigrationCandidate)).all()]
+    applied = LegacyDirectoryScanner(env["session_factory"], str(root2)).apply_confirmed(ids, storage_root_id=1)
+    assert applied == 0
+    with Session(env["engine"]) as s:
+        assert s.scalars(select(LocalFile)).all() == []
+
+
+def test_streaming_hash_matches_reference(env):
+    """流式分块哈希与整读结果一致（CONTENT_VERIFIED 判定路径）。"""
+    import hashlib as _h
+
+    from backend.app.migration.scanner import _sha256_of_file
+
+    p = env["legacy"] / "big.bin"
+    payload = CLOUD_BYTES * 997  # ~274KB，跨多块边界
+    p.write_bytes(payload)
+    assert _sha256_of_file(p) == _h.sha256(payload).hexdigest()

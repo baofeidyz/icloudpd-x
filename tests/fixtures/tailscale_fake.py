@@ -26,6 +26,14 @@ case "$sub" in
     if [ -f "$TS_UP_URL_FILE" ]; then
       printf 'To authenticate, visit: %s\n' "$(cat "$TS_UP_URL_FILE")"
     fi
+    # stderr 洪泛：验证排水线程（security-contract-fixes D2，不挂死）
+    if [ "${TS_UP_STDERR_LINES:-0}" != "0" ]; then
+      i=0
+      while [ "$i" -lt "$TS_UP_STDERR_LINES" ]; do
+        printf 'logplane noise line %08d xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n' "$i" >&2
+        i=$((i + 1))
+      done
+    fi
     [ "${TS_UP_SLEEP:-0}" != "0" ] && sleep "$TS_UP_SLEEP"
     exit "${TS_UP_RC:-0}" ;;
   logout) exit "${TS_LOGOUT_RC:-0}" ;;

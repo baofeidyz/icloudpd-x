@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from backend.app.domain.enums import ErrorCode, SyncTaskState
 from backend.app.domain.state_machines import transition_task
 from backend.app.jobs.backoff import BackoffPolicy
-from backend.app.persistence.models import SyncTask, TaskAttempt
+from backend.app.persistence.models import CloudResource, Library, SyncTask, TaskAttempt
 
 logger = logging.getLogger(__name__)
 
@@ -81,18 +81,20 @@ class TaskQueue:
 
         候选 = 到期 PENDING + 到期 RETRY_WAIT（退避结束即视为 PENDING，
         与状态机 RETRY_WAIT -> PENDING -> DOWNLOADING 语义一致，单事务原子完成）。
+        多账号隔离（审计主题 B2）：认证冻结账号（存在 AUTH_REQUIRED 任务）的
+        任务不参与认领——一个账号掉线绝不冻结其他账号的下载。
         """
         now = datetime.now(UTC)
         lease_token = uuid.uuid4().hex
         due = (SyncTask.next_attempt_at.is_(None)) | (SyncTask.next_attempt_at <= now)
+        states = [SyncTaskState.PENDING.value, SyncTaskState.RETRY_WAIT.value]
         with self.session_factory() as session, session.begin():
             candidate = session.scalars(
                 select(SyncTask.id)
                 .where(
-                    SyncTask.state.in_(
-                        [SyncTaskState.PENDING.value, SyncTaskState.RETRY_WAIT.value]
-                    ),
+                    SyncTask.state.in_(states),
                     due,
+                    ~SyncTask.resource_id.in_(self._auth_paused_resource_ids()),
                 )
                 .order_by(SyncTask.id)
                 .limit(1)
@@ -104,9 +106,7 @@ class TaskQueue:
                 update(SyncTask)
                 .where(
                     SyncTask.id == candidate,
-                    SyncTask.state.in_(
-                        [SyncTaskState.PENDING.value, SyncTaskState.RETRY_WAIT.value]
-                    ),
+                    SyncTask.state.in_(states),
                     due,
                 )
                 .values(
@@ -120,9 +120,71 @@ class TaskQueue:
                 return None
             return candidate, lease_token
 
-    def renew_lease(self, task_id: int, lease_token: str) -> bool:
-        """worker 定期续租；token 不匹配（旧 worker）拒绝。"""
+    @staticmethod
+    def _auth_paused_resource_ids():
+        """认证冻结账号的资源 ID 子查询（服务端求值，无绑定参数展开）。"""
+        auth_accounts = (
+            select(Library.account_id)
+            .join(CloudResource, CloudResource.library_id == Library.id)
+            .join(SyncTask, SyncTask.resource_id == CloudResource.id)
+            .where(SyncTask.state == SyncTaskState.AUTH_REQUIRED.value)
+        )
+        return (
+            select(CloudResource.id)
+            .join(Library, Library.id == CloudResource.library_id)
+            .where(Library.account_id.in_(auth_accounts))
+        )
+
+    def paused_account_ids(self) -> set[int]:
+        """存在 AUTH_REQUIRED 任务的账号集合（多账号诊断/UI 用）。"""
         with self.session_factory() as session, session.begin():
+            rows = session.execute(
+                select(Library.account_id)
+                .join(CloudResource, CloudResource.library_id == Library.id)
+                .join(SyncTask, SyncTask.resource_id == CloudResource.id)
+                .where(SyncTask.state == SyncTaskState.AUTH_REQUIRED.value)
+                .distinct()
+            ).all()
+        return {aid for (aid,) in rows}
+
+    def auth_paused_waiting(self) -> bool:
+        """是否存在因认证冻结而无法认领的【到期】任务。
+
+        用于 worker 区分「认证阻塞（等待用户）」与「队列空闲」：前者返回
+        paused_auth 语义（循环 1s 等待），后者才真正无事可做。
+        """
+        now = datetime.now(UTC)
+        due = (SyncTask.next_attempt_at.is_(None)) | (SyncTask.next_attempt_at <= now)
+        with self.session_factory() as session, session.begin():
+            return (
+                session.scalars(
+                    select(SyncTask.id)
+                    .where(
+                        SyncTask.state.in_(
+                            [SyncTaskState.PENDING.value, SyncTaskState.RETRY_WAIT.value]
+                        ),
+                        due,
+                        SyncTask.resource_id.in_(self._auth_paused_resource_ids()),
+                    )
+                    .limit(1)
+                ).first()
+                is not None
+            )
+
+    def renew_lease(
+        self, task_id: int, lease_token: str, bytes_downloaded: int | None = None
+    ) -> bool:
+        """worker 定期续租；token 不匹配（旧 worker）拒绝。
+
+        bytes_downloaded 非空时顺带持久化下载进度（心跳即进度上报点，
+        避免 /api/v1/status 读到恒 0 的陈旧值）。
+        """
+        with self.session_factory() as session, session.begin():
+            values: dict[str, Any] = {
+                "lease_until": datetime.now(UTC) + timedelta(seconds=self.lease_seconds),
+            }
+            if bytes_downloaded is not None:
+                values["bytes_downloaded"] = int(bytes_downloaded)
             result = session.execute(
                 update(SyncTask)
                 .where(
@@ -132,16 +194,25 @@ class TaskQueue:
                         [SyncTaskState.DOWNLOADING.value, SyncTaskState.VERIFYING.value]
                     ),
                 )
-                .values(
-                    lease_until=datetime.now(UTC) + timedelta(seconds=self.lease_seconds),
-                )
+                .values(**values)
             )
             return result.rowcount == 1
 
     # ---------- 状态推进（worker 侧） ----------
 
-    def mark_verifying(self, task_id: int, lease_token: str) -> bool:
-        return self._advance_with_lease(task_id, lease_token, SyncTaskState.VERIFYING)
+    def mark_verifying(
+        self, task_id: int, lease_token: str, bytes_downloaded: int | None = None
+    ) -> bool:
+        with self.session_factory() as session, session.begin():
+            task = session.get(SyncTask, task_id)
+            if task is None or task.lease_token != lease_token:
+                return False
+            task.state = transition_task(
+                SyncTaskState(task.state), SyncTaskState.VERIFYING
+            ).value
+            if bytes_downloaded is not None:
+                task.bytes_downloaded = int(bytes_downloaded)
+        return True
 
     def mark_verified(self, task_id: int, lease_token: str) -> bool:
         ok = self._advance_with_lease(task_id, lease_token, SyncTaskState.VERIFIED)

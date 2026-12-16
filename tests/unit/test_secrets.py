@@ -110,3 +110,26 @@ def test_delete(tmp_path):
     store.delete("k")
     assert store.get("k") is None
     assert not store.has("k")
+
+
+def test_master_key_resolved_once(tmp_path, monkeypatch):
+    """master key 进程内单次解析：重复加解密不重复读文件/env（security-contract-fixes #10）。"""
+    monkeypatch.delenv("ICLOUDPD_MASTER_KEY", raising=False)
+    store = SecretStore(tmp_path)
+    first = store._master_key()
+    assert store._master_key() is first  # 同一 bytes 对象（缓存命中）
+    # env / 文件此后变化不影响本实例（密钥生命周期 = store 实例生命周期）
+    monkeypatch.setenv("ICLOUDPD_MASTER_KEY", "ab" * 32)
+    (tmp_path / "master.key").write_text("cd" * 32)
+    assert store._master_key() is first
+    # 加解密全流程照常工作
+    store.set("k", "v")
+    assert store.get("k") == "v"
+
+
+def test_resolve_master_key_prefers_env_each_fresh_store(tmp_path, monkeypatch):
+    """缓存不影响新实例：新 store 仍按优先级解析 env。"""
+    monkeypatch.setenv("ICLOUDPD_MASTER_KEY", "12" * 32)
+    store = SecretStore(tmp_path)
+    store.set("a", "1")
+    assert store._master_key() == bytes.fromhex("12" * 32)

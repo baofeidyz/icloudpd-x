@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
-from backend.app.domain.completion import CompletionEvaluator
+from backend.app.domain.completion_evaluator import CompletionEvaluator
 from backend.app.domain.enums import VerifyLevel
 from backend.app.persistence.db import _set_sqlite_pragmas
 from backend.app.persistence.models import (
@@ -335,3 +335,95 @@ def test_confirmation_scan_scheduling_gate():
     container.evaluator.evaluate.return_value = make_eval(True, 0, 60)
     sched._maybe_confirmation_scan()
     container.start_scan.assert_called_once()
+
+
+def test_waiting_retry_label_reachable(env):
+    """审计 #9：RETRY_WAIT 已计入 unresolved_tasks，「等待重试」标签此前不可达。
+    修正后：unresolved 全部为退避等待 → 等待重试。"""
+    env["add_run"](1, observed=1, digest="D1")
+    env["add_asset"](1, "a1")
+    env["add_resource"](11, "r1")
+    env["link"](1, 11)
+    with Session(env["engine"]) as s, s.begin():
+        from backend.app.persistence.models import SyncTask
+
+        s.add(SyncTask(resource_id=11, state="RETRY_WAIT", last_error_code="RATE_LIMITED"))
+
+    ev = evaluator(env).evaluate(1)
+    assert ev.unresolved_tasks == 1
+    assert ev.waiting_retry == 1
+    assert ev.state_label == "等待重试"
+
+
+def test_mixed_active_and_retry_shows_downloading(env):
+    """存在活跃下载/排队时仍标「下载中」，不冒充「等待重试」。"""
+    env["add_run"](1, observed=2, digest="D1")
+    env["add_asset"](1, "a1")
+    env["add_asset"](2, "a2")
+    env["add_resource"](11, "r1")
+    env["add_resource"](12, "r2")
+    env["link"](1, 11)
+    env["link"](2, 12)
+    with Session(env["engine"]) as s, s.begin():
+        from backend.app.persistence.models import SyncTask
+
+        s.add(SyncTask(resource_id=11, state="RETRY_WAIT", last_error_code="RATE_LIMITED"))
+        s.add(SyncTask(resource_id=12, state="PENDING"))
+
+    ev = evaluator(env).evaluate(1)
+    assert ev.state_label == "下载中"
+
+
+def test_large_target_set_no_bind_param_overflow(env):
+    """审计 #7：目标资源集合超过 SQLite 32766 绑定参数上限时，判定查询
+    经 join/子查询求值，正常返回（旧 IN 展开会抛 too many SQL variables）。"""
+    from sqlalchemy import insert
+
+    env["add_run"](1, observed=1, digest="D1")
+    N = 33000  # > 32766
+    with Session(env["engine"]) as s, s.begin():
+        s.execute(
+            insert(CloudResource),
+            [
+                {
+                    "id": rid,
+                    "library_id": 1,
+                    "external_resource_key": f"k{rid}",
+                    "version_key": "v1",
+                    "role": "original_image",
+                    "expected_size": 100,
+                }
+                for rid in range(1, N + 1)
+            ],
+        )
+        s.add(CloudAsset(id=1, library_id=1, external_asset_id="a1"))
+        s.add(ScanAsset(scan_id=1, asset_id=1))
+        s.execute(
+            insert(ScanAssetResource),
+            [
+                {"scan_id": 1, "asset_id": 1, "resource_id": rid, "required": True}
+                for rid in range(1, N + 1)
+            ],
+        )
+        # 全部已验证 → 资源面完整
+        s.execute(
+            insert(LocalFile),
+            [
+                {
+                    "resource_id": rid,
+                    "storage_root_id": 1,
+                    "relative_path": f"f{rid}.jpg",
+                    "size_bytes": 100,
+                    "sha256": "a" * 64,
+                    "verify_level": VerifyLevel.TRANSFER_VERIFIED.value,
+                    "state": "ACTIVE",
+                }
+                for rid in range(1, N + 1)
+            ],
+        )
+
+    ev = evaluator(env).evaluate(1)  # 不带确认扫描：应为「待确认扫描」而非异常
+    assert ev.resource_denominator == N
+    assert ev.resource_complete == N
+    assert ev.unresolved_tasks == 0
+    assert ev.state_label == "待确认扫描"

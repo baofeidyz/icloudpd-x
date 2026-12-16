@@ -36,20 +36,43 @@ class ApiError(Exception):
 
 @dataclass
 class LoginRateLimiter:
-    """内存登录限速：每 15 分钟窗口最多 5 次失败（spec §13）。"""
+    """内存登录限速：每 15 分钟窗口最多 5 次失败（spec §13）。
+
+    取舍（change: security-contract-fixes D3）：
+    - key 取 client.host；反代部署下所有客户端共享同一 key，攻击者可锁出
+      合法用户（可用性自锁风险，非安全绕过）。刻意不信任 X-Forwarded-For：
+      该头可伪造，信任即绕过。15 分钟窗口自然解除，单管理员场景可接受。
+    - 条目上限 max_keys：恶意 IP 灌字典不再无界增长内存；超限驱逐最旧 key。
+    """
 
     max_failures: int = 5
     window_seconds: int = 900
+    max_keys: int = 1024
     _failures: dict[str, list[float]] = field(default_factory=dict)
+
+    def _prune(self, now: float) -> None:
+        """清理全过期条目。"""
+        expired = [k for k, v in self._failures.items() if all(now - t >= self.window_seconds for t in v)]
+        for k in expired:
+            del self._failures[k]
+
+    def _enforce_cap(self) -> None:
+        """条目数强制 ≤ max_keys：按最后失败时间驱逐最旧 key（写入路径调用）。"""
+        while len(self._failures) > self.max_keys:
+            oldest = min(self._failures, key=lambda k: max(self._failures[k]))
+            del self._failures[oldest]
 
     def record_failure(self, key: str) -> None:
         now = time.monotonic()
+        self._prune(now)
         bucket = [t for t in self._failures.get(key, []) if now - t < self.window_seconds]
         bucket.append(now)
         self._failures[key] = bucket
+        self._enforce_cap()
 
     def is_blocked(self, key: str) -> bool:
         now = time.monotonic()
+        self._prune(now)
         recent = [t for t in self._failures.get(key, []) if now - t < self.window_seconds]
         return len(recent) >= self.max_failures
 
@@ -135,14 +158,34 @@ class AdminSessionManager:
         return hmac.compare_digest(digest.hex(), digest_hex)
 
     def validate(self, token: str | None) -> bool:
-        return bool(token) and token == self._token
+        # 常量时间比较：不泄露前缀匹配长度（security-contract-fixes D4）
+        return bool(token) and hmac.compare_digest(token, self._token or "")
 
     def validate_csrf(self, csrf_header: str | None) -> bool:
-        return bool(csrf_header) and csrf_header == self._csrf_token
+        return bool(csrf_header) and hmac.compare_digest(csrf_header, self._csrf_token or "")
 
     def current_csrf_token(self) -> str | None:
         """供已鉴权会话在页面刷新后重新获取 CSRF token（cookie 在，内存 token 丢）。"""
         return self._csrf_token
+
+    # ---------- 公开密钥接口（security-contract-fixes D5）----------
+    # 调用方（AdminMfa 装配 / TelegramControl store / TOTP 校验）一律走这里，
+    # 不再直取 sessions._secrets 私有属性。secret_store 返回同一实例——
+    # telegram-webui-channel 语义：控制面与 sessions 共享一个 SecretStore
+    # （多实例各持内存快照会互相覆盖整份 secrets.json），装配时同 id() 断言。
+
+    @property
+    def secret_store(self):
+        """与实例绑定的 SecretStore（无 config_dir 时为 None）。"""
+        return self._secrets
+
+    def get_secret(self, name: str) -> str | None:
+        return None if self._secrets is None else self._secrets.get(name)
+
+    def set_secret(self, name: str, value: str) -> None:
+        if self._secrets is None:
+            raise RuntimeError("no secret store configured (CONFIG_DIR unset)")
+        self._secrets.set(name, value)
 
     def logout(self) -> None:
         self._invalidate_sessions()
@@ -152,18 +195,19 @@ class AdminSessionManager:
         self._csrf_token = None
 
 
-def apply_session_cookie(response: Response, token: str) -> None:
+def apply_session_cookie(response: Response, token: str, secure: bool = False) -> None:
     response.set_cookie(
         SESSION_COOKIE,
         token,
         httponly=True,
         samesite="strict",
+        secure=secure,  # HTTPS（含反代 X-Forwarded-Proto）时开启；http localhost 不设否则浏览器丢弃
         max_age=7 * 24 * 3600,
         path="/",
     )
 
 
-def apply_csrf_cookie(response: Response, csrf: str) -> None:
+def apply_csrf_cookie(response: Response, csrf: str, secure: bool = False) -> None:
     """CSRF token 经非 HttpOnly cookie 下发：JS 每次请求实时读取（double-submit），
     刷新/多标签页/bfcache 等任何内存丢失场景天然自愈。"""
     response.set_cookie(
@@ -171,9 +215,18 @@ def apply_csrf_cookie(response: Response, csrf: str) -> None:
         csrf,
         httponly=False,
         samesite="strict",
+        secure=secure,
         max_age=7 * 24 * 3600,
         path="/",
     )
+
+
+def request_is_https(request) -> bool:  # noqa: ANN001 —— Request，避免循环导入签名负担
+    """TLS 判定：反代头优先（Tailscale serve 终止 TLS 后反代到本进程，scheme 是 http）。"""
+    proto = request.headers.get("x-forwarded-proto", "")
+    if proto:
+        return proto.split(",")[0].strip().lower() == "https"
+    return request.url.scheme == "https"
 
 
 def clear_session_cookie(response: Response) -> None:

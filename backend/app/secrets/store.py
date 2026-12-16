@@ -50,6 +50,7 @@ class SecretStore:
         self._dir = Path(config_dir)
         self._store_path = self._dir / _STORE_FILE
         self._entries: dict[str, dict[str, str]] = {}
+        self._master_key_cache: bytes | None = None
         self._load()
 
     # ---------- 公开 API ----------
@@ -110,7 +111,19 @@ class SecretStore:
     # ---------- 内部 ----------
 
     def _master_key(self) -> bytes:
-        """主密钥解析：环境变量优先（部署注入，不落盘），否则 config_dir/master.key。"""
+        """主密钥解析：环境变量优先（部署注入，不落盘），否则 config_dir/master.key。
+
+        进程内一次性缓存（security-contract-fixes #10）：每次加解密重读文件/
+        重解析 env 是纯浪费；首解析后密钥生命周期 = store 实例生命周期
+        （此后 env 变化或文件重写不影响本实例，与同目录威胁模型一致）。
+        """
+        if self._master_key_cache is not None:
+            return self._master_key_cache
+        key = self._resolve_master_key()
+        self._master_key_cache = key
+        return key
+
+    def _resolve_master_key(self) -> bytes:
         env_key = os.environ.get(MASTER_KEY_ENV, "").strip()
         if env_key:
             try:

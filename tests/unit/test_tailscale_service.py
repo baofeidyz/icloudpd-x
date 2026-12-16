@@ -236,3 +236,46 @@ def test_serve_not_logged_in(fake_cli: dict) -> None:
     with pytest.raises(TailscaleError) as ei:
         _service(fake_cli).set_serve(True)
     assert ei.value.code == "NOT_LOGGED_IN"
+
+
+# ---------- stderr 排水（change: security-contract-fixes D2） ----------
+
+def test_login_mass_stderr_does_not_deadlock(
+    fake_cli: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """up 进程输出远超管道缓冲的 stderr 后仍按退出码落终态（不挂死）。
+
+    此前 stderr=PIPE 无人排水：写满 ~64KB 缓冲后子进程阻塞，会话永久 pending。
+    """
+    url_file = fake_cli["tmp"] / "url.txt"
+    url_file.write_text("https://login.tailscale.com/a/deadlocktest")
+    monkeypatch.setenv("TS_UP_URL_FILE", str(url_file))
+    monkeypatch.setenv("TS_UP_STDERR_LINES", "5000")  # ~250KB >> 64KB 管道缓冲
+    # 旧实现（stderr 无人排水）下子进程写满缓冲即永久阻塞，proc.wait() 不返回，
+    # 会话卡在 url-ready；排水后进程正常退出 rc=1 → 落 failed
+    monkeypatch.setenv("TS_UP_SLEEP", "0")
+    monkeypatch.setenv("TS_UP_RC", "1")  # URL 打印后以失败退出 → 终态 failed
+
+    svc = _service(fake_cli)
+    svc.start_login()
+    snap = _wait_state(svc, "failed", timeout=15.0)
+    assert snap["state"] == "failed"
+    # 错误尾行来自 stderr 排水缓冲（有界），而非挂死后无错误信息
+    assert "logplane noise line" in (snap.get("error") or "")
+    svc._stop_proc(svc._session)
+
+
+def test_login_stderr_tail_captured(fake_cli: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    """失败时错误尾行来自 stderr 排水缓冲（有界，尾行优先）。"""
+    url_file = fake_cli["tmp"] / "url.txt"
+    url_file.write_text("https://login.tailscale.com/a/stderrtail")
+    monkeypatch.setenv("TS_UP_URL_FILE", str(url_file))
+    monkeypatch.setenv("TS_UP_STDERR_LINES", "3")
+    monkeypatch.setenv("TS_UP_RC", "1")
+
+    svc = _service(fake_cli)
+    svc.start_login()
+    snap = _wait_state(svc, "failed", timeout=10.0)
+    assert snap["state"] == "failed"
+    assert "logplane noise line" in (snap.get("error") or "")
+    svc._stop_proc(svc._session)
