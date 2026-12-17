@@ -42,6 +42,19 @@ trustworthy scans, resumable tasks, honest verification.
 See [ARCHITECTURE.md](ARCHITECTURE.md) for architecture, [docs/upstream-audit.md](docs/upstream-audit.md)
 for the upstream audit, and [docs/adr.md](docs/adr.md) for key decisions.
 
+## Requirements (Apple account prerequisites)
+
+This tool relies on Apple's "Access iCloud Data on the Web" interface (the same
+requirement as upstream [icloudpd's iCloud Prerequisites](https://github.com/icloud-photos-downloader/icloud_photos_downloader#icloud-prerequisites)).
+Before using it, your account must meet the following conditions:
+
+- **Enable "Access iCloud Data on the Web"**: iPhone / iPad → Settings → [your name] → iCloud → Access iCloud Data on the Web
+- **Disable Advanced Data Protection (ADP)**: Settings → [your name] → iCloud → Advanced Data Protection → off (upstream requirement; with ADP on, Apple servers return ACCESS_DENIED)
+- **Sign in with the primary Apple ID password, with two-factor authentication (2FA) enabled**: app-specific passwords do not work for iCloud Photos (upstream limitation, see [issue #948](https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues/948))
+
+If these are not met, Apple servers refuse access (ACCESS_DENIED) or login fails —
+that's an Apple-side restriction neither this project nor upstream can bypass.
+
 ## Quick Start (Docker Compose)
 
 **Option 1: Pull the official image (recommended)** — multi-arch (amd64/arm64), CI publishes

@@ -40,6 +40,16 @@
 架构见 [ARCHITECTURE.md](ARCHITECTURE.md)；上游审计见 [docs/upstream-audit.md](docs/upstream-audit.md)；
 关键决策见 [docs/adr.md](docs/adr.md)。
 
+## 使用条件（Apple 账户要求）
+
+本工具依赖 Apple「在网络上访问 iCloud 数据」接口（上游 [icloudpd 的 iCloud Prerequisites](https://github.com/icloud-photos-downloader/icloud_photos_downloader#icloud-prerequisites) 同样要求），使用前账户须满足：
+
+- **开启「在网络上访问 iCloud 数据」**：iPhone / iPad → 设置 → [你的名字] → iCloud → 在网络上访问 iCloud 数据
+- **关闭高级数据保护（ADP）**：设置 → [你的名字] → iCloud → 高级数据保护 → 关闭（上游要求；ADP 开启时 Apple 服务端会返回 ACCESS_DENIED）
+- **使用 Apple ID 主密码登录，且账户已开启双重认证（2FA）**：App 专用密码不适用于 iCloud 照片（上游限制，见 [issue #948](https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues/948)）
+
+不满足以上条件时，Apple 服务端会拒绝访问（ACCESS_DENIED）或无法登录——这是 Apple 侧的限制，本项目与上游都无法绕过。
+
 ## 快速开始（Docker Compose）
 
 **方式 1：拉取官方镜像（推荐）**——多架构（amd64/arm64），CI 在推送 `v*` tag 后自动发布到 GHCR 与 Docker Hub：
