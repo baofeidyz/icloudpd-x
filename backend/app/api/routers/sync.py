@@ -88,7 +88,8 @@ def register(app, ctx: ApiContext):
             "recent_downloads": container.recent_downloads(),
             # 批次节流画像（本批 X/Y · 批间休息），WebUI 展示
             "download_pacing": container.download_pacing(),
-            "last_scan_run_id": container.last_scan_run_id,
+            # 范围内库的最新扫描（而非写死主库指针）：范围外的旧失败不打扰仪表盘
+            "last_scan_run_id": container.last_scoped_scan_run_id(),
             "confirmation_run_id": container.confirmation_run_id,
             # 多账号：逐账号完成判定（聚合结论见 completion）
             "accounts": account_progress,
