@@ -209,6 +209,8 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "tg_scan_head": "⟳ 扫描进行中：run #{run}",
         "tg_scan_expected": " · 云端计数 {n}",
         "tg_scan_pages": "已扫 {n} 页",
+        "tg_scan_page_line": "第 {page} 页：本页 {page_items} 项，累计 {total} 项（云端计数 {cloud}）",
+        "tg_scan_page_line_nocloud": "第 {page} 页：本页 {page_items} 项，累计 {total} 项",
         "tg_scan_observed": "发现 {n} 项",
         "tg_scan_problems": "问题 {n} 条",
         "tg_sync_start": "⇣ 同步开始",
@@ -301,6 +303,8 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "tg_scan_head": "⟳ Scan in progress: run #{run}",
         "tg_scan_expected": " · cloud count {n}",
         "tg_scan_pages": "{n} pages scanned",
+        "tg_scan_page_line": "Page {page}: {page_items} items on this page, {total} cumulative (cloud count {cloud})",
+        "tg_scan_page_line_nocloud": "Page {page}: {page_items} items on this page, {total} cumulative",
         "tg_scan_observed": "{n} items found",
         "tg_scan_problems": "{n} problems",
         "tg_sync_start": "⇣ Sync started",
@@ -393,6 +397,8 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "tg_scan_head": "⟳ 掃描進行中：run #{run}",
         "tg_scan_expected": " · 雲端計數 {n}",
         "tg_scan_pages": "已掃 {n} 頁",
+        "tg_scan_page_line": "第 {page} 頁：本頁 {page_items} 項，累計 {total} 項（雲端計數 {cloud}）",
+        "tg_scan_page_line_nocloud": "第 {page} 頁：本頁 {page_items} 項，累計 {total} 項",
         "tg_scan_observed": "發現 {n} 項",
         "tg_scan_problems": "問題 {n} 條",
         "tg_sync_start": "⇣ 同步開始",
@@ -485,6 +491,8 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "tg_scan_head": "⟳ スキャン中：run #{run}",
         "tg_scan_expected": " · クラウド件数 {n}",
         "tg_scan_pages": "{n} ページ走査",
+        "tg_scan_page_line": "{page} ページ目：このページ {page_items} 件、累計 {total} 件（クラウド計数 {cloud}）",
+        "tg_scan_page_line_nocloud": "{page} ページ目：このページ {page_items} 件、累計 {total} 件",
         "tg_scan_observed": "{n} 件検出",
         "tg_scan_problems": "問題 {n} 件",
         "tg_sync_start": "⇣ 同期開始",
@@ -577,6 +585,8 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "tg_scan_head": "⟳ 스캔 진행 중: run #{run}",
         "tg_scan_expected": " · 클라우드 개수 {n}",
         "tg_scan_pages": "{n}페이지 스캔함",
+        "tg_scan_page_line": "{page}페이지: 이번 페이지 {page_items}건, 누적 {total}건 (클라우드 카운트 {cloud})",
+        "tg_scan_page_line_nocloud": "{page}페이지: 이번 페이지 {page_items}건, 누적 {total}건",
         "tg_scan_observed": "{n}개 발견",
         "tg_scan_problems": "문제 {n}건",
         "tg_sync_start": "⇣ 동기화 시작",
@@ -1128,6 +1138,21 @@ class TelegramChannel(InteractiveChannel):
         if event.get("phase") == "started":
             expected = event.get("expected_total")
             return head + (self._t("tg_scan_expected", n=expected) if expected else "")
+        # 逐页扫描中：页级一行式「第 N 页：本页 X 项，累计 Y 项（云端计数 Z）」
+        if event.get("page_no") is not None and event.get("page_items") is not None:
+            cloud = event.get("expected_total")
+            line = self._t(
+                "tg_scan_page_line" if cloud is not None else "tg_scan_page_line_nocloud",
+                page=event["page_no"],
+                page_items=event["page_items"],
+                total=event.get("observed_unique"),
+                cloud=cloud,
+            )
+            problems = event.get("problem_count") or 0
+            if problems:
+                line += " · " + self._t("tg_scan_problems", n=problems)
+            return head + "\n" + line
+        # validating / 无页级字段的兜底：沿用旧的汇总式
         parts = []
         if event.get("pages_done") is not None:
             parts.append(self._t("tg_scan_pages", n=event["pages_done"]))
