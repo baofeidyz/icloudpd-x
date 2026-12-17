@@ -222,6 +222,10 @@ tailnet 其他设备（出站），userspace 模式需额外配置 SOCKS/HTTP �
 | 任务 RETRY_WAIT 不动 | 指数退避中（默认最长 1 小时）；手动重试会重置计数 |
 | 文件校验失败 | 「校验报告」页手动 scrub；损坏文件隔离保留原件，自动生成修复任务 |
 
+## Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=baofeidyz/icloudpd-x&type=Timeline)](https://star-history.com/#baofeidyz/icloudpd-x&Timeline)
+
 ## 许可
 
 MIT（见 [LICENSE](LICENSE)）。`backend/vendor/` 内为 icloud_photos_downloader v1.35.0 的
