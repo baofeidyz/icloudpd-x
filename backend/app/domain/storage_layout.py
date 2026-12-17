@@ -3,7 +3,7 @@
 布局配置持久化在 settings 表（key = layout:<account_id>），JSON：
 
     {"personal_dir": "personal", "shared_dir": "shared",
-     "dir_structure": "flat", "dir_template": ""}
+     "dir_structure": "year_month", "dir_template": ""}
 
 - 目录名是存储根下的相对路径分量（经 sanitize，绝不允许逃逸存储根）；
 - 目录即最终目录：共享图库不再追加 <图库名> 子目录，选定的目录就是落盘目录；
@@ -28,7 +28,8 @@ DEFAULT_SHARED_DIR = "shared"
 SHARED_ZONE_PREFIX = "SharedSync-"
 
 VALID_DIR_STRUCTURES = ("flat", "year_month", "custom")
-DEFAULT_DIR_STRUCTURE = "flat"
+# 产品默认按拍摄时间（年/月）落盘；显式保存过 flat 的旧配置不受影响
+DEFAULT_DIR_STRUCTURE = "year_month"
 
 # 自定义模板：token 白名单 + 每层至少一个 token + 层数上限
 MAX_TEMPLATE_DEPTH = 4
@@ -51,7 +52,7 @@ def parse_layout_config(raw: object, root_path: str | None = None) -> dict:
     - 相对路径（旧数据/手工输入）：视为存储根下的子目录名，清洗后与 root_path
       拼成绝对路径；root_path 未知时保持相对（读取端再解析）；
     - 非法输入回退默认（与范围配置的诚实默认一致）；
-    - dir_structure 非法值一律回退 flat（旧数据无该字段 → flat，行为不变）。
+    - dir_structure 非法/缺失值一律回退默认（year_month）。
     """
     if not isinstance(raw, dict):
         raw = {}
