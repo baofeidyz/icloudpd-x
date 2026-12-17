@@ -11,6 +11,15 @@ export interface AccountInfo {
 
 const STORAGE_KEY = 'icloudx-account'
 
+// 只要 {account_id, display_name} 形状的载荷（进度/表格行）都可用
+export function accountLabel(
+  a: { account_id: number; display_name: string | null },
+  t: (k: string, params?: Record<string, string | number>) => string,
+): string {
+  // 无账号信息（未输入过 Apple ID）时以「账号 #id」兜底，绝不展示「未命名账号」
+  return a.display_name || t('auth.accountNo', { id: a.account_id })
+}
+
 export const accounts = ref<AccountInfo[]>([])
 // null = 全部账号（聚合口径）
 export const selectedAccountId = ref<number | null>(restore())

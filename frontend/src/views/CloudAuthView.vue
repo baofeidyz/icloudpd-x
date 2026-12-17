@@ -331,7 +331,7 @@ async function saveAll(accountId: number) {
     <h3>{{ t('auth.accounts') }}</h3>
     <div v-for="acc in accounts" :key="acc.account_id" class="account-block">
       <div class="account-row">
-        <span style="font-size: 0.9rem">{{ acc.display_name || t('auth.unnamedAccount') }}</span>
+        <span v-if="acc.display_name" style="font-size: 0.9rem">{{ acc.display_name }}</span>
         <span class="state-badge" :class="acc.auth_state === 'AUTHENTICATED' ? 'ok' : 'warn'">
           {{ t(`auth.state.${acc.auth_state}`) }}
         </span>
@@ -342,6 +342,8 @@ async function saveAll(accountId: number) {
         <button
           class="btn"
           style="margin-left: auto; white-space: nowrap"
+          :disabled="acc.auth_state !== 'AUTHENTICATED'"
+          :title="acc.auth_state !== 'AUTHENTICATED' ? t('auth.scopeNeedsAuth') : undefined"
           @click="toggleScopeEditor(acc.account_id)"
         >
           {{ t('scope.title') }}

@@ -99,6 +99,24 @@ def test_layout_defaults_keep_accounts_separate(client):
     assert la["shared_dir"] != lb["shared_dir"]
 
 
+def test_account_list_hides_unbound_placeholder(client):
+    """bootstrap 占位账号（display_name=None）不出现在清单：UI 等同「无账号」。"""
+    c, _container = client
+    headers = login(c)
+    # 尚未输入任何 Apple ID → 清单为空（WebUI 隐藏账号模块的依据）
+    assert c.get("/api/v1/accounts", headers=headers).json()["accounts"] == []
+    # 走一遍登录后占位账号原地绑定，清单出现该账号
+    r = c.post(
+        "/api/v1/accounts",
+        json={"username": "a@example.com", "password": "pw", "domain": "com"},
+        headers=headers,
+    )
+    assert r.status_code == 201
+    accounts = c.get("/api/v1/accounts", headers=headers).json()["accounts"]
+    assert len(accounts) == 1
+    assert accounts[0]["display_name"] == "a***@example.com"
+
+
 def test_two_accounts_full_pipeline(client):
     c, container = client
     headers = login(c)

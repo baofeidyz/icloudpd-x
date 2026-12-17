@@ -133,7 +133,7 @@ body {
   display: inline-flex; align-items: center; gap: 0.35rem;
   padding: 0.24rem 0.7rem; border-radius: 99px;
   font-size: 0.72rem; font-weight: 600; cursor: pointer;
-  color: var(--warn); background: var(--warn-bg); border: 1px solid var(--warn-border);
+  color: #fff; background: var(--accent-grad); border: 1px solid transparent;
 }
 .auth-alert:hover { filter: brightness(1.08); }
 

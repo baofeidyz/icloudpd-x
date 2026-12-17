@@ -4,7 +4,7 @@ import { api } from '../api'
 import { useI18n } from '../i18n'
 import Icon from '../components/Icon.vue'
 import ScanDetailsPanel from '../components/ScanDetailsPanel.vue'
-import { selectedAccountId } from '../accountStore'
+import { accountLabel, selectedAccountId } from '../accountStore'
 
 const { t } = useI18n()
 
@@ -86,7 +86,7 @@ onUnmounted(() => {
         :key="p.account_id"
         style="display: flex; align-items: center; gap: 0.8rem; padding: 0.4rem 0; flex-wrap: wrap; font-size: 0.88rem"
       >
-        <span style="min-width: 10rem">{{ p.display_name || t('auth.unnamedAccount') }}</span>
+        <span style="min-width: 10rem">{{ accountLabel(p, t) }}</span>
         <span class="state-badge" :class="phaseClass(p.phase)">{{ t(`scan.phase.${p.phase}`) }}</span>
         <span style="margin-left: auto; color: var(--text-dim)">
           {{ t('scan.pagesDone', { n: p.pages_done }) }}

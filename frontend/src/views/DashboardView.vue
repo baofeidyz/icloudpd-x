@@ -6,7 +6,7 @@ import ScanDetailsPanel from '../components/ScanDetailsPanel.vue'
 import { SSE_FALLBACK_POLL_MS, createThrottled, subscribeEvents } from '../events'
 import { formatClock } from '../format'
 import { tState, useI18n } from '../i18n'
-import { selectedAccountId } from '../accountStore'
+import { accountLabel, selectedAccountId } from '../accountStore'
 
 const { t } = useI18n()
 
@@ -404,7 +404,7 @@ onUnmounted(() => {
           :key="p.account_id"
           style="display: flex; align-items: center; gap: 0.8rem; padding: 0.4rem 0; flex-wrap: wrap; font-size: 0.88rem"
         >
-          <span style="min-width: 10rem">{{ p.display_name || t('auth.unnamedAccount') }}</span>
+          <span style="min-width: 10rem">{{ accountLabel(p, t) }}</span>
           <span class="state-badge run">{{ t(`scan.phase.${p.phase}`) }}</span>
           <span style="margin-left: auto; color: var(--text-dim)">
             {{ t('scan.pagesDone', { n: p.pages_done }) }}
@@ -446,7 +446,7 @@ onUnmounted(() => {
             opacity: selectedAccountId != null && acc.account_id !== selectedAccountId ? 0.45 : 1,
           }"
         >
-          <span style="font-size: 0.9rem; min-width: 10rem">{{ acc.display_name || t('auth.unnamedAccount') }}</span>
+          <span style="font-size: 0.9rem; min-width: 10rem">{{ accountLabel(acc, t) }}</span>
           <span class="state-badge" :class="acc.completion.state_label.startsWith('已验证备份') ? 'ok' : ''">
             {{ tState(acc.completion.state_label) }}
           </span>
