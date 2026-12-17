@@ -1,0 +1,5 @@
+<CommunityApplications>
+  <Profile>icloudpd-x — reliable iCloud Photos backup as a standalone Docker service (WebUI-driven, one-way backup, honest verification). This repository provides the Unraid Community Applications template in unraid/icloudpd-x.xml. Images are pulled from Docker Hub (baofeidyz/icloudpd-x), multi-arch amd64/arm64. Support and bug reports: GitHub Issues.</Profile>
+  <Icon>https://raw.githubusercontent.com/baofeidyz/icloudpd-x/main/frontend/public/icon-512.png</Icon>
+  <WebPage>https://github.com/baofeidyz/icloudpd-x</WebPage>
+</CommunityApplications>
