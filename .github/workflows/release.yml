@@ -1,4 +1,6 @@
-name: Release（发布镜像到 GHCR）
+name: Release（发布镜像到 GHCR + Docker Hub）
+
+# 前置条件：仓库需配置 Secrets：DOCKERHUB_USERNAME / DOCKERHUB_TOKEN（Docker Hub Access Token）
 
 # 与 ci.yml（PR/main 门禁）分离：tag 触发的发布 pipeline，避免 tag push 重跑完整测试矩阵
 on:
@@ -27,12 +29,21 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # v1.2.3 → 1.2.3 / 1.2 / 1 + latest（metadata-action 自动小写化镜像名）
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # v1.2.3 → 1.2.3 / 1.2 / 1 + latest，双仓库同 tag（metadata-action 自动小写化镜像名）
       - name: Docker meta
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: |
+            ghcr.io/${{ github.repository }}
+            docker.io/baofeidyz/icloudpd-x
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
