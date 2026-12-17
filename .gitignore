@@ -23,8 +23,9 @@ frontend/tsconfig.tsbuildinfo
 # Local dev runtime state（含真实凭据密文/主密钥/数据库，绝不入库）
 .dev/
 
-# Claude Code 运行时
-.claude/scheduled_tasks.lock
+# 本地工作流（Claude Code / OpenSpec）与内部规格文档，不公开
+.claude/
+icloud-backup-spec.md
 
 # Docker compose 本地运行态（真实凭据密文/主密钥/数据库，绝不入库）
 config/

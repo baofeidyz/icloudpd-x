@@ -207,5 +207,5 @@ tailnet 其他设备（出站），userspace 模式需额外配置 SOCKS/HTTP �
 
 ## 许可
 
-MIT。`backend/vendor/` 内为 icloud_photos_downloader v1.35.0 的
+MIT（见 [LICENSE](LICENSE)）。`backend/vendor/` 内为 icloud_photos_downloader v1.35.0 的
 pyicloud_ipd / foundation（MIT），出处见 [backend/vendor/PROVENANCE.md](backend/vendor/PROVENANCE.md)。
