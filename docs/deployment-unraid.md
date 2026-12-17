@@ -7,12 +7,13 @@
 
 ## 方式 A：从 registry 拉取（推荐）
 
-官方镜像：`ghcr.io/baofeidyz/icloudpd-x`，多架构（linux/amd64 + linux/arm64），
+官方镜像：`baofeidyz/icloudpd-x`（Docker Hub，Unraid CA 模板默认源），
+同一镜像同步发布到 `ghcr.io/baofeidyz/icloudpd-x`，多架构（linux/amd64 + linux/arm64），
 由 CI 在推送 `v*` tag 后自动构建发布。
 
 > **镜像可用性**：仓库镜像在 GitHub 上推送首个 `v*` tag（CI 发布流程跑绿）后才存在。
 > 在此之前请使用[方式 B：本地构建](#方式-b本地构建)。
-> 首次发布后 GHCR package 默认为 private，需在 GitHub → Packages → icloudpd-x →
+> GHCR package 首次发布后默认为 private，需在 GitHub → Packages → icloudpd-x →
 > Package settings 中改为 public（一次性操作）。
 
 ### 参数基线（三种安装粒度通用）
