@@ -111,6 +111,20 @@ class TelegramControl:
     def stop(self) -> None:
         self.manager.stop()
 
+    def ensure_started(self) -> None:
+        """store 注入后补启动渠道（幂等）。
+
+        进程启动路径（main.py）先 start() 再经 create_app 注入 store：启动时
+        secrets 层读不到 token（渠道未注册），store 就绪后在此补装配。
+        """
+        with self._lock:
+            if self._channel() is not None:
+                return
+            token, chats, source = self.resolve_config()
+            if token:
+                self.restart(token, chats, source)
+                logger.info("telegram channel started via ensure_started (store 注入后补启动)")
+
     def _channel(self) -> TelegramChannel | None:
         for channel in self.manager.channels:
             if channel.name == "telegram":

@@ -108,6 +108,8 @@ def create_app(
         )
     else:
         telegram_control.set_store(sessions.secret_store)
+        # main.py 在 store 注入前已 start()：此时才读得到 secrets 里的 token，补启动（幂等）
+        telegram_control.ensure_started()
     completion_cache = CompletionSnapshotCache(container)
     # Tailscale 管理服务：默认从环境读取（entrypoint 探测后的生效模式经 TS_EFFECTIVE_MODE 传入）
     ts = tailscale_service if tailscale_service is not None else TailscaleService(

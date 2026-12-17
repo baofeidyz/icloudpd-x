@@ -94,8 +94,8 @@ class ChannelManager:
 
     def start(self) -> None:
         if not self.channels:
+            # 事件循环照常启动：渠道可能稍后经 WebUI 热配置/ensure_started 注册
             logger.info("no message channels configured")
-            return
         for channel in self.channels:
             channel.start()
             logger.info("channel started: %s", channel.name)
