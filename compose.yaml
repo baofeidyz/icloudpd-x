@@ -6,7 +6,7 @@ services:
     container_name: icloud-backup
     restart: unless-stopped
     ports:
-      - '127.0.0.1:7788:8080'
+      - '127.0.0.1:7788:7788'
     environment:
       TZ: Asia/Shanghai
       PUID: '1000'
@@ -28,7 +28,7 @@ services:
       # TAILSCALE_STATE_DIR: /config/.tailscale
       # TAILSCALE_USERSPACE: 'true'         # 默认 true，Unraid 等无 /dev/net/tun 环境可用
       # TAILSCALE_SERVE: 'true'             # tailscale serve：WebUI 以 HTTPS 暴露到 tailnet（仅 builtin 模式）
-      # TAILSCALE_SERVE_PORT: '8080'        # 不填默认与 PORT 一致
+      # TAILSCALE_SERVE_PORT: '7788'        # 不填默认与 PORT 一致
       # TS_SOCKET: /var/run/tailscale/tailscaled.sock  # socket 路径（Unraid 插件挂载到非默认路径时覆盖）
     # 仅当 TAILSCALE_USERSPACE='false'（内核 tun 模式）时需要以下两段：
     # cap_add:

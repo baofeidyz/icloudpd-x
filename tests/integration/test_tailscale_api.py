@@ -50,7 +50,7 @@ def _make_service(binary: str, enabled: bool = True) -> TailscaleService:
             mode="builtin",
             socket="/tmp/unused.sock",
             extra_args="",
-            serve_port=8080,
+            serve_port=7788,
             binary=binary,
         )
     )

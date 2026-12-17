@@ -23,7 +23,7 @@
 
 ```bash
 docker run -d --name icloud-backup --restart unless-stopped \
-  -p 7788:8080 \
+  -p 7788:7788 \
   -e TZ=Asia/Shanghai -e PUID=99 -e PGID=100 \
   -v /mnt/user/appdata/icloudpd-x/config:/config \
   -v /mnt/user/appdata/icloudpd-x/database:/database \
@@ -147,7 +147,7 @@ environment:
 | `TAILSCALE_STATE_DIR` | `/config/.tailscale` | tailscaled 状态目录（在 /config 卷内，重启不失联） |
 | `TAILSCALE_USERSPACE` | `true` | 默认 userspace-networking 模式，**无需 `/dev/net/tun` 与 NET_ADMIN**（Unraid 可用）。设 `false` 切换内核 tun（需 `cap_add: NET_ADMIN` + `/dev/net/tun` 设备映射，见 compose.yaml 注释） |
 | `TAILSCALE_SERVE` | `true` | 登录成功后自动 `tailscale serve`，WebUI 以 HTTPS 暴露到 tailnet；失败仅警告不阻断。**仅 builtin 模式**（external 模式下 serve 由宿主机插件管理，容器端口可经节点 Tailnet IP 直达） |
-| `TAILSCALE_SERVE_PORT` | 与 `PORT` 一致（8080） | serve 代理的目标端口 |
+| `TAILSCALE_SERVE_PORT` | 与 `PORT` 一致（7788） | serve 代理的目标端口 |
 
 **Unraid Tailscale 插件适配**：Unraid 7 / 官方插件的容器 "Use Tailscale" 开关会把宿主机
 插件的 `tailscaled.sock` 挂载进容器（路径与本容器一致），`TAILSCALE_MODE=auto` 会自动检测
@@ -160,12 +160,12 @@ Generate auth key，建议选 **Reusable**（重启重登录不失效）。auth 
 
 **如何访问**：登录成功后，WebUI 可经两条路径访问——
 
-1. **tailnet IP 直连**：`http://<容器节点的 100.x.x.x>:8080`（WebUI「远程访问」页直接展示节点 IP）
+1. **tailnet IP 直连**：`http://<容器节点的 100.x.x.x>:7788`（WebUI「远程访问」页直接展示节点 IP）
 2. **HTTPS（推荐）**：`https://<机器名>.<tailnet 名>.ts.net`（需在管理台开启 MagicDNS 与 HTTPS 证书，`tailscale serve` 自动反代，免自配证书；builtin 模式可在 WebUI 直接开关 serve）
 
 说明：userspace-networking 模式下**入站访问 WebUI 完全可用**；若还需容器内主动访问
 tailnet 其他设备（出站），userspace 模式需额外配置 SOCKS/HTTP 代理，或改用内核 tun
-模式（`TAILSCALE_USERSPACE=false`）。容器健康检查仍打 `127.0.0.1:8080`，Tailscale
+模式（`TAILSCALE_USERSPACE=false`）。容器健康检查仍打 `127.0.0.1:7788`，Tailscale
 登录状态不参与健康判定（未登录不会导致容器被标记 unhealthy）。停止容器时 tailscaled
 随容器一起退出（tini/容器运行时统一收尾）；依赖状态持久化，下次启动自动重连，不做
 显式 `tailscale down`（若不 exec 而改用 trap + wait 方式则需自担信号转发复杂度，收益有限）。
