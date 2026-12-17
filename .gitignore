@@ -25,3 +25,8 @@ frontend/tsconfig.tsbuildinfo
 
 # Claude Code 运行时
 .claude/scheduled_tasks.lock
+
+# Docker compose 本地运行态（真实凭据密文/主密钥/数据库，绝不入库）
+config/
+database/
+photos/
