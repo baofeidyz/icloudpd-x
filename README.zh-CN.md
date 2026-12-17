@@ -4,8 +4,8 @@
 
 # icloudpd-x — 可靠的 iCloud 照片备份
 
-[icloudpd](https://github.com/icloud-photos-downloader/icloud_photos_downloader)（icloud-photos-downloader）的增强版：
-同样的成熟下载引擎，套上一层完全托管的使用体验。
+基于 [icloudpd](https://github.com/icloud-photos-downloader/icloud_photos_downloader)（icloud-photos-downloader）
+**二次开发**的增强版：同样的成熟下载引擎，套上一层完全托管的使用体验。
 
 - **全程 WebUI 或 Telegram Bot 操作** —— 登录、2FA、备份范围、调度、校验，无需终端
 - **内置 Tailscale** —— 浏览器一键登录并自动获得 HTTPS 证书，无需公网端口、无需自建反代
@@ -232,6 +232,13 @@ tailnet 其他设备（出站），userspace 模式需额外配置 SOCKS/HTTP �
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=baofeidyz/icloudpd-x&type=Timeline)](https://star-history.com/#baofeidyz/icloudpd-x&Timeline)
+
+## 致谢
+
+- [icloud-photos-downloader/icloud_photos_downloader](https://github.com/icloud-photos-downloader/icloud_photos_downloader)
+  —— 本项目基于 icloudpd 二次开发；`backend/vendor/` 内的 pyicloud_ipd 亦取自其源码。
+- [boredazfcuk/docker-icloudpd](https://github.com/boredazfcuk/docker-icloudpd)
+  —— 广受使用的 icloudpd Docker 容器方案，其设计（如 `PHOTO_SIZE` 语义）为本项目提供了参考。
 
 ## 许可
 
