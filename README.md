@@ -11,13 +11,15 @@ trustworthy scans, resumable tasks, honest verification.
 
 ## Screenshots
 
-| Dashboard (real progress, conditional backup verdicts) | iCloud Auth (full WebUI flow, incl. 2FA) |
-|---|---|
-| ![Dashboard](docs/screenshots/dashboard-en.jpg) | ![iCloud Auth](docs/screenshots/auth-en.jpg) |
+![Dashboard — real progress with conditional backup verdicts](docs/screenshots/dashboard-en.jpg)
 
-| Scans & Tasks | Verification Report | Telegram Remote Control |
-|---|---|---|
-| ![Scans](docs/screenshots/scans-en.jpg) | ![Verify](docs/screenshots/verify-en.jpg) | ![Telegram](docs/screenshots/telegram-en.jpg) |
+| iCloud Auth (full WebUI flow, incl. 2FA) | Scans & Tasks |
+|---|---|
+| ![iCloud Auth](docs/screenshots/auth-en.jpg) | ![Scans](docs/screenshots/scans-en.jpg) |
+
+| Verification Report | Telegram Remote Control |
+|---|---|
+| ![Verify](docs/screenshots/verify-en.jpg) | ![Telegram](docs/screenshots/telegram-en.jpg) |
 
 ## Features
 
