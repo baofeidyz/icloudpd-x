@@ -84,6 +84,7 @@ function applyStatus(st: string, next?: string, loginError?: string, loginErrorC
   } else if (st === 'AUTHENTICATED' || n === 'authenticated') {
     message.value = 'auth.success'
     password.value = ''
+    mfaActive.value = false // 登录成功：收回 2FA 输入区
     loginPending.value = false // 终态：撤短轮询
   }
 }
@@ -216,6 +217,7 @@ async function submitMfa() {
     })
     state.value = s.status
     message.value = s.status === 'AUTHENTICATED' ? 'auth.success' : 'auth.mfaFailed'
+    if (s.status === 'AUTHENTICATED') mfaActive.value = false // 登录成功：隐藏验证码输入框
     digits.value = Array(6).fill('')
     code.value = ''
   } catch (e: any) {
@@ -274,12 +276,7 @@ async function saveAll(accountId: number) {
 
   <div class="glass panel" style="margin-top: 1rem">
       <h3>{{ t('auth.step1') }}</h3>
-      <div style="display: flex; gap: 0.6rem">
-        <input v-model="username" class="input" autocomplete="username" placeholder="user@icloud.com" />
-        <button class="btn primary" style="white-space: nowrap" :disabled="!username || !password" @click="startLogin">
-          <Icon name="key" :size="15" /> {{ t('auth.connect') }}
-        </button>
-      </div>
+      <input v-model="username" class="input" autocomplete="username" placeholder="user@icloud.com" />
 
       <input
         v-model="password"
@@ -290,10 +287,16 @@ async function saveAll(accountId: number) {
         style="margin-top: 0.6rem"
       />
 
-      <label v-if="locale === 'zh-Hans'" class="option-row" style="margin-top: 0.6rem">
-        <input v-model="isGuizhou" type="checkbox" />
-        <span>{{ t('auth.guizhou') }}</span>
-      </label>
+      <!-- 云上贵州勾选只占文本宽度；「连接」按钮靠右与其同行 -->
+      <div style="display: flex; align-items: center; gap: 0.6rem; margin-top: 0.6rem">
+        <label v-if="locale === 'zh-Hans'" class="option-row" style="flex: none">
+          <input v-model="isGuizhou" type="checkbox" />
+          <span>{{ t('auth.guizhou') }}</span>
+        </label>
+        <button class="btn primary" style="margin-left: auto; white-space: nowrap" :disabled="!username || !password" @click="startLogin">
+          <Icon name="key" :size="15" /> {{ t('auth.connect') }}
+        </button>
+      </div>
 
       <template v-if="mfaActive">
         <h3 style="margin-top: 1.5rem">{{ t('auth.step2') }}</h3>
