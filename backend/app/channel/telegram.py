@@ -27,6 +27,7 @@ import logging
 import os
 import re
 import threading
+import json
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -66,6 +67,570 @@ BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "help", "description": "帮助（登录仅限 WebUI）"},
 ]
 
+# 命令菜单说明跟随 WebUI 语种（ui_language 设置）；缺省/非法 → zh-Hans。
+# 命令名本身保持不变（跨语言稳定的机器人接口），仅描述文字本地化。
+BOT_COMMANDS_I18N: dict[str, list[dict[str, str]]] = {
+    "zh-Hans": BOT_COMMANDS,
+    "zh-Hant": [
+        {"command": "status", "description": "備份狀態與完整率"},
+        {"command": "accounts", "description": "逐帳號備份進度"},
+        {"command": "tasks", "description": "失敗/等待任務"},
+        {"command": "scan", "description": "觸發全量掃描"},
+        {"command": "pause", "description": "暫停同步"},
+        {"command": "resume", "description": "恢復同步"},
+        {"command": "retry_failed", "description": "重試全部失敗任務"},
+        {"command": "verify", "description": "完成度與校驗等級摘要"},
+        {"command": "scrub", "description": "手動觸發完整性校驗"},
+        {"command": "settings", "description": "排程設定（唯讀）"},
+        {"command": "help", "description": "說明（登入僅限 WebUI）"},
+    ],
+    "en": [
+        {"command": "status", "description": "Backup status & completeness"},
+        {"command": "accounts", "description": "Per-account backup progress"},
+        {"command": "tasks", "description": "Failed / waiting tasks"},
+        {"command": "scan", "description": "Trigger full scan"},
+        {"command": "pause", "description": "Pause sync"},
+        {"command": "resume", "description": "Resume sync"},
+        {"command": "retry_failed", "description": "Retry all failed tasks"},
+        {"command": "verify", "description": "Completeness & verify-level summary"},
+        {"command": "scrub", "description": "Run integrity scrub manually"},
+        {"command": "settings", "description": "Schedule settings (read-only)"},
+        {"command": "help", "description": "Help (login is WebUI-only)"},
+    ],
+    "ja": [
+        {"command": "status", "description": "バックアップ状態と完全率"},
+        {"command": "accounts", "description": "アカウント別バックアップ進捗"},
+        {"command": "tasks", "description": "失敗/待ちタスク"},
+        {"command": "scan", "description": "フルスキャンを実行"},
+        {"command": "pause", "description": "同期を一時停止"},
+        {"command": "resume", "description": "同期を再開"},
+        {"command": "retry_failed", "description": "失敗タスクを再試行"},
+        {"command": "verify", "description": "完成度と検証レベルの概要"},
+        {"command": "scrub", "description": "整合性チェックを手動実行"},
+        {"command": "settings", "description": "スケジュール設定（読み取り専用）"},
+        {"command": "help", "description": "ヘルプ（ログインはWebUIのみ）"},
+    ],
+    "ko": [
+        {"command": "status", "description": "백업 상태 및 완전도"},
+        {"command": "accounts", "description": "계정별 백업 진행 상황"},
+        {"command": "tasks", "description": "실패/대기 작업"},
+        {"command": "scan", "description": "전체 스캔 실행"},
+        {"command": "pause", "description": "동기화 일시중지"},
+        {"command": "resume", "description": "동기화 재개"},
+        {"command": "retry_failed", "description": "실패 작업 모두 재시도"},
+        {"command": "verify", "description": "완성도·검증 수준 요약"},
+        {"command": "scrub", "description": "무결성 검사 수동 실행"},
+        {"command": "settings", "description": "스케줄 설정(읽기 전용)"},
+        {"command": "help", "description": "도움말(로그인은 WebUI만)"},
+    ],
+}
+
+
+def bot_commands_for(language: str) -> list[dict[str, str]]:
+    """按语言取命令菜单；缺省/未收录 → 简体中文。"""
+    return BOT_COMMANDS_I18N.get(language, BOT_COMMANDS)
+
+
+# ---------- 命令回复 / 事件推送文案（跟随 ui_language，缺省回退 zh-Hans）----------
+
+_TG_STRINGS: dict[str, dict[str, str]] = {
+    "zh-Hans": {
+        "credential_refused": "🔒 出于安全考虑，Bot 不处理任何凭证（token/密码/验证码）。请经 WebUI 登录完成认证。",
+        "unknown_cmd": "未知命令：{cmd}\n发送 /help 查看可用命令。",
+        "cmd_failed": "命令执行失败：{err}",
+        "account_name": "账号 {aid}",
+        "libs_verified": "全部库已验证",
+        "accounts_verified": "全部账号已验证",
+        "st_title": "📊 iCloudPD X 状态",
+        "conclusion": "结论：{label}{ok}",
+        "st_asset": "Asset 完整率：{rate}（分母 {n}）",
+        "st_resource": "Resource 完整率：{rate}（分母 {n}）",
+        "st_queue": "队列：待处理 {p} · 重试 {r} · 失败 {f}",
+        "st_sync": "同步：{state}",
+        "sync_paused": "已暂停",
+        "sync_running": "运行中",
+        "acc_title": "👥 逐账号进度：",
+        "acc_line": "· {name}：{label}{ok}（Asset {a} / Resource {r}）",
+        "acc_line_short": "· {name}：{label}{ok}",
+        "acc_single": "ℹ️ 当前为单账号部署。发送 /status 查看聚合状态。",
+        "v_title": "🔬 完成度与校验",
+        "v_rates": "Asset 完整率：{a} · Resource 完整率：{r}",
+        "v_coverage": "覆盖判定：{v}",
+        "v_validation": "校验判定：{v}",
+        "v_auth": "等待认证：{v}",
+        "v_min_level": "最低校验等级：{level}",
+        "verdict_pass": "通过",
+        "verdict_fail": "未通过/未知",
+        "yes_reauth": "是（请经 WebUI 重新认证）",
+        "no_label": "否",
+        "sc_result": "🧪 完整性校验结果：",
+        "sc_checked": "已检查",
+        "sc_corrupt": "损坏",
+        "sc_missing": "磁盘缺失",
+        "sc_repair": "修复任务",
+        "set_title": "⚙️ 调度设置（只读，修改请经 WebUI）：",
+        "set_empty": "·（尚未自定义任何设置，全部为默认值）",
+        "set_download_workers": "下载并发",
+        "set_daily_scan": "每日自动扫描",
+        "set_confirm": "确认扫描间隔（分钟）",
+        "set_scrub": "完整性校验间隔（天）",
+        "set_min_verify": "最低校验等级",
+        "scan_running": "⟳ 已有扫描进行中（并发扫描自动合并）。",
+        "scan_no_targets": "⟳ 扫描已启动，但当前备份范围内没有可扫描的库。",
+        "scan_started": "⟳ 全量扫描已启动：run {ids}{suffix}。完成后会在此通知。",
+        "scan_multi": "（共 {n} 个库）",
+        "paused": "⏸ 同步已暂停。发送 /resume 恢复。",
+        "resumed": "▶️ 同步已恢复。",
+        "retried": "↻ 已重新入队 {n} 个失败任务。",
+        "tasks_none": "✅ 无失败/等待任务。",
+        "tasks_title": "最近的问题任务：",
+        "tasks_footer": "（共 {n} 条，发送 /retry_failed 全部重试）",
+        "help": (
+            "iCloudPD X 远程控制\n"
+            "/status — 备份状态与完整率\n"
+            "/accounts — 逐账号备份进度\n"
+            "/verify — 完成度与校验等级摘要\n"
+            "/scan — 触发全量扫描\n"
+            "/pause / /resume — 暂停/恢复同步\n"
+            "/retry_failed — 重试全部失败任务\n"
+            "/tasks — 查看失败/等待任务\n"
+            "/scrub — 手动触发完整性校验\n"
+            "/settings — 查看调度设置（只读）\n"
+            "/help — 本帮助\n"
+            "🔒 登录与凭证仅经 WebUI，Bot 不接受任何 token/密码/验证码。"
+        ),
+        "ev_task_ok": "✅ 任务 #{id} → {state}",
+        "ev_task_fail": "❌ 任务 #{id} → {state}{detail}",
+        "ev_scan_done": "⟳ 扫描 #{id} 完成：{state} / 覆盖 {coverage}",
+        "ev_auth": "🔑 {msg}",
+        "ev_auth_default": "需要重新认证（WebUI → iCloud 认证）",
+        "ev_verify": "✓ 校验完成：{summary}",
+        "tg_scan_head": "⟳ 扫描进行中：run #{run}",
+        "tg_scan_expected": " · 云端计数 {n}",
+        "tg_scan_pages": "已扫 {n} 页",
+        "tg_scan_observed": "发现 {n} 项",
+        "tg_scan_problems": "问题 {n} 条",
+        "tg_sync_start": "⇣ 同步开始",
+        "tg_sync_pending": "待处理 {n}",
+        "tg_sync_progress": "⇣ 同步进行中 · 本次成功 {n}",
+        "tg_sync_failed": "失败 {n}",
+        "tg_sync_retry": "重试等待 {n}",
+        "tg_sync_downloading": "下载中 {n}",
+        "tg_sync_done": "✅ 同步完成：成功 {ok} · 失败 {fail}",
+        "tg_sync_auth": " · 需认证 {n}（重新认证后可继续）",
+        "stl_downloading": "下载中",
+        "stl_waiting_retry": "等待重试",
+        "stl_has_failures": "存在失败",
+        "stl_waiting_auth": "等待认证",
+        "stl_coverage_unknown": "覆盖不确定",
+        "stl_verified": "已验证备份",
+    },
+    "en": {
+        "credential_refused": "🔒 For security, the bot never handles credentials (tokens/passwords/codes). Please sign in via the WebUI.",
+        "unknown_cmd": "Unknown command: {cmd}\nSend /help to see available commands.",
+        "cmd_failed": "Command failed: {err}",
+        "account_name": "Account {aid}",
+        "libs_verified": "All libraries verified",
+        "accounts_verified": "All accounts verified",
+        "st_title": "📊 iCloudPD X status",
+        "conclusion": "Conclusion: {label}{ok}",
+        "st_asset": "Asset completeness: {rate} (denominator {n})",
+        "st_resource": "Resource completeness: {rate} (denominator {n})",
+        "st_queue": "Queue: pending {p} · retrying {r} · failed {f}",
+        "st_sync": "Sync: {state}",
+        "sync_paused": "paused",
+        "sync_running": "running",
+        "acc_title": "👥 Per-account progress:",
+        "acc_line": "· {name}: {label}{ok} (Asset {a} / Resource {r})",
+        "acc_line_short": "· {name}: {label}{ok}",
+        "acc_single": "ℹ️ Single-account deployment. Send /status for the aggregate status.",
+        "v_title": "🔬 Completeness & verification",
+        "v_rates": "Asset completeness: {a} · Resource completeness: {r}",
+        "v_coverage": "Coverage verdict: {v}",
+        "v_validation": "Validation verdict: {v}",
+        "v_auth": "Waiting for auth: {v}",
+        "v_min_level": "Minimum verify level: {level}",
+        "verdict_pass": "passed",
+        "verdict_fail": "not passed/unknown",
+        "yes_reauth": "yes (please re-authenticate via the WebUI)",
+        "no_label": "no",
+        "sc_result": "🧪 Integrity scrub result:",
+        "sc_checked": "checked",
+        "sc_corrupt": "corrupt",
+        "sc_missing": "missing on disk",
+        "sc_repair": "repair tasks",
+        "set_title": "⚙️ Schedule settings (read-only; edit via the WebUI):",
+        "set_empty": "· (no settings customized yet; all defaults)",
+        "set_download_workers": "Download workers",
+        "set_daily_scan": "Daily auto scan",
+        "set_confirm": "Confirmation scan interval (minutes)",
+        "set_scrub": "Integrity scrub interval (days)",
+        "set_min_verify": "Minimum verify level",
+        "scan_running": "⟳ A scan is already running (concurrent scans merge automatically).",
+        "scan_no_targets": "⟳ Scan started, but no libraries are in the current backup scope.",
+        "scan_started": "⟳ Full scan started: run {ids}{suffix}. You will be notified here when it finishes.",
+        "scan_multi": " ({n} libraries)",
+        "paused": "⏸ Sync paused. Send /resume to continue.",
+        "resumed": "▶️ Sync resumed.",
+        "retried": "↻ Re-enqueued {n} failed tasks.",
+        "tasks_none": "✅ No failed/waiting tasks.",
+        "tasks_title": "Recent problem tasks:",
+        "tasks_footer": " ({n} shown; send /retry_failed to retry all)",
+        "help": (
+            "iCloudPD X remote control\n"
+            "/status — backup status & completeness\n"
+            "/accounts — per-account backup progress\n"
+            "/verify — completeness & verify-level summary\n"
+            "/scan — trigger full scan\n"
+            "/pause / /resume — pause/resume sync\n"
+            "/retry_failed — retry all failed tasks\n"
+            "/tasks — failed/waiting tasks\n"
+            "/scrub — run integrity scrub manually\n"
+            "/settings — view schedule settings (read-only)\n"
+            "/help — this help\n"
+            "🔒 Sign-in and credentials are WebUI-only; the bot never accepts tokens/passwords/codes."
+        ),
+        "ev_task_ok": "✅ Task #{id} → {state}",
+        "ev_task_fail": "❌ Task #{id} → {state}{detail}",
+        "ev_scan_done": "⟳ Scan #{id} finished: {state} / coverage {coverage}",
+        "ev_auth": "🔑 {msg}",
+        "ev_auth_default": "Re-authentication required (WebUI → iCloud sign-in)",
+        "ev_verify": "✓ Scrub finished: {summary}",
+        "tg_scan_head": "⟳ Scan in progress: run #{run}",
+        "tg_scan_expected": " · cloud count {n}",
+        "tg_scan_pages": "{n} pages scanned",
+        "tg_scan_observed": "{n} items found",
+        "tg_scan_problems": "{n} problems",
+        "tg_sync_start": "⇣ Sync started",
+        "tg_sync_pending": "{n} pending",
+        "tg_sync_progress": "⇣ Sync in progress · {n} done this run",
+        "tg_sync_failed": "{n} failed",
+        "tg_sync_retry": "{n} awaiting retry",
+        "tg_sync_downloading": "{n} downloading",
+        "tg_sync_done": "✅ Sync finished: {ok} succeeded · {fail} failed",
+        "tg_sync_auth": " · {n} need re-auth (resume after signing in)",
+        "stl_downloading": "Downloading",
+        "stl_waiting_retry": "Waiting for retry",
+        "stl_has_failures": "Failures present",
+        "stl_waiting_auth": "Waiting for auth",
+        "stl_coverage_unknown": "Coverage uncertain",
+        "stl_verified": "Verified backup",
+    },
+    "zh-Hant": {
+        "credential_refused": "🔒 基於安全考量，Bot 不處理任何憑證（token/密碼/驗證碼）。請經 WebUI 登入完成認證。",
+        "unknown_cmd": "未知命令：{cmd}\n發送 /help 查看可用命令。",
+        "cmd_failed": "命令執行失敗：{err}",
+        "account_name": "帳號 {aid}",
+        "libs_verified": "全部庫已驗證",
+        "accounts_verified": "全部帳號已驗證",
+        "st_title": "📊 iCloudPD X 狀態",
+        "conclusion": "結論：{label}{ok}",
+        "st_asset": "Asset 完整率：{rate}（分母 {n}）",
+        "st_resource": "Resource 完整率：{rate}（分母 {n}）",
+        "st_queue": "佇列：待處理 {p} · 重試 {r} · 失敗 {f}",
+        "st_sync": "同步：{state}",
+        "sync_paused": "已暫停",
+        "sync_running": "執行中",
+        "acc_title": "👥 逐帳號進度：",
+        "acc_line": "· {name}：{label}{ok}（Asset {a} / Resource {r}）",
+        "acc_line_short": "· {name}：{label}{ok}",
+        "acc_single": "ℹ️ 目前為單帳號部署。發送 /status 查看聚合狀態。",
+        "v_title": "🔬 完成度與校驗",
+        "v_rates": "Asset 完整率：{a} · Resource 完整率：{r}",
+        "v_coverage": "覆蓋判定：{v}",
+        "v_validation": "校驗判定：{v}",
+        "v_auth": "等待認證：{v}",
+        "v_min_level": "最低校驗等級：{level}",
+        "verdict_pass": "通過",
+        "verdict_fail": "未通過/未知",
+        "yes_reauth": "是（請經 WebUI 重新認證）",
+        "no_label": "否",
+        "sc_result": "🧪 完整性校驗結果：",
+        "sc_checked": "已檢查",
+        "sc_corrupt": "損壞",
+        "sc_missing": "磁碟缺失",
+        "sc_repair": "修復任務",
+        "set_title": "⚙️ 排程設定（唯讀，修改請經 WebUI）：",
+        "set_empty": "·（尚未自訂任何設定，全部為預設值）",
+        "set_download_workers": "下載並發",
+        "set_daily_scan": "每日自動掃描",
+        "set_confirm": "確認掃描間隔（分鐘）",
+        "set_scrub": "完整性校驗間隔（天）",
+        "set_min_verify": "最低校驗等級",
+        "scan_running": "⟳ 已有掃描進行中（並發掃描自動合併）。",
+        "scan_no_targets": "⟳ 掃描已啟動，但目前備份範圍內沒有可掃描的庫。",
+        "scan_started": "⟳ 全量掃描已啟動：run {ids}{suffix}。完成後會在此通知。",
+        "scan_multi": "（共 {n} 個庫）",
+        "paused": "⏸ 同步已暫停。發送 /resume 恢復。",
+        "resumed": "▶️ 同步已恢復。",
+        "retried": "↻ 已重新入列 {n} 個失敗任務。",
+        "tasks_none": "✅ 無失敗/等待任務。",
+        "tasks_title": "最近的問題任務：",
+        "tasks_footer": "（共 {n} 條，發送 /retry_failed 全部重試）",
+        "help": (
+            "iCloudPD X 遠端控制\n"
+            "/status — 備份狀態與完整率\n"
+            "/accounts — 逐帳號備份進度\n"
+            "/verify — 完成度與校驗等級摘要\n"
+            "/scan — 觸發全量掃描\n"
+            "/pause / /resume — 暫停/恢復同步\n"
+            "/retry_failed — 重試全部失敗任務\n"
+            "/tasks — 查看失敗/等待任務\n"
+            "/scrub — 手動觸發完整性校驗\n"
+            "/settings — 查看排程設定（唯讀）\n"
+            "/help — 本說明\n"
+            "🔒 登入與憑證僅經 WebUI，Bot 不接受任何 token/密碼/驗證碼。"
+        ),
+        "ev_task_ok": "✅ 任務 #{id} → {state}",
+        "ev_task_fail": "❌ 任務 #{id} → {state}{detail}",
+        "ev_scan_done": "⟳ 掃描 #{id} 完成：{state} / 覆蓋 {coverage}",
+        "ev_auth": "🔑 {msg}",
+        "ev_auth_default": "需要重新認證（WebUI → iCloud 登入）",
+        "ev_verify": "✓ 校驗完成：{summary}",
+        "tg_scan_head": "⟳ 掃描進行中：run #{run}",
+        "tg_scan_expected": " · 雲端計數 {n}",
+        "tg_scan_pages": "已掃 {n} 頁",
+        "tg_scan_observed": "發現 {n} 項",
+        "tg_scan_problems": "問題 {n} 條",
+        "tg_sync_start": "⇣ 同步開始",
+        "tg_sync_pending": "待處理 {n}",
+        "tg_sync_progress": "⇣ 同步進行中 · 本次成功 {n}",
+        "tg_sync_failed": "失敗 {n}",
+        "tg_sync_retry": "重試等待 {n}",
+        "tg_sync_downloading": "下載中 {n}",
+        "tg_sync_done": "✅ 同步完成：成功 {ok} · 失敗 {fail}",
+        "tg_sync_auth": " · 需認證 {n}（重新認證後可繼續）",
+        "stl_downloading": "下載中",
+        "stl_waiting_retry": "等待重試",
+        "stl_has_failures": "存在失敗",
+        "stl_waiting_auth": "等待認證",
+        "stl_coverage_unknown": "覆蓋不確定",
+        "stl_verified": "已驗證備份",
+    },
+    "ja": {
+        "credential_refused": "🔒 セキュリティのため、Botは認証情報（トークン/パスワード/コード）を扱いません。WebUIからログインしてください。",
+        "unknown_cmd": "不明なコマンド：{cmd}\n/help で利用可能なコマンドを確認できます。",
+        "cmd_failed": "コマンド実行失敗：{err}",
+        "account_name": "アカウント {aid}",
+        "libs_verified": "全ライブラリ検証済み",
+        "accounts_verified": "全アカウント検証済み",
+        "st_title": "📊 iCloudPD X 状態",
+        "conclusion": "結論：{label}{ok}",
+        "st_asset": "Asset 完全率：{rate}（分母 {n}）",
+        "st_resource": "Resource 完全率：{rate}（分母 {n}）",
+        "st_queue": "キュー：待機 {p} · 再試行 {r} · 失敗 {f}",
+        "st_sync": "同期：{state}",
+        "sync_paused": "一時停止中",
+        "sync_running": "実行中",
+        "acc_title": "👥 アカウント別進捗：",
+        "acc_line": "· {name}：{label}{ok}（Asset {a} / Resource {r}）",
+        "acc_line_short": "· {name}：{label}{ok}",
+        "acc_single": "ℹ️ 単一アカウント構成です。/status で集計状態を確認できます。",
+        "v_title": "🔬 完成度と検証",
+        "v_rates": "Asset 完全率：{a} · Resource 完全率：{r}",
+        "v_coverage": "カバレッジ判定：{v}",
+        "v_validation": "検証判定：{v}",
+        "v_auth": "認証待ち：{v}",
+        "v_min_level": "最低検証レベル：{level}",
+        "verdict_pass": "合格",
+        "verdict_fail": "不合格/不明",
+        "yes_reauth": "はい（WebUIで再認証してください）",
+        "no_label": "いいえ",
+        "sc_result": "🧪 整合性チェック結果：",
+        "sc_checked": "検査済み",
+        "sc_corrupt": "破損",
+        "sc_missing": "ディスク欠落",
+        "sc_repair": "修復タスク",
+        "set_title": "⚙️ スケジュール設定（読み取り専用、変更はWebUIから）：",
+        "set_empty": "·（設定は未カスタマイズ、すべて既定値）",
+        "set_download_workers": "ダウンロード並列数",
+        "set_daily_scan": "毎日自動スキャン",
+        "set_confirm": "確認スキャン間隔（分）",
+        "set_scrub": "整合性チェック間隔（日）",
+        "set_min_verify": "最低検証レベル",
+        "scan_running": "⟳ スキャンが既に実行中です（同時実行は自動マージ）。",
+        "scan_no_targets": "⟳ スキャンを開始しましたが、対象ライブラリがありません。",
+        "scan_started": "⟳ フルスキャン開始：run {ids}{suffix}。完了時にここへ通知します。",
+        "scan_multi": "（計 {n} ライブラリ）",
+        "paused": "⏸ 同期を一時停止しました。/resume で再開します。",
+        "resumed": "▶️ 同期を再開しました。",
+        "retried": "↻ 失敗タスク {n} 件を再キューしました。",
+        "tasks_none": "✅ 失敗/待ちタスクはありません。",
+        "tasks_title": "最近の問題タスク：",
+        "tasks_footer": "（計 {n} 件。/retry_failed で全件再試行）",
+        "help": (
+            "iCloudPD X リモート操作\n"
+            "/status — バックアップ状態と完全率\n"
+            "/accounts — アカウント別バックアップ進捗\n"
+            "/verify — 完成度と検証レベル概要\n"
+            "/scan — フルスキャンを実行\n"
+            "/pause / /resume — 同期の一時停止/再開\n"
+            "/retry_failed — 失敗タスクを再試行\n"
+            "/tasks — 失敗/待ちタスクを表示\n"
+            "/scrub — 整合性チェックを手動実行\n"
+            "/settings — スケジュール設定を表示（読み取り専用）\n"
+            "/help — このヘルプ\n"
+            "🔒 ログインと認証情報はWebUIのみ。Botはトークン/パスワード/コードを受け付けません。"
+        ),
+        "ev_task_ok": "✅ タスク #{id} → {state}",
+        "ev_task_fail": "❌ タスク #{id} → {state}{detail}",
+        "ev_scan_done": "⟳ スキャン #{id} 完了：{state} / カバレッジ {coverage}",
+        "ev_auth": "🔑 {msg}",
+        "ev_auth_default": "再認証が必要です（WebUI → iCloud ログイン）",
+        "ev_verify": "✓ 検証完了：{summary}",
+        "tg_scan_head": "⟳ スキャン中：run #{run}",
+        "tg_scan_expected": " · クラウド件数 {n}",
+        "tg_scan_pages": "{n} ページ走査",
+        "tg_scan_observed": "{n} 件検出",
+        "tg_scan_problems": "問題 {n} 件",
+        "tg_sync_start": "⇣ 同期開始",
+        "tg_sync_pending": "待機 {n}",
+        "tg_sync_progress": "⇣ 同期中 · 今回成功 {n}",
+        "tg_sync_failed": "失敗 {n}",
+        "tg_sync_retry": "再試行待ち {n}",
+        "tg_sync_downloading": "ダウンロード中 {n}",
+        "tg_sync_done": "✅ 同期完了：成功 {ok} · 失敗 {fail}",
+        "tg_sync_auth": " · 要認証 {n}（再認証後に継続可）",
+        "stl_downloading": "ダウンロード中",
+        "stl_waiting_retry": "再試行待ち",
+        "stl_has_failures": "失敗あり",
+        "stl_waiting_auth": "認証待ち",
+        "stl_coverage_unknown": "カバレッジ不明",
+        "stl_verified": "検証済みバックアップ",
+    },
+    "ko": {
+        "credential_refused": "🔒 보안상 Bot은 자격 증명(토큰/비밀번호/코드)을 처리하지 않습니다. WebUI에서 로그인해 주세요.",
+        "unknown_cmd": "알 수 없는 명령: {cmd}\n/help 를 보내면 사용 가능한 명령을 볼 수 있습니다.",
+        "cmd_failed": "명령 실행 실패: {err}",
+        "account_name": "계정 {aid}",
+        "libs_verified": "모든 라이브러리 검증됨",
+        "accounts_verified": "모든 계정 검증됨",
+        "st_title": "📊 iCloudPD X 상태",
+        "conclusion": "결론: {label}{ok}",
+        "st_asset": "Asset 완전도: {rate} (분모 {n})",
+        "st_resource": "Resource 완전도: {rate} (분모 {n})",
+        "st_queue": "대기열: 대기 {p} · 재시도 {r} · 실패 {f}",
+        "st_sync": "동기화: {state}",
+        "sync_paused": "일시중지",
+        "sync_running": "실행 중",
+        "acc_title": "👥 계정별 진행 상황:",
+        "acc_line": "· {name}: {label}{ok} (Asset {a} / Resource {r})",
+        "acc_line_short": "· {name}: {label}{ok}",
+        "acc_single": "ℹ️ 단일 계정 배포입니다. /status 로 집계 상태를 확인하세요.",
+        "v_title": "🔬 완성도 및 검증",
+        "v_rates": "Asset 완전도: {a} · Resource 완전도: {r}",
+        "v_coverage": "커버리지 판정: {v}",
+        "v_validation": "검증 판정: {v}",
+        "v_auth": "인증 대기: {v}",
+        "v_min_level": "최소 검증 수준: {level}",
+        "verdict_pass": "통과",
+        "verdict_fail": "미통과/알 수 없음",
+        "yes_reauth": "예(WebUI에서 다시 인증해 주세요)",
+        "no_label": "아니요",
+        "sc_result": "🧪 무결성 검사 결과:",
+        "sc_checked": "검사됨",
+        "sc_corrupt": "손상",
+        "sc_missing": "디스크 누락",
+        "sc_repair": "복구 작업",
+        "set_title": "⚙️ 스케줄 설정(읽기 전용, 변경은 WebUI에서):",
+        "set_empty": "·(아직 사용자 지정 설정 없음, 모두 기본값)",
+        "set_download_workers": "다운로드 동시 수",
+        "set_daily_scan": "매일 자동 스캔",
+        "set_confirm": "확인 스캔 간격(분)",
+        "set_scrub": "무결성 검사 간격(일)",
+        "set_min_verify": "최소 검증 수준",
+        "scan_running": "⟳ 이미 스캔이 진행 중입니다(동시 스캔은 자동 병합).",
+        "scan_no_targets": "⟳ 스캔이 시작되었으나 현재 백업 범위에 대상 라이브러리가 없습니다.",
+        "scan_started": "⟳ 전체 스캔 시작: run {ids}{suffix}. 완료 시 여기로 알려드립니다.",
+        "scan_multi": " (총 {n}개 라이브러리)",
+        "paused": "⏸ 동기화가 일시중지되었습니다. /resume 으로 재개하세요.",
+        "resumed": "▶️ 동기화가 재개되었습니다.",
+        "retried": "↻ 실패한 작업 {n}개를 다시 대기열에 넣었습니다.",
+        "tasks_none": "✅ 실패/대기 작업이 없습니다.",
+        "tasks_title": "최근 문제 작업:",
+        "tasks_footer": " (총 {n}건, /retry_failed 로 전체 재시도)",
+        "help": (
+            "iCloudPD X 원격 제어\n"
+            "/status — 백업 상태 및 완전도\n"
+            "/accounts — 계정별 백업 진행 상황\n"
+            "/verify — 완성도·검증 수준 요약\n"
+            "/scan — 전체 스캔 실행\n"
+            "/pause / /resume — 동기화 일시중지/재개\n"
+            "/retry_failed — 실패한 작업 모두 재시도\n"
+            "/tasks — 실패/대기 작업 보기\n"
+            "/scrub — 무결성 검사 수동 실행\n"
+            "/settings — 스케줄 설정 보기(읽기 전용)\n"
+            "/help — 이 도움말\n"
+            "🔒 로그인과 자격 증명은 WebUI 전용입니다. Bot은 토큰/비밀번호/코드를 받지 않습니다."
+        ),
+        "ev_task_ok": "✅ 작업 #{id} → {state}",
+        "ev_task_fail": "❌ 작업 #{id} → {state}{detail}",
+        "ev_scan_done": "⟳ 스캔 #{id} 완료: {state} / 커버리지 {coverage}",
+        "ev_auth": "🔑 {msg}",
+        "ev_auth_default": "재인증이 필요합니다(WebUI → iCloud 로그인)",
+        "ev_verify": "✓ 검사 완료: {summary}",
+        "tg_scan_head": "⟳ 스캔 진행 중: run #{run}",
+        "tg_scan_expected": " · 클라우드 개수 {n}",
+        "tg_scan_pages": "{n}페이지 스캔함",
+        "tg_scan_observed": "{n}개 발견",
+        "tg_scan_problems": "문제 {n}건",
+        "tg_sync_start": "⇣ 동기화 시작",
+        "tg_sync_pending": "대기 {n}",
+        "tg_sync_progress": "⇣ 동기화 중 · 이번 성공 {n}",
+        "tg_sync_failed": "실패 {n}",
+        "tg_sync_retry": "재시도 대기 {n}",
+        "tg_sync_downloading": "다운로드 중 {n}",
+        "tg_sync_done": "✅ 동기화 완료: 성공 {ok} · 실패 {fail}",
+        "tg_sync_auth": " · 인증 필요 {n}(재인증 후 계속 가능)",
+        "stl_downloading": "다운로드 중",
+        "stl_waiting_retry": "재시도 대기",
+        "stl_has_failures": "실패 있음",
+        "stl_waiting_auth": "인증 대기",
+        "stl_coverage_unknown": "커버리지 불확실",
+        "stl_verified": "검증된 백업",
+    },
+}
+
+
+def tg_text(language: str, key: str, **params: Any) -> str:
+    """按语言取文案模板并填充参数；未收录语言/键回退 zh-Hans。"""
+    table = _TG_STRINGS.get(language) or _TG_STRINGS["zh-Hans"]
+    template = table.get(key) or _TG_STRINGS["zh-Hans"][key]
+    return template.format(**params) if params else template
+
+
+_STATE_LABEL_KEYS = {
+    "下载中": "stl_downloading",
+    "等待重试": "stl_waiting_retry",
+    "存在失败": "stl_has_failures",
+    "等待认证": "stl_waiting_auth",
+    "覆盖不确定": "stl_coverage_unknown",
+}
+
+
+def localize_state_label(label: str, language: str) -> str:
+    """完成判定的 state_label（后端域层中文枚举）→ 目标语种；未知值原样返回。
+
+    「已验证备份（范围…；时间点…）」带内嵌详情，只本地化前缀，详情原样保留。
+    """
+    if label.startswith("已验证备份"):
+        return tg_text(language, "stl_verified") + label[len("已验证备份"):]
+    key = _STATE_LABEL_KEYS.get(label)
+    return tg_text(language, key) if key else label
+
+
+def resolve_ui_language(container: Any) -> str:
+    """读 ui_language 设置（WebUI 语种，PATCH /api/v1/settings 落库）。"""
+    try:
+        from backend.app.persistence.models import Setting
+
+        with container.session_factory() as session:
+            row = session.get(Setting, "ui_language")
+        value = json.loads(row.value) if row is not None else None
+    except Exception:  # noqa: BLE001 —— 设置读取失败回退默认语言
+        return "zh-Hans"
+    return value if isinstance(value, str) and value in BOT_COMMANDS_I18N else "zh-Hans"
+
 # 疑似凭证形态（从宽触发）：bot token（数字:字母混排长串）/ Apple ID（含 @ 与 .）/
 # 长混排 token 串 / 提及 password/密码 的提交内容
 _CREDENTIAL_PATTERNS = [
@@ -74,6 +639,12 @@ _CREDENTIAL_PATTERNS = [
     re.compile(r"\b[A-Za-z0-9+/_-]{24,}\b"),  # 其他长混排密钥串
 ]
 _CREDENTIAL_KEYWORDS = re.compile(r"(?i)password|passwd|密码|口令")
+
+# 过程信息流式编辑节流（秒）：间隔内的进度更新直接丢弃（Telegram 无原生流式
+# 消息，「流式」= 同一条消息反复 editMessageText，须自节流避免限频）
+PROCESS_EDIT_INTERVAL_S = 5.0
+# 计为「同步进行中」的任务状态：计数归零 → 队列清空 → 推送完成汇总
+_ACTIVE_TASK_STATES = {"PENDING", "DOWNLOADING", "VERIFYING", "RETRY_WAIT"}
 
 
 def _looks_like_credential(text: str) -> bool:
@@ -158,10 +729,25 @@ class HttpTransport:
         )
         return resp.json()
 
-    def send_message(self, chat_id: int, text: str) -> bool:
+    def send_message(self, chat_id: int, text: str) -> int | None:
+        """发送消息；成功返回 message_id（流式编辑需要），失败返回 None。"""
         resp = self._session.post(
             f"{self._api}/sendMessage",
             json={"chat_id": chat_id, "text": text},
+            timeout=15,
+        )
+        if not resp.ok:
+            return None
+        try:
+            return int(resp.json()["result"]["message_id"])
+        except (ValueError, KeyError, TypeError):
+            return None
+
+    def edit_message_text(self, chat_id: int, message_id: int, text: str) -> bool:
+        """流式过程消息：原位编辑（消息被删除等失败由调用方降级重发）。"""
+        resp = self._session.post(
+            f"{self._api}/editMessageText",
+            json={"chat_id": chat_id, "message_id": message_id, "text": text},
             timeout=15,
         )
         return resp.ok
@@ -178,12 +764,13 @@ class HttpTransport:
 class Transport(Protocol):
     """TelegramChannel 依赖的网络接口（结构化类型，fake 无需继承）。
 
-    set_my_commands 可缺省（getattr 探测）：缺省时跳过菜单注册。
+    set_my_commands / edit_message_text 可缺省（getattr 探测）：
+    缺省时分别跳过菜单注册 / 过程流式编辑（退化为逐条发送）。
     """
 
     def get_updates(self, offset: int, timeout: int) -> dict: ...
 
-    def send_message(self, chat_id: int, text: str) -> bool: ...
+    def send_message(self, chat_id: int, text: str) -> int | None: ...
 
 
 class PendingChatRegistry:
@@ -349,6 +936,15 @@ class TelegramChannel(InteractiveChannel):
         )
         self.last_poll_error: dict[str, str] | None = None  # {"type", "at"}
         self.last_inbound_at: str | None = None
+        # ---------- 过程信息流式推送（扫描/同步） ----------
+        # Telegram 无原生流式消息：与各家 LLM bot 一致，用同一条消息反复
+        # editMessageText 实现「流式」；编辑间隔节流（PROCESS_EDIT_INTERVAL_S），
+        # 避免触发 Bot API 限频（~30 msg/min/chat 量级）。
+        self._streams: dict[str, list[tuple[int, int]]] = {}  # 流名 → [(chat_id, message_id)]
+        self._last_process_push = 0.0
+        # 同步进度统计基线（plan 事件时快照 counts，完成汇总按本次增量）
+        self._sync_active = False
+        self._sync_start_counts: dict[str, int] | None = None
 
     # ---------- 渠道生命周期（design D4）----------
 
@@ -417,11 +1013,213 @@ class TelegramChannel(InteractiveChannel):
     # ---------- 事件推送（格式化 + 发送到允许聊天）----------
 
     def on_event(self, event: dict[str, Any]) -> None:
+        etype = event.get("type")
+        if etype == "scan_progress":
+            self._on_scan_progress(event)
+            return
+        if etype == "plan":
+            self._on_sync_start(event)
+            return
+        if etype == "task":
+            self._on_task(event)
+            return
+        # scan 终态 / auth / verify：逐条即时推送（原行为）
         text = self.format_event(event)
         if text is None:
             return
         for chat in self.allowed:
             self._send(chat, text)
+
+    # ---------- 过程信息流式推送（同一条消息反复编辑，不连环发新消息）----------
+
+    def format_event(self, event: dict[str, Any]) -> str | None:
+        """事件推送文案本地化（跟随 ui_language）；未识别类型回退共享默认。"""
+        etype = event.get("type")
+        lang = self._lang()
+        if etype == "task":
+            state = event.get("state", "")
+            key = {"VERIFIED": "ev_task_ok", "FAILED": "ev_task_fail", "AUTH_REQUIRED": "ev_task_fail"}.get(state)
+            if key is None:
+                return None
+            detail = (
+                f" · {event.get('error_code')}" if state != "VERIFIED" and event.get("error_code") else ""
+            )
+            return self._t(key, id=event.get("task_id"), state=state, detail=detail)
+        if etype == "scan":
+            return self._t(
+                "ev_scan_done",
+                id=event.get("scan_run_id"),
+                state=event.get("state"),
+                coverage=event.get("coverage"),
+            )
+        if etype == "auth":
+            return self._t("ev_auth", msg=event.get("message") or self._t("ev_auth_default"))
+        if etype == "verify":
+            return self._t("ev_verify", summary=event.get("summary", ""))
+        return super().format_event(event)
+
+    def _now(self) -> float:
+        return float(self._clock())
+
+    def _lang(self) -> str:
+        """当前 UI 语种（每次现读：sqlite 主键查询开销极低，且语言切换即时生效）。"""
+        return resolve_ui_language(self.container)
+
+    def _t(self, key: str, **params: Any) -> str:
+        return tg_text(self._lang(), key, **params)
+
+    def _stream_send(self, stream: str, text: str) -> None:
+        """流式过程消息：流已存在则编辑原消息，否则新建一条并记录 message_id。"""
+        targets = self._streams.get(stream)
+        if targets:
+            remaining: list[tuple[int, int]] = []
+            for chat, mid in targets:
+                if self._edit(chat, mid, text):
+                    remaining.append((chat, mid))
+                else:
+                    # 原消息可能已被删除：降级重发，保持流可用
+                    new_mid = self._send(chat, text)
+                    if new_mid is not None:
+                        remaining.append((chat, new_mid))
+            self._streams[stream] = remaining
+            if remaining:
+                return
+            # 全部编辑+重发失败 → 落到下面按新建处理
+        mids = []
+        for chat in self.allowed:
+            mid = self._send(chat, text)
+            if mid is not None:
+                mids.append((chat, mid))
+        self._streams[stream] = mids
+
+    def _stream_finish(self, stream: str, final_text: str | None) -> None:
+        """结束流：有终稿则原位编辑为终稿（结果即最后一条流消息），并清除记录。"""
+        targets = self._streams.pop(stream, None)
+        if final_text and targets:
+            for chat, mid in targets:
+                self._edit(chat, mid, final_text)
+
+    def _on_scan_progress(self, event: dict[str, Any]) -> None:
+        phase = event.get("phase")
+        if phase == "started":
+            # 新扫描开始：弃用旧流，立即新建一条流式消息
+            self._streams.pop("scan", None)
+            self._last_process_push = self._now()
+            self._stream_send("scan", self._scan_progress_text(event))
+            return
+        if phase == "done":
+            # 结果由 scan 终态事件单独推送；此处只关流，不追加终态编辑（避免重复）
+            self._streams.pop("scan", None)
+            return
+        # scanning / validating：节流编辑同一条消息
+        if self._now() - self._last_process_push < PROCESS_EDIT_INTERVAL_S:
+            return
+        self._last_process_push = self._now()
+        self._stream_send("scan", self._scan_progress_text(event))
+
+    def _scan_progress_text(self, event: dict[str, Any]) -> str:
+        run = event.get("scan_run_id")
+        lib = event.get("library") or ""
+        head = self._t("tg_scan_head", run=run) + (f" · {lib}" if lib else "")
+        if event.get("phase") == "started":
+            expected = event.get("expected_total")
+            return head + (self._t("tg_scan_expected", n=expected) if expected else "")
+        parts = []
+        if event.get("pages_done") is not None:
+            parts.append(self._t("tg_scan_pages", n=event["pages_done"]))
+        if event.get("observed_unique") is not None:
+            parts.append(self._t("tg_scan_observed", n=event["observed_unique"]))
+        problems = event.get("problem_count") or 0
+        if problems:
+            parts.append(self._t("tg_scan_problems", n=problems))
+        return head + (" · " + " · ".join(parts) if parts else "")
+
+    def _on_sync_start(self, event: dict[str, Any]) -> None:
+        """同步开始（start_sync 显式触发；扫描绝不自动带起同步）。"""
+        try:
+            counts = dict(self.container.queue.counts_by_state())
+        except Exception:  # noqa: BLE001 —— 统计失败不阻断推送
+            counts = {}
+        self._sync_active = True
+        self._sync_start_counts = counts
+        pending = sum(v for k, v in counts.items() if k in _ACTIVE_TASK_STATES)
+        lib = event.get("library") or ""
+        self._streams.pop("sync", None)
+        self._last_process_push = self._now()
+        text = self._t("tg_sync_start") + (f" · {lib}" if lib else "") + (
+            f" · {self._t('tg_sync_pending', n=pending)}" if pending else ""
+        )
+        self._stream_send("sync", text)
+
+    def _on_task(self, event: dict[str, Any]) -> None:
+        state = event.get("state", "")
+        # 失败/需认证逐条即时可见（可行动）；成功不逐条推送——过程聚合进流式摘要
+        if state in ("FAILED", "AUTH_REQUIRED"):
+            text = self.format_event(event)
+            if text:
+                for chat in self.allowed:
+                    self._send(chat, text)
+        self._on_sync_progress()
+
+    def _on_sync_progress(self) -> None:
+        """同步过程/结果：节流编辑流式摘要；队列清空后原位收尾为完成汇总。
+
+        统计口径：完成/失败按 plan 事件时的计数基线取本次增量（counts 是
+        历史累计，直接展示会虚高）。统计失败只告警，不影响逐条推送。
+        """
+        try:
+            counts = dict(self.container.queue.counts_by_state())
+        except Exception:  # noqa: BLE001
+            logger.warning("telegram sync summary counts unavailable")
+            return
+        if not self._sync_active:
+            # 无显式开始信号（如手动重试单条）：以当前计数为基线，诚实统计
+            self._sync_active = True
+            self._sync_start_counts = counts
+        base = self._sync_start_counts or {}
+
+        def delta(key: str) -> int:
+            return max(0, counts.get(key, 0) - base.get(key, 0))
+
+        active = sum(v for k, v in counts.items() if k in _ACTIVE_TASK_STATES)
+        if active == 0:
+            auth = delta("AUTH_REQUIRED")
+            ok = delta("VERIFIED")
+            fail = delta("FAILED")
+            self._sync_active = False
+            self._sync_start_counts = None
+            final = self._t("tg_sync_done", ok=ok, fail=fail)
+            if auth:
+                final += self._t("tg_sync_auth", n=auth)
+            self._stream_finish("sync", final)
+            return
+        if self._now() - self._last_process_push < PROCESS_EDIT_INTERVAL_S:
+            return
+        self._last_process_push = self._now()
+        parts = [self._t("tg_sync_progress", n=delta("VERIFIED"))]
+        failed = delta("FAILED")
+        if failed:
+            parts.append(self._t("tg_sync_failed", n=failed))
+        parts.append(self._t("tg_sync_pending", n=counts.get("PENDING", 0)))
+        retry = counts.get("RETRY_WAIT", 0)
+        if retry:
+            parts.append(self._t("tg_sync_retry", n=retry))
+        downloading = counts.get("DOWNLOADING", 0) + counts.get("VERIFYING", 0)
+        if downloading:
+            parts.append(self._t("tg_sync_downloading", n=downloading))
+        self._stream_send("sync", " · ".join(parts))
+
+    # ---------- 流式底层：编辑失败降级重发 ----------
+
+    def _edit(self, chat_id: int, message_id: int, text: str) -> bool:
+        edit = getattr(self._transport, "edit_message_text", None)
+        if edit is None:
+            return False  # transport 不支持编辑（旧 stub）→ 调用方降级重发
+        try:
+            return bool(edit(chat_id, message_id, text))
+        except Exception as exc:  # noqa: BLE001 —— 只记异常类型（消息可能含 /bot<token>/）
+            logger.warning("telegram editMessageText failed: %s", type(exc).__name__)
+            return False
 
     # ---------- 命令轮询 ----------
 
@@ -445,12 +1243,16 @@ class TelegramChannel(InteractiveChannel):
         logger.warning("telegram poll error #%d: %s", self._offset, type(exc).__name__)
 
     def _register_commands(self) -> None:
-        """启动时注册命令菜单（2.9）：失败仅警告，绝不阻断轮询启动。"""
+        """启动时注册命令菜单（2.9）：说明文字跟随 WebUI 语种；失败仅警告。"""
+        self.register_commands()
+
+    def register_commands(self) -> None:
+        """按当前 ui_language（重）注册命令菜单；WebUI 语种变更后可再次调用。"""
         register = getattr(self._transport, "set_my_commands", None)
         if register is None:  # fake/旧 transport 无此方法 → 跳过
             return
         try:
-            if not register(BOT_COMMANDS):
+            if not register(bot_commands_for(resolve_ui_language(self.container))):
                 logger.warning("telegram setMyCommands rejected by telegram api")
         except Exception as exc:  # noqa: BLE001 —— 只记类型名（D6）
             logger.warning("telegram setMyCommands failed: %s", type(exc).__name__)
@@ -499,7 +1301,7 @@ class TelegramChannel(InteractiveChannel):
             if _looks_like_credential(text):
                 # 不回显、不落原文日志（只记 chat_id + 形态判定）
                 logger.warning("telegram credential-like message from chat %s ignored", chat_id)
-                return "🔒 出于安全考虑，Bot 不处理任何凭证（token/密码/验证码）。请经 WebUI 登录完成认证。"
+                return self._t("credential_refused")
             text = text.strip()
         command = text.split("@")[0].split()[0].lower() if text else ""
         handlers = {
@@ -518,12 +1320,12 @@ class TelegramChannel(InteractiveChannel):
         }
         handler = handlers.get(command)
         if handler is None:
-            return f"未知命令：{command}\n发送 /help 查看可用命令。"
+            return self._t("unknown_cmd", cmd=command)
         try:
             return handler()
         except Exception as exc:  # noqa: BLE001 —— 命令错误只回异常类型，不泄漏堆栈/消息体
             logger.warning("telegram command %s failed: %s", command, type(exc).__name__)
-            return f"命令执行失败：{type(exc).__name__}"
+            return self._t("cmd_failed", err=type(exc).__name__)
 
     # ---------- 多账号评估聚合（与 WebUI 同语义：逐库评估 AND 合并）----------
 
@@ -558,10 +1360,10 @@ class TelegramChannel(InteractiveChannel):
                 if level and (min_verify_level is None or level < min_verify_level):
                     min_verify_level = level
             summaries = [e.summary() for e in evals]
-            name = getattr(runtime, "display_name", None) or f"账号 {aid}"
-            per_account.append((name, _merge_summaries(summaries, "全部库已验证")))
+            name = getattr(runtime, "display_name", None) or self._t("account_name", aid=aid)
+            per_account.append((name, _merge_summaries(summaries, self._t("libs_verified"))))
             all_summaries.extend(summaries)
-        return _merge_summaries(all_summaries, "全部账号已验证"), per_account, min_verify_level
+        return _merge_summaries(all_summaries, self._t("accounts_verified")), per_account, min_verify_level
 
     # ---------- 各命令（语义与 REST API 一致）----------
 
@@ -580,30 +1382,48 @@ class TelegramChannel(InteractiveChannel):
             per_account = []
         metrics = collect_metrics(self.container)
         lines = [
-            "📊 iCloudPD X 状态",
-            f"结论：{c['state_label']}" + (" ✅" if c["complete"] else ""),
-            f"Asset 完整率：{_fmt_rate(c['asset_rate'])}（分母 {c['denominators']['assets']}）",
-            f"Resource 完整率：{_fmt_rate(c['resource_rate'])}（分母 {c['denominators']['resources']}）",
-            f"队列：待处理 {metrics['queue_depth']['pending']} · 重试 {metrics['queue_depth']['retry_wait']}"
-            f" · 失败 {metrics['queue_depth']['failed']}",
-            f"同步：{'已暂停' if metrics['sync_paused'] else '运行中'}",
+            self._t("st_title"),
+            self._t("conclusion", label=localize_state_label(c["state_label"], self._lang()),
+                    ok=" ✅" if c["complete"] else ""),
+            self._t("st_asset", rate=_fmt_rate(c["asset_rate"]), n=c["denominators"]["assets"]),
+            self._t("st_resource", rate=_fmt_rate(c["resource_rate"]), n=c["denominators"]["resources"]),
+            self._t(
+                "st_queue",
+                p=metrics["queue_depth"]["pending"],
+                r=metrics["queue_depth"]["retry_wait"],
+                f=metrics["queue_depth"]["failed"],
+            ),
+            self._t(
+                "st_sync",
+                state=self._t("sync_paused" if metrics["sync_paused"] else "sync_running"),
+            ),
         ]
         # 多账号概要（与 WebUI 同语义）
         for name, s in per_account:
-            lines.append(f"· {name}：{s['state_label']}" + (" ✅" if s["complete"] else ""))
+            lines.append(
+                self._t("acc_line_short", name=name,
+                        label=localize_state_label(s["state_label"], self._lang()),
+                        ok=" ✅" if s["complete"] else "")
+            )
         return redact_text("\n".join(lines))
 
     def _cmd_accounts(self) -> str:
         """逐账号进度（2.10）：多账号语义与 WebUI 一致；无多账号装配时诚实说明。"""
         collected = self._collect_evaluations()
         if collected is None:
-            return "ℹ️ 当前为单账号部署。发送 /status 查看聚合状态。"
+            return self._t("acc_single")
         _aggregate, per_account, _level = collected
-        lines = ["👥 逐账号进度："]
+        lines = [self._t("acc_title")]
         for name, s in per_account:
             lines.append(
-                f"· {name}：{s['state_label']}" + (" ✅" if s["complete"] else "")
-                + f"（Asset {_fmt_rate(s['asset_rate'])} / Resource {_fmt_rate(s['resource_rate'])}）"
+                self._t(
+                    "acc_line",
+                    name=name,
+                    label=localize_state_label(s["state_label"], self._lang()),
+                    ok=" ✅" if s["complete"] else "",
+                    a=_fmt_rate(s["asset_rate"]),
+                    r=_fmt_rate(s["resource_rate"]),
+                )
             )
         return redact_text("\n".join(lines))
 
@@ -620,17 +1440,31 @@ class TelegramChannel(InteractiveChannel):
             per_account, level = [], None
         factors = c.get("factors") or {}
         lines = [
-            "🔬 完成度与校验",
-            f"结论：{c['state_label']}" + (" ✅" if c["complete"] else ""),
-            f"Asset 完整率：{_fmt_rate(c['asset_rate'])} · Resource 完整率：{_fmt_rate(c['resource_rate'])}",
-            f"覆盖判定：{'通过' if factors.get('coverage_ok') else '未通过/未知'}",
-            f"校验判定：{'通过' if factors.get('validation_passed') else '未通过/未知'}",
-            f"等待认证：{'是（请经 WebUI 重新认证）' if factors.get('waiting_auth') else '否'}",
+            self._t("v_title"),
+            self._t("conclusion", label=localize_state_label(c["state_label"], self._lang()),
+                    ok=" ✅" if c["complete"] else ""),
+            self._t("v_rates", a=_fmt_rate(c["asset_rate"]), r=_fmt_rate(c["resource_rate"])),
+            self._t(
+                "v_coverage",
+                v=self._t("verdict_pass" if factors.get("coverage_ok") else "verdict_fail"),
+            ),
+            self._t(
+                "v_validation",
+                v=self._t("verdict_pass" if factors.get("validation_passed") else "verdict_fail"),
+            ),
+            self._t(
+                "v_auth",
+                v=self._t("yes_reauth" if factors.get("waiting_auth") else "no_label"),
+            ),
         ]
         if level:
-            lines.append(f"最低校验等级：{level}")
+            lines.append(self._t("v_min_level", level=level))
         for name, s in per_account:
-            lines.append(f"· {name}：{s['state_label']}" + (" ✅" if s["complete"] else ""))
+            lines.append(
+                self._t("acc_line_short", name=name,
+                        label=localize_state_label(s["state_label"], self._lang()),
+                        ok=" ✅" if s["complete"] else "")
+            )
         return redact_text("\n".join(lines))
 
     def _cmd_scrub(self) -> str:
@@ -639,14 +1473,14 @@ class TelegramChannel(InteractiveChannel):
         checked = result.get("checked") if isinstance(result, dict) else None
         if isinstance(result, dict):
             lines = [
-                "🧪 完整性校验结果：",
-                f"· 已检查：{checked}",
-                f"· 损坏：{result.get('corrupt')}",
-                f"· 磁盘缺失：{result.get('missing')}",
-                f"· 修复任务：{result.get('repair_tasks')}",
+                self._t("sc_result"),
+                f"· {self._t('sc_checked')}：{checked}",
+                f"· {self._t('sc_corrupt')}：{result.get('corrupt')}",
+                f"· {self._t('sc_missing')}：{result.get('missing')}",
+                f"· {self._t('sc_repair')}：{result.get('repair_tasks')}",
             ]
             return redact_text("\n".join(lines))
-        return redact_text(f"🧪 完整性校验结果：{result}")
+        return redact_text(self._t("sc_result") + f" {result}")
 
     def _cmd_settings(self) -> str:
         """调度设置只读视图（2.10）：与 WebUI settings 白名单同键集。"""
@@ -665,43 +1499,43 @@ class TelegramChannel(InteractiveChannel):
             except (TypeError, ValueError):
                 parsed[r.key] = r.value
         labels = {
-            "download_workers": "下载并发",
-            "daily_scan_enabled": "每日自动扫描",
-            "confirmation_scan_interval_minutes": "确认扫描间隔（分钟）",
-            "scrub_interval_days": "完整性校验间隔（天）",
-            "min_verify_level": "最低校验等级",
+            "download_workers": "set_download_workers",
+            "daily_scan_enabled": "set_daily_scan",
+            "confirmation_scan_interval_minutes": "set_confirm",
+            "scrub_interval_days": "set_scrub",
+            "min_verify_level": "set_min_verify",
         }
-        lines = ["⚙️ 调度设置（只读，修改请经 WebUI）："]
-        for key, label in labels.items():
+        lines = [self._t("set_title")]
+        for key, label_key in labels.items():
             if key in parsed:
-                lines.append(f"· {label}：{parsed[key]}")
+                lines.append(f"· {self._t(label_key)}：{parsed[key]}")
         if len(lines) == 1:
-            lines.append("·（尚未自定义任何设置，全部为默认值）")
+            lines.append(self._t("set_empty"))
         return redact_text("\n".join(lines))
 
     def _cmd_scan(self) -> str:
         # start_scan 现返回 {account:library: run_id}（多账号语义）；适配 dict 契约
         results = self.container.start_scan()
         if results is None:
-            return "⟳ 已有扫描进行中（并发扫描自动合并）。"
+            return self._t("scan_running")
         run_ids = sorted(set(results.values()))
         if not run_ids:
-            return "⟳ 扫描已启动，但当前备份范围内没有可扫描的库。"
+            return self._t("scan_no_targets")
         ids = " ".join(f"#{rid}" for rid in run_ids)
-        suffix = "" if len(run_ids) == 1 else f"（共 {len(run_ids)} 个库）"
-        return f"⟳ 全量扫描已启动：run {ids}{suffix}。完成后会在此通知。"
+        suffix = "" if len(run_ids) == 1 else self._t("scan_multi", n=len(run_ids))
+        return self._t("scan_started", ids=ids, suffix=suffix)
 
     def _cmd_pause(self) -> str:
         self.container.sync_control.set_paused(True)
-        return "⏸ 同步已暂停。发送 /resume 恢复。"
+        return self._t("paused")
 
     def _cmd_resume(self) -> str:
         self.container.sync_control.set_paused(False)
-        return "▶️ 同步已恢复。"
+        return self._t("resumed")
 
     def _cmd_retry_failed(self) -> str:
         count = self.container.queue.retry_all_failed()
-        return f"↻ 已重新入队 {count} 个失败任务。"
+        return self._t("retried", n=count)
 
     def _cmd_tasks(self) -> str:
         with self.container.session_factory() as session:
@@ -716,38 +1550,30 @@ class TelegramChannel(InteractiveChannel):
                 .limit(10)
             ).all()
         if not rows:
-            return "✅ 无失败/等待任务。"
-        lines = ["最近的问题任务："]
+            return self._t("tasks_none")
+        lines = [self._t("tasks_title")]
         for t in rows:
             lines.append(f"  #{t.id} {t.state} · {t.last_error_code or '—'}")
-        lines.append(f"（共 {len(rows)} 条，发送 /retry_failed 全部重试）")
+        lines.append(self._t("tasks_footer", n=len(rows)))
         return "\n".join(lines)
 
     def _cmd_help(self) -> str:
-        return (
-            "iCloudPD X 远程控制\n"
-            "/status — 备份状态与完整率\n"
-            "/accounts — 逐账号备份进度\n"
-            "/verify — 完成度与校验等级摘要\n"
-            "/scan — 触发全量扫描\n"
-            "/pause / /resume — 暂停/恢复同步\n"
-            "/retry_failed — 重试全部失败任务\n"
-            "/tasks — 查看失败/等待任务\n"
-            "/scrub — 手动触发完整性校验\n"
-            "/settings — 查看调度设置（只读）\n"
-            "/help — 本帮助\n"
-            "🔒 登录与凭证仅经 WebUI，Bot 不接受任何 token/密码/验证码。"
-        )
+        return self._t("help")
 
     # ---------- 发送 ----------
 
-    def _send(self, chat_id: int, text: str) -> bool:
+    def _send(self, chat_id: int, text: str) -> int | None:
+        """发送消息；成功返回 message_id（流式编辑需要），失败返回 None。
+
+        兼容旧 stub（返回 bool）：仅接受 int 的 message_id。
+        """
         try:
-            return bool(self._transport.send_message(chat_id, text))
+            result = self._transport.send_message(chat_id, text)
         except Exception as exc:  # noqa: BLE001 —— 只记异常类型（D6）：requests 异常消息含 /bot<token>/
             logger.warning("telegram sendMessage failed: %s", type(exc).__name__)
-            return False
+            return None
+        return result if isinstance(result, int) else None
 
     def send_test_message(self, chat_id: int, text: str) -> bool:
         """测试消息入口（POST /telegram/test）：返回明确成功/失败。"""
-        return self._send(chat_id, text)
+        return self._send(chat_id, text) is not None

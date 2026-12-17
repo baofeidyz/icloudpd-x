@@ -1,6 +1,6 @@
 """统一事件通道（线程安全）：SSE 与 Telegram Bot 共享同一事件源。
 
-事件类型：task / scan / auth / verify。
+事件类型：task / scan / scan_progress / plan / auth / verify / telegram。
 发布方：TaskQueue（任务终态）、ServiceContainer（扫描）、Adapter 认证编排。
 订阅方：SSE 端点（async 桥接）、TelegramBot 转发线程。
 

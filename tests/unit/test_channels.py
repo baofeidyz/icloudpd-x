@@ -33,7 +33,10 @@ def container():
 def bot(container):
     b = TelegramChannel(container=container, token="TEST-TOKEN", allowed_chat_ids=[42])
     b._sent: list[tuple[int, str]] = []
-    b._send = lambda chat, text: b._sent.append((chat, text))  # type: ignore[method-assign]
+    b._edits: list[tuple[int, int, str]] = []
+    # 流式推送需要 message_id：stub 返回递增 int；编辑记录进 _edits
+    b._send = lambda chat, text: (b._sent.append((chat, text)) or len(b._sent))  # type: ignore[method-assign]
+    b._edit = lambda chat, mid, text: (b._edits.append((chat, mid, text)) or True)  # type: ignore[method-assign]
     return b
 
 
@@ -87,6 +90,21 @@ def test_unknown_command_replies_help_hint(bot):
     assert "未知命令" in reply and "/help" in reply
 
 
+def test_command_replies_follow_ui_language(bot, monkeypatch):
+    """命令回复文案跟随 ui_language：en 下 /pause、未知命令、帮助均为英文。"""
+    from backend.app.channel import telegram as tg
+
+    monkeypatch.setattr(tg, "resolve_ui_language", lambda c: "en")
+    assert bot.handle_command("/pause", "42") == "⏸ Sync paused. Send /resume to continue."
+    assert bot.handle_command("/resume", "42") == "▶️ Sync resumed."
+    assert bot.handle_command("/nonsense", "42") is not None
+    assert "Unknown command" in bot.handle_command("/nonsense", "42")
+    assert "/status — backup status & completeness" in bot.handle_command("/help", "42")
+    # /status 的结论词也本地化（evaluator 中文枚举 → 英文）
+    reply = bot.handle_command("/status", "42")
+    assert "📊 iCloudPD X status" in reply and "Conclusion:" in reply
+
+
 # ---------- 事件格式 ----------
 
 def test_event_formatting_only_terminal_states(bot):
@@ -106,6 +124,72 @@ def test_on_event_sends_to_all_allowed_chats(bot):
     bot.on_event({"type": "task", "task_id": 9, "state": "FAILED", "error_code": "SIZE_MISMATCH"})
     assert {chat for chat, _ in bot._sent} == {42, 43}
     assert all("#9" in text for _, text in bot._sent)
+
+
+# ---------- 过程信息流式推送（扫描/同步：一条消息反复编辑，不连环发新消息）----------
+
+def _unthrottle(bot):
+    """测试时钟走真实时间：把节流窗口清零，让下一次过程更新立即可发。"""
+    bot._last_process_push = 0.0
+
+
+def test_scan_progress_streams_via_single_message(bot):
+    # 开始：新建流式消息
+    bot.on_event({"type": "scan_progress", "phase": "started", "scan_run_id": 7,
+                  "library": "primary", "expected_total": 89})
+    assert len(bot._sent) == 1 and "扫描进行中" in bot._sent[0][1] and "#7" in bot._sent[0][1]
+    # 过程：编辑同一条消息，不新增
+    _unthrottle(bot)
+    bot.on_event({"type": "scan_progress", "phase": "scanning", "scan_run_id": 7,
+                  "pages_done": 3, "observed_unique": 40})
+    assert len(bot._sent) == 1
+    assert len(bot._edits) == 1 and "已扫 3 页" in bot._edits[0][2]
+    # 间隔内的更新被节流丢弃
+    bot.on_event({"type": "scan_progress", "phase": "scanning", "scan_run_id": 7,
+                  "pages_done": 4, "observed_unique": 50})
+    assert len(bot._edits) == 1
+    # done：关流（结果由 scan 终态事件单独推送）
+    bot.on_event({"type": "scan_progress", "phase": "done", "scan_run_id": 7})
+    assert bot._streams.get("scan") is None
+
+
+def test_sync_start_and_progress_stream(bot, container):
+    container.queue.counts_by_state.return_value = {"PENDING": 10, "VERIFIED": 5}
+    bot.on_event({"type": "plan", "scan_run_id": 3, "library": "primary"})
+    assert len(bot._sent) == 1 and "同步开始" in bot._sent[0][1] and "待处理 10" in bot._sent[0][1]
+    # 过程：编辑同一条消息；成功不逐条推送
+    container.queue.counts_by_state.return_value = {"PENDING": 9, "VERIFIED": 6}
+    _unthrottle(bot)
+    bot.on_event({"type": "task", "task_id": 1, "state": "VERIFIED"})
+    assert len(bot._sent) == 1  # VERIFIED 不新增消息
+    assert len(bot._edits) == 1 and "本次成功 1" in bot._edits[0][2]
+    # 失败仍逐条即时可见
+    container.queue.counts_by_state.return_value = {"PENDING": 9, "VERIFIED": 5, "FAILED": 1}
+    bot.on_event({"type": "task", "task_id": 2, "state": "FAILED", "error_code": "TRANSFER_FAILED"})
+    assert len(bot._sent) == 2 and "TRANSFER_FAILED" in bot._sent[1][1]
+
+
+def test_sync_completion_edits_stream_to_final_summary(bot, container):
+    # 基线（plan 时）：历史 VERIFIED=5、PENDING=10 —— 完成汇总按本次增量
+    container.queue.counts_by_state.return_value = {"PENDING": 10, "VERIFIED": 5}
+    bot.on_event({"type": "plan", "scan_run_id": 3, "library": "primary"})
+    container.queue.counts_by_state.return_value = {"VERIFIED": 15}  # 队列清空
+    bot.on_event({"type": "task", "task_id": 1, "state": "VERIFIED"})
+    # 完成汇总原位编辑流消息（不受节流限制），不再发新消息
+    assert bot._streams.get("sync") is None
+    assert len(bot._sent) == 1
+    assert len(bot._edits) == 1 and "同步完成" in bot._edits[0][2]
+    assert "成功 10" in bot._edits[0][2]  # 增量 15-5，不把历史累计算进本次
+
+
+def test_sync_without_explicit_start_uses_honest_baseline(bot, container):
+    # 手动重试单条（无 plan 信号）：以首次事件时计数为基线，不虚报
+    container.queue.counts_by_state.return_value = {"PENDING": 1, "FAILED": 7}
+    bot.on_event({"type": "task", "task_id": 1, "state": "FAILED", "error_code": "X"})
+    container.queue.counts_by_state.return_value = {"VERIFIED": 1, "FAILED": 7}
+    bot.on_event({"type": "task", "task_id": 2, "state": "VERIFIED"})
+    final = bot._edits[-1][2]
+    assert "同步完成" in final and "成功 1" in final and "失败 0" in final
 
 
 # ---------- ChannelManager 扇出与多渠道扩展 ----------

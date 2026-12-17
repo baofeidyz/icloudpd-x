@@ -111,6 +111,15 @@ class TelegramControl:
     def stop(self) -> None:
         self.manager.stop()
 
+    def refresh_commands(self) -> None:
+        """WebUI 语种（ui_language）变更后重注册命令菜单：说明文字跟随页面语言。
+
+        渠道未运行时为无操作（下次 start 时按最新语言注册）。
+        """
+        channel = self._channel()
+        if channel is not None:
+            channel.register_commands()
+
     def ensure_started(self) -> None:
         """store 注入后补启动渠道（幂等）。
 

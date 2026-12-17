@@ -471,6 +471,26 @@ def test_set_my_commands_registered_on_start():
         channel.stop()
 
 
+def test_command_menu_follows_ui_language(monkeypatch):
+    """命令菜单说明跟随 WebUI 语种（ui_language=en → 英文描述）；语种变更可热刷新。"""
+    from backend.app.channel import telegram as tg
+
+    monkeypatch.setattr(tg, "resolve_ui_language", lambda c: "en")
+    transport = MenuTransport(TOKEN)
+    channel = make_channel(transport=transport)
+    channel.start()
+    try:
+        descs = {c["command"]: c["description"] for c in transport.menu_calls[0]}
+        assert descs["status"] == "Backup status & completeness"
+        assert descs["help"] == "Help (login is WebUI-only)"
+        # 语种切回中文 → 重注册为中文菜单（refresh_commands 走同一入口）
+        monkeypatch.setattr(tg, "resolve_ui_language", lambda c: "zh-Hans")
+        channel.register_commands()
+        assert transport.menu_calls[-1] == tg.BOT_COMMANDS
+    finally:
+        channel.stop()
+
+
 def test_set_my_commands_failure_does_not_block_start(caplog):
     for transport in (MenuTransport(TOKEN, ok=False), MenuTransport(TOKEN, boom=True)):
         channel = make_channel(transport=transport)

@@ -20,6 +20,7 @@ def register(app, ctx: ApiContext):
     container = ctx.container
     scheduler = ctx.scheduler
     require_admin = ctx.require_admin
+    telegram_control = getattr(ctx, "telegram_control", None)
 
     router = APIRouter()
 
@@ -29,17 +30,12 @@ def register(app, ctx: ApiContext):
         "confirmation_scan_interval_minutes": (1, 1440),
         "scrub_interval_days": (1, 365),
         "min_verify_level": None,
+        "ui_language": None,  # WebUI 语种：Telegram 命令菜单说明跟随（值域单独校验）
     }
 
     # ---------- 设置 ----------
 
-    _SETTINGS_WHITELIST = {
-        "download_workers": (1, 3),
-        "daily_scan_enabled": None,
-        "confirmation_scan_interval_minutes": (1, 1440),
-        "scrub_interval_days": (1, 365),
-        "min_verify_level": None,
-    }
+    _UI_LANGUAGES = {"zh-Hans", "zh-Hant", "en", "ja", "ko"}
 
     @router.get("/api/v1/settings")
     def get_settings(request: Request) -> dict:
@@ -72,6 +68,8 @@ def register(app, ctx: ApiContext):
                 low, high = spec
                 if not isinstance(value, (int, float)) or not (low <= value <= high):
                     raise ApiError(400, "VALIDATION", f"{key} out of range [{low},{high}]")
+            if key == "ui_language" and value not in _UI_LANGUAGES:
+                raise ApiError(400, "VALIDATION", f"ui_language must be one of {sorted(_UI_LANGUAGES)}")
         with container.session_factory() as session, session.begin():
             for key, value in body.items():
                 existing = session.get(Setting, key)
@@ -87,6 +85,12 @@ def register(app, ctx: ApiContext):
                 container.restart_workers(worker_count=new_count)
             except (TypeError, ValueError):
                 pass
+        # WebUI 语种变更即时生效：Telegram 命令菜单说明跟随页面语言
+        if "ui_language" in body and telegram_control is not None:
+            try:
+                telegram_control.refresh_commands()
+            except Exception:  # noqa: BLE001 —— 设置已落库，菜单刷新失败不回滚响应
+                logger.exception("refreshing telegram command menu after language change failed")
         # 调度设置即时生效：重排 daily-scan / scrub 任务、更新确认扫描延迟
         if scheduler is not None:
             try:
