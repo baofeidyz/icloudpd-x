@@ -351,12 +351,12 @@ async function saveAll(accountId: number) {
     <!-- 编辑器独立成块：范围/布局细节在子组件内，父级只负责开关 + 合并保存 -->
     <div v-if="scopeFor === acc.account_id" class="scope-editor">
       <ScopeEditor
-        ref="scopeEd"
+        :ref="(el) => (scopeEd = el as any)"
         :account-id="acc.account_id"
         @loading-change="editorLoading = $event"
       />
       <template v-if="!editorLoading">
-        <LayoutEditor ref="layoutEd" :account-id="acc.account_id" />
+        <LayoutEditor :ref="(el) => (layoutEd = el as any)" :account-id="acc.account_id" />
 
         <div class="scope-actions">
           <span v-if="allSaved" class="saved-tip">{{ scopeEd?.changed() ? t('scope.savedAllRescan') : t('scope.savedAllLayoutOnly') }}</span>
