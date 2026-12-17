@@ -145,6 +145,24 @@ class ScanningMixin:
 
         return scope_targets(self.get_scope_config(account_id))
 
+    def last_scoped_scan_run_id(self, account_id: int | None = None) -> int | None:
+        """范围内库的最新一次扫描 run id（仪表盘「最近一次扫描」数据源）。
+
+        只看当前范围内库的指针：范围外库的旧失败（如主库 AUTH_REQUIRED，
+        用户后来把主库移出范围）不该继续顶在仪表盘上打扰用户。
+        """
+        order = self.account_order
+        aid = account_id if account_id is not None else (order[0] if order else None)
+        runtime = self.account_runtimes.get(aid) if aid is not None else None
+        if runtime is None:
+            return None
+        run_ids = [
+            pointer["last_scan_run_id"]
+            for target in self.selected_scopes(runtime.account_id)
+            if (pointer := runtime.run_pointers(target.external_library_id))["last_scan_run_id"] is not None
+        ]
+        return max(run_ids) if run_ids else None
+
     def cancel_out_of_scope_tasks(self, account_id: int) -> int:
         """范围变更后调用：把目标集之外库的遗留任务取消（PENDING/RETRY_WAIT/AUTH_REQUIRED/FAILED → CANCELLED）。
 

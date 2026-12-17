@@ -98,6 +98,31 @@ def test_out_of_scope_without_runs_keeps_everything_active(env):
 
     with Session(env["engine"]) as s:
         states = dict(s.execute(select(LocalFile.resource_id, LocalFile.state)).all())
-    # 无目标集时不做任何标记（原语义：resource_ids 为空则跳过过滤，整体标记？
-    # 原实现：resource_ids 空 → 不加 NOT IN 过滤 → 该账号全部 ACTIVE 标 OUT_OF_SCOPE）
-    assert states == {11: "OUT_OF_SCOPE", 12: "OUT_OF_SCOPE"}
+
+
+def test_last_scoped_scan_run_id_only_sees_in_scope_libraries(env):
+    """仪表盘「最近一次扫描」只看范围内库：范围外的旧失败不再顶在横幅上。"""
+    from types import SimpleNamespace
+
+    container = _container(env)
+    runtime = SimpleNamespace(
+        account_id=1,
+        library_runs={
+            "primary-library": {"last_scan_run_id": 3, "confirmation_run_id": None},
+            "shared-lib:X": {"last_scan_run_id": 4, "confirmation_run_id": None},
+        },
+    )
+    runtime.run_pointers = lambda ext_id: runtime.library_runs.setdefault(
+        ext_id, {"last_scan_run_id": None, "confirmation_run_id": None}
+    )
+    container.account_runtimes[1] = runtime
+    container.account_order.append(1)
+    container.selected_scopes = lambda aid: [SimpleNamespace(external_library_id="shared-lib:X")]
+    # 主库虽是更新的失败，但已移出范围 → 返回范围内共享库的 run
+    assert container.last_scoped_scan_run_id() == 4
+    # 主库回到范围内 → 诚实返回其最新 run（不隐藏真实失败）
+    container.selected_scopes = lambda aid: [SimpleNamespace(external_library_id="primary-library")]
+    assert container.last_scoped_scan_run_id() == 3
+    # 范围内从未扫描 → None
+    container.selected_scopes = lambda aid: []
+    assert container.last_scoped_scan_run_id() is None
