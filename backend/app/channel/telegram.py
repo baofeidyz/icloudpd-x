@@ -147,6 +147,9 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "st_resource": "Resource 完整率：{rate}（分母 {n}）",
         "st_queue": "队列：待处理 {p} · 重试 {r} · 失败 {f}",
         "st_sync": "同步：{state}",
+        "st_bytes": "已下载体积：{have} / {total}",
+        "st_last_scan": "最近成功扫描：{time}",
+        "st_scan_live": "扫描进行中：已 {pages} 页 · 累计 {obs} 项",
         "sync_paused": "已暂停",
         "sync_running": "运行中",
         "acc_title": "👥 逐账号进度：",
@@ -209,6 +212,22 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "tg_scan_head": "⟳ 扫描进行中：run #{run}",
         "tg_scan_expected": " · 云端计数 {n}",
         "tg_scan_pages": "已扫 {n} 页",
+        "sd_title": "✅ 扫描完成：run #{id} · 用时 {dur}",
+        "sd_title_failed": "❌ 扫描失败：run #{id} · 用时 {dur}",
+        "sd_match": "观察到 {obs} 项 = 云端计数 {cloud} ✓ 一致",
+        "sd_mismatch": "观察到 {obs} 项 ≠ 云端计数 {cloud} ⚠️ 不一致",
+        "sd_new": "新增 {n} 项 · 预计占用 {size}",
+        "sd_new_zero": "无新增资产",
+        "sd_dup": "去重合并 {n} 项",
+        "sd_problems": "问题 {n} 条：",
+        "sd_problem_item": "· [{sev}] {code}：{detail}",
+        "sd_more_problems": "（另有 {n} 条，详见 WebUI 扫描页）",
+        "sd_manifest": "覆盖 {coverage} · manifest {digest}",
+        "sd_error": "错误：{code}",
+        "sd_next": "下一步：开始同步即可下载新内容",
+        "sd_verified": "🏆 已验证备份：当前结论「{label}」——范围、时间点与校验等级全部达标",
+        "dur_sec": "{n} 秒",
+        "dur_min_sec": "{m} 分 {s} 秒",
         "tg_scan_page_line": "第 {page} 页：本页 {page_items} 项，累计 {total} 项（云端计数 {cloud}）",
         "tg_scan_page_line_nocloud": "第 {page} 页：本页 {page_items} 项，累计 {total} 项",
         "tg_scan_observed": "发现 {n} 项",
@@ -241,6 +260,9 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "st_resource": "Resource completeness: {rate} (denominator {n})",
         "st_queue": "Queue: pending {p} · retrying {r} · failed {f}",
         "st_sync": "Sync: {state}",
+        "st_bytes": "Downloaded: {have} / {total}",
+        "st_last_scan": "Last successful scan: {time}",
+        "st_scan_live": "Scan in progress: {pages} pages · {obs} items so far",
         "sync_paused": "paused",
         "sync_running": "running",
         "acc_title": "👥 Per-account progress:",
@@ -303,6 +325,22 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "tg_scan_head": "⟳ Scan in progress: run #{run}",
         "tg_scan_expected": " · cloud count {n}",
         "tg_scan_pages": "{n} pages scanned",
+        "sd_title": "✅ Scan finished: run #{id} · took {dur}",
+        "sd_title_failed": "❌ Scan failed: run #{id} · took {dur}",
+        "sd_match": "Observed {obs} items = cloud count {cloud} ✓ consistent",
+        "sd_mismatch": "Observed {obs} items ≠ cloud count {cloud} ⚠️ inconsistent",
+        "sd_new": "{n} new items · est. {size}",
+        "sd_new_zero": "No new assets",
+        "sd_dup": "{n} duplicates merged",
+        "sd_problems": "{n} problems:",
+        "sd_problem_item": "· [{sev}] {code}: {detail}",
+        "sd_more_problems": "({n} more, see the WebUI scans page)",
+        "sd_manifest": "coverage {coverage} · manifest {digest}",
+        "sd_error": "error: {code}",
+        "sd_next": "Next: start a sync to download new content",
+        "sd_verified": "🏆 Verified backup: verdict '{label}' — scope, point-in-time and verification level all satisfied",
+        "dur_sec": "{n}s",
+        "dur_min_sec": "{m}m {s}s",
         "tg_scan_page_line": "Page {page}: {page_items} items on this page, {total} cumulative (cloud count {cloud})",
         "tg_scan_page_line_nocloud": "Page {page}: {page_items} items on this page, {total} cumulative",
         "tg_scan_observed": "{n} items found",
@@ -335,6 +373,9 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "st_resource": "Resource 完整率：{rate}（分母 {n}）",
         "st_queue": "佇列：待處理 {p} · 重試 {r} · 失敗 {f}",
         "st_sync": "同步：{state}",
+        "st_bytes": "已下載體積：{have} / {total}",
+        "st_last_scan": "最近成功掃描：{time}",
+        "st_scan_live": "掃描進行中：已 {pages} 頁 · 累計 {obs} 項",
         "sync_paused": "已暫停",
         "sync_running": "執行中",
         "acc_title": "👥 逐帳號進度：",
@@ -397,6 +438,22 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "tg_scan_head": "⟳ 掃描進行中：run #{run}",
         "tg_scan_expected": " · 雲端計數 {n}",
         "tg_scan_pages": "已掃 {n} 頁",
+        "sd_title": "✅ 掃描完成：run #{id} · 用時 {dur}",
+        "sd_title_failed": "❌ 掃描失敗：run #{id} · 用時 {dur}",
+        "sd_match": "觀察到 {obs} 項 = 雲端計數 {cloud} ✓ 一致",
+        "sd_mismatch": "觀察到 {obs} 項 ≠ 雲端計數 {cloud} ⚠️ 不一致",
+        "sd_new": "新增 {n} 項 · 預計佔用 {size}",
+        "sd_new_zero": "無新增資產",
+        "sd_dup": "去重合併 {n} 項",
+        "sd_problems": "問題 {n} 條：",
+        "sd_problem_item": "· [{sev}] {code}：{detail}",
+        "sd_more_problems": "（另有 {n} 條，詳見 WebUI 掃描頁）",
+        "sd_manifest": "覆蓋 {coverage} · manifest {digest}",
+        "sd_error": "錯誤：{code}",
+        "sd_next": "下一步：開始同步即可下載新內容",
+        "sd_verified": "🏆 已驗證備份：當前結論「{label}」——範圍、時間點與校驗等級全部達標",
+        "dur_sec": "{n} 秒",
+        "dur_min_sec": "{m} 分 {s} 秒",
         "tg_scan_page_line": "第 {page} 頁：本頁 {page_items} 項，累計 {total} 項（雲端計數 {cloud}）",
         "tg_scan_page_line_nocloud": "第 {page} 頁：本頁 {page_items} 項，累計 {total} 項",
         "tg_scan_observed": "發現 {n} 項",
@@ -429,6 +486,9 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "st_resource": "Resource 完全率：{rate}（分母 {n}）",
         "st_queue": "キュー：待機 {p} · 再試行 {r} · 失敗 {f}",
         "st_sync": "同期：{state}",
+        "st_bytes": "ダウンロード済み：{have} / {total}",
+        "st_last_scan": "最後の成功スキャン：{time}",
+        "st_scan_live": "スキャン中：{pages} ページ · 累計 {obs} 件",
         "sync_paused": "一時停止中",
         "sync_running": "実行中",
         "acc_title": "👥 アカウント別進捗：",
@@ -491,6 +551,22 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "tg_scan_head": "⟳ スキャン中：run #{run}",
         "tg_scan_expected": " · クラウド件数 {n}",
         "tg_scan_pages": "{n} ページ走査",
+        "sd_title": "✅ スキャン完了：run #{id} · 所要時間 {dur}",
+        "sd_title_failed": "❌ スキャン失敗：run #{id} · 所要時間 {dur}",
+        "sd_match": "観測 {obs} 件 = クラウド計数 {cloud} ✓ 一致",
+        "sd_mismatch": "観測 {obs} 件 ≠ クラウド計数 {cloud} ⚠️ 不一致",
+        "sd_new": "新規 {n} 件 · 推定サイズ {size}",
+        "sd_new_zero": "新規アセットなし",
+        "sd_dup": "重複 {n} 件をマージ",
+        "sd_problems": "問題 {n} 件：",
+        "sd_problem_item": "· [{sev}] {code}：{detail}",
+        "sd_more_problems": "（他 {n} 件は WebUI のスキャンページで確認）",
+        "sd_manifest": "カバレッジ {coverage} · manifest {digest}",
+        "sd_error": "エラー：{code}",
+        "sd_next": "次：同期を開始すると新規コンテンツをダウンロードします",
+        "sd_verified": "🏆 検証済みバックアップ：現在の判定「{label}」——範囲・時点・検証レベルすべて達成",
+        "dur_sec": "{n} 秒",
+        "dur_min_sec": "{m} 分 {s} 秒",
         "tg_scan_page_line": "{page} ページ目：このページ {page_items} 件、累計 {total} 件（クラウド計数 {cloud}）",
         "tg_scan_page_line_nocloud": "{page} ページ目：このページ {page_items} 件、累計 {total} 件",
         "tg_scan_observed": "{n} 件検出",
@@ -523,6 +599,9 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "st_resource": "Resource 완전도: {rate} (분모 {n})",
         "st_queue": "대기열: 대기 {p} · 재시도 {r} · 실패 {f}",
         "st_sync": "동기화: {state}",
+        "st_bytes": "다운로드 용량: {have} / {total}",
+        "st_last_scan": "마지막 성공 스캔: {time}",
+        "st_scan_live": "스캔 진행 중: {pages}페이지 · 누적 {obs}건",
         "sync_paused": "일시중지",
         "sync_running": "실행 중",
         "acc_title": "👥 계정별 진행 상황:",
@@ -585,6 +664,22 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "tg_scan_head": "⟳ 스캔 진행 중: run #{run}",
         "tg_scan_expected": " · 클라우드 개수 {n}",
         "tg_scan_pages": "{n}페이지 스캔함",
+        "sd_title": "✅ 스캔 완료: run #{id} · 소요 {dur}",
+        "sd_title_failed": "❌ 스캔 실패: run #{id} · 소요 {dur}",
+        "sd_match": "관측 {obs}건 = 클라우드 카운트 {cloud} ✓ 일치",
+        "sd_mismatch": "관측 {obs}건 ≠ 클라우드 카운트 {cloud} ⚠️ 불일치",
+        "sd_new": "신규 {n}건 · 예상 용량 {size}",
+        "sd_new_zero": "신규 자산 없음",
+        "sd_dup": "중복 {n}건 병합",
+        "sd_problems": "문제 {n}건:",
+        "sd_problem_item": "· [{sev}] {code}: {detail}",
+        "sd_more_problems": "(나머지 {n}건은 WebUI 스캔 페이지 참조)",
+        "sd_manifest": "커버리지 {coverage} · manifest {digest}",
+        "sd_error": "오류: {code}",
+        "sd_next": "다음: 동기화를 시작하면 새 콘텐츠가 다운로드됩니다",
+        "sd_verified": "🏆 검증된 백업: 현재 판정「{label}」— 범위·시점·검증 수준 모두 충족",
+        "dur_sec": "{n}초",
+        "dur_min_sec": "{m}분 {s}초",
         "tg_scan_page_line": "{page}페이지: 이번 페이지 {page_items}건, 누적 {total}건 (클라우드 카운트 {cloud})",
         "tg_scan_page_line_nocloud": "{page}페이지: 이번 페이지 {page_items}건, 누적 {total}건",
         "tg_scan_observed": "{n}개 발견",
@@ -700,6 +795,18 @@ def _merge_summaries(summaries: list[dict], all_complete_label: str) -> dict:
 
 def _fmt_rate(rate: float | None) -> str:
     return "—" if rate is None else f"{rate * 100:.1f}%"
+
+
+def _fmt_size(n: int | float | None) -> str:
+    """自适应字节单位（与 WebUI 的 IEC 约定一致）：<1MiB → KiB，<1GiB → MiB，否则 GiB。"""
+    v = float(n or 0)
+    if v < 1024:
+        return f"{v:.0f} B"
+    if v < 1024 ** 2:
+        return f"{v / 1024:.1f} KiB"
+    if v < 1024 ** 3:
+        return f"{v / 1024 ** 2:.1f} MiB"
+    return f"{v / 1024 ** 3:.1f} GiB"
 
 
 def parse_chat_ids(raw: str | None) -> list[int]:
@@ -1060,17 +1167,91 @@ class TelegramChannel(InteractiveChannel):
             )
             return self._t(key, id=event.get("task_id"), state=state, detail=detail)
         if etype == "scan":
-            return self._t(
-                "ev_scan_done",
-                id=event.get("scan_run_id"),
-                state=event.get("state"),
-                coverage=event.get("coverage"),
-            )
+            return self._format_scan_done(event)
         if etype == "auth":
             return self._t("ev_auth", msg=event.get("message") or self._t("ev_auth_default"))
         if etype == "verify":
             return self._t("ev_verify", summary=event.get("summary", ""))
         return super().format_event(event)
+
+    def _format_scan_done(self, event: dict[str, Any]) -> str:
+        """扫描终态摘要：状态 + 用时 + 一致性 + 变化量 + 问题 + 覆盖凭据。
+
+        数据全部来自 syncing 层的结构化载荷（hub.publish("scan")）；文案走 _t
+        五语种。确认扫描且评估达标时，顶部加「已验证备份」行——这是本系统
+        唯一使用该表述的位置（诚实原则：只有全条件满足才说验证完成）。
+        """
+        failed = event.get("state") != "COMPLETE"
+        dur = ""
+        seconds = event.get("duration_seconds")
+        if seconds is not None:
+            dur = (
+                self._t("dur_sec", n=seconds) if seconds < 60
+                else self._t("dur_min_sec", m=seconds // 60, s=seconds % 60)
+            )
+        lines = [
+            self._t(
+                "sd_title_failed" if failed else "sd_title",
+                id=event.get("scan_run_id"),
+                dur=dur,
+            )
+        ]
+        if failed and event.get("error_code"):
+            lines.append(self._t("sd_error", code=event["error_code"]))
+        else:
+            obs, cloud = event.get("observed_unique"), event.get("expected_total")
+            if obs is not None and cloud is not None:
+                key = "sd_match" if obs == cloud else "sd_mismatch"
+                lines.append(self._t(key, obs=obs, cloud=cloud))
+            new_n = event.get("new_assets")
+            if new_n is not None:
+                if new_n > 0:
+                    lines.append(
+                        self._t("sd_new", n=new_n, size=_fmt_size(event.get("new_assets_bytes") or 0))
+                    )
+                else:
+                    lines.append(self._t("sd_new_zero"))
+            dup = event.get("duplicate_count") or 0
+            if dup:
+                lines.append(self._t("sd_dup", n=dup))
+            problems = event.get("problems") or []
+            ptotal = event.get("problem_count") or 0
+            if ptotal:
+                lines.append(self._t("sd_problems", n=ptotal))
+                for pr in problems[:3]:
+                    lines.append(
+                        self._t(
+                            "sd_problem_item",
+                            sev=pr.get("severity", "?"),
+                            code=pr.get("code", "?"),
+                            detail=(pr.get("detail") or "")[:120],
+                        )
+                    )
+                if ptotal > len(problems):
+                    lines.append(self._t("sd_more_problems", n=ptotal - len(problems)))
+            digest = event.get("manifest_digest")
+            cov = event.get("coverage") or "?"
+            lines.append(
+                self._t(
+                    "sd_manifest",
+                    coverage=localize_state_label(cov, self._lang()),
+                    digest=(digest or "?")[:12],
+                )
+            )
+            lines.append(self._t("sd_next"))
+            # 确认扫描 + 全账号评估达标 → 「已验证备份」行（唯一允许的表述位置）
+            if event.get("confirmation"):
+                collected = self._collect_evaluations()
+                if collected is not None:
+                    c, _per, _level = collected
+                    if c.get("complete"):
+                        lines.append(
+                            self._t(
+                                "sd_verified",
+                                label=localize_state_label(c["state_label"], self._lang()),
+                            )
+                        )
+        return "\n".join(lines)
 
     def _now(self) -> float:
         return float(self._clock())
@@ -1430,6 +1611,29 @@ class TelegramChannel(InteractiveChannel):
                     ok=" ✅" if c["complete"] else ""),
             self._t("st_asset", rate=_fmt_rate(c["asset_rate"]), n=c["denominators"]["assets"]),
             self._t("st_resource", rate=_fmt_rate(c["resource_rate"]), n=c["denominators"]["resources"]),
+        ]
+        # 已下载体积：与仪表盘「已下载体积」卡片同源（byte_progress）
+        bp = c.get("byte_progress") or {}
+        have, total = bp.get("bytes"), bp.get("expected_bytes")
+        if total:
+            lines.append(self._t("st_bytes", have=_fmt_size(have or 0), total=_fmt_size(total)))
+        # 扫描进行中 → 实时进度行（与扫描页同源）；否则给最近一次成功扫描时间
+        if self.container.scan_in_progress():
+            live = self.container.scan_progress_snapshot()
+            if live:
+                p0 = live[0]
+                lines.append(self._t(
+                    "st_scan_live",
+                    pages=p0.get("pages_done", 0),
+                    obs=p0.get("observed_unique", 0),
+                ))
+        elif metrics.get("last_successful_scan_at"):
+            lines.append(self._t(
+                "st_last_scan",
+                time=datetime.fromisoformat(metrics["last_successful_scan_at"])
+                .astimezone().strftime("%Y-%m-%d %H:%M"),
+            ))
+        lines.extend([
             self._t(
                 "st_queue",
                 p=metrics["queue_depth"]["pending"],
@@ -1440,7 +1644,7 @@ class TelegramChannel(InteractiveChannel):
                 "st_sync",
                 state=self._t("sync_paused" if metrics["sync_paused"] else "sync_running"),
             ),
-        ]
+        ])
         # 多账号概要（与 WebUI 同语义）
         for name, s in per_account:
             lines.append(

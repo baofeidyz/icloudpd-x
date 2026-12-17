@@ -114,12 +114,15 @@ class InventoryScanner:
         previous_run_id: int | None = None,
         on_progress: Callable[[dict], None] | None = None,
         routes: list[str] | None = None,
+        summary_out: dict | None = None,
     ) -> int:
         """执行全量扫描，返回 scan_run.id。终态：COMPLETE/INCOMPLETE/FAILED。
 
         on_progress：逐页/逐阶段进度回调（实时进度与日志的数据源），结构化字段，
         绝不含 Apple ID/凭据等敏感内容。
         routes：备份范围路由（["library"] 单库；相簿模式为 ["album:<path>", ...]）。
+        summary_out：可选输出参数，扫描终态后填充结构化摘要（计数 + 问题清单
+        top-N，供扫描完成通知使用）；传入前须为空 dict。
         多路由单运行：同路由跨页重复仍是协议异常，跨路由重复属预期（同一资产
         可属多个相簿）。
         """
@@ -175,6 +178,21 @@ class InventoryScanner:
                 session_factory, ctx, ScanState.FAILED, error_code="UNKNOWN", coverage_state="UNKNOWN"
             )
         _emit(on_progress, ctx, phase="done", error_code=ctx.final_error_code)
+        if summary_out is not None:
+            summary_out.clear()
+            summary_out.update(
+                {
+                    "pages_done": ctx.pages_done,
+                    "observed_unique": len(ctx.observed_asset_ids),
+                    "expected_total": ctx.expected_total,
+                    "duplicate_count": ctx.duplicate_count,
+                    "unknown_component_count": ctx.unknown_component_count,
+                    "problem_count": len(ctx.problems),
+                    # 只带 top-3（按致命优先），其余留在 WebUI 扫描页；跨页/跨路由
+                    # 重复属协议异常，severity 已含分级信息
+                    "problems": [p.to_dict() for p in ctx.problems[:3]],
+                }
+            )
         return ctx.run_id
 
     # ---------- 分页枚举 ----------
