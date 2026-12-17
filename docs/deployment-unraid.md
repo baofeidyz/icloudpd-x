@@ -5,22 +5,17 @@
 - Unraid 6.10+（含 Docker 与 Compose Manager 插件）
 - 建议数据目录位于 XFS/本地文件系统。**数据库卷（/database）绝对不可放在 SMB/NFS 挂载路径上** —— SQLite 的可靠锁依赖本地文件系统语义，放在网络挂载上会导致数据损坏风险。
 
-## 方式 A：Docker Compose（推荐）
+## 方式 A：从 registry 拉取（推荐）
 
-1. 将仓库克隆到 Unraid 主机，例如 `/mnt/user/apps/icloudpd-x`：
+官方镜像：`ghcr.io/baofeidyz/icloudpd-x`，多架构（linux/amd64 + linux/arm64），
+由 CI 在推送 `v*` tag 后自动构建发布。
 
-   ```bash
-   cd /mnt/user/apps/icloudpd-x
-   docker compose up -d --build
-   ```
+> **镜像可用性**：仓库镜像在 GitHub 上推送首个 `v*` tag（CI 发布流程跑绿）后才存在。
+> 在此之前请使用[方式 B：本地构建](#方式-b本地构建)。
+> 首次发布后 GHCR package 默认为 private，需在 GitHub → Packages → icloudpd-x →
+> Package settings 中改为 public（一次性操作）。
 
-2. Unraid Compose Manager 也可直接指向仓库根目录的 `compose.yaml`。
-
-3. 首次启动后访问 `http://<unraid-ip>:7788`（compose 默认只绑定本机回环 —— 如需局域网访问，把 ports 改为 `'7788:8080'`，**并务必配置反向代理 + HTTPS 后再暴露公网**）。
-
-## 方式 B：Community Applications 惯例参数
-
-若制作 CA 模板或手工 `docker run`，按以下参数映射：
+### 参数基线（三种安装粒度通用）
 
 | 配置项 | 值 |
 |---|---|
@@ -32,6 +27,18 @@
 | `PUID` / `PGID` | 与目标目录属主一致（Unraid 默认 `99`/`100` 为 nobody/users，按需设置） |
 | `TZ` | 如 `Asia/Shanghai` |
 
+### A-1：Community Applications 模板（最省事）
+
+仓库提供 CA 模板 `unraid/icloudpd-x.xml`（参数即上表基线，bridge 网络、
+`--restart unless-stopped`、PUID=99/PGID=100）：
+
+- **在线模板**（CA 收录后）：Apps → 搜索 "icloudpd-x" → Install。
+- **手动导入**（收录前）：Apps → （左下）Install from template / 或把模板文件拷到
+  Unraid 的 `/boot/config/plugins/dockerMan/templates-user/` 后在 Add Container 页选择。
+- 按需调整 Photos 路径与 PUID/PGID → Apply → 打开 WebUI。
+
+### A-2：docker run
+
 ```bash
 docker run -d \
   --name icloud-backup \
@@ -41,8 +48,35 @@ docker run -d \
   -v /mnt/user/appdata/icloudpd-x/config:/config \
   -v /mnt/user/appdata/icloudpd-x/database:/database \
   -v /mnt/user/photos:/photos \
-  icloudpd-x:latest
+  ghcr.io/baofeidyz/icloudpd-x:latest
 ```
+
+### A-3：docker compose pull
+
+克隆仓库后无需本地构建，直接拉取镜像（Compose Manager 指向仓库 `compose.yaml` 时，
+把 `build:` 段注释掉、`image:` 改为 `ghcr.io/baofeidyz/icloudpd-x:latest`）：
+
+```bash
+cd /mnt/user/apps/icloudpd-x
+docker compose pull && docker compose up -d
+```
+
+首次启动后访问 `http://<unraid-ip>:7788`。
+
+## 方式 B：本地构建
+
+无网络拉取条件（或镜像尚未发布）时，将仓库克隆到 Unraid 主机本地构建：
+
+1. 例如克隆到 `/mnt/user/apps/icloudpd-x`：
+
+   ```bash
+   cd /mnt/user/apps/icloudpd-x
+   docker compose up -d --build
+   ```
+
+2. Unraid Compose Manager 也可直接指向仓库根目录的 `compose.yaml`。
+
+3. 首次启动后访问 `http://<unraid-ip>:7788`（compose 默认只绑定本机回环 —— 如需局域网访问，把 ports 改为 `'7788:8080'`，**并务必配置反向代理 + HTTPS 后再暴露公网**）。
 
 ## 首次使用流程（全程 WebUI）
 
