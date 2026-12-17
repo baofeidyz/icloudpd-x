@@ -16,7 +16,7 @@
 
 2. Unraid Compose Manager 也可直接指向仓库根目录的 `compose.yaml`。
 
-3. 首次启动后访问 `http://<unraid-ip>:8090`（compose 默认只绑定本机回环 —— 如需局域网访问，把 ports 改为 `'8090:8080'`，**并务必配置反向代理 + HTTPS 后再暴露公网**）。
+3. 首次启动后访问 `http://<unraid-ip>:7788`（compose 默认只绑定本机回环 —— 如需局域网访问，把 ports 改为 `'7788:8080'`，**并务必配置反向代理 + HTTPS 后再暴露公网**）。
 
 ## 方式 B：Community Applications 惯例参数
 
@@ -24,7 +24,7 @@
 
 | 配置项 | 值 |
 |---|---|
-| WebUI 端口 | 容器 8080 → 主机 8090（可自定） |
+| WebUI 端口 | 容器 8080 → 主机 7788（可自定） |
 | `/config` | Appdata 路径，如 `/mnt/user/appdata/icloudpd-x/config`（含认证会话，权限受限） |
 | `/database` | 本地文件系统路径，如 `/mnt/user/appdata/icloudpd-x/database`（SQLite WAL，勿放 SMB/NFS） |
 | `/photos` | 备份目标，如 `/mnt/user/photos`（Sharded 共享卷可写） |
@@ -36,7 +36,7 @@
 docker run -d \
   --name icloud-backup \
   --restart unless-stopped \
-  -p 8090:8080 \
+  -p 7788:8080 \
   -e TZ=Asia/Shanghai -e PUID=99 -e PGID=100 \
   -v /mnt/user/appdata/icloudpd-x/config:/config \
   -v /mnt/user/appdata/icloudpd-x/database:/database \
@@ -54,7 +54,7 @@ docker run -d \
 
 ## 远程访问：内置 Tailscale（Unraid 下推荐）
 
-镜像内置 Tailscale，默认关闭。启用后 WebUI 只暴露到你自己的 tailnet，**无需把 8090
+镜像内置 Tailscale，默认关闭。启用后 WebUI 只暴露到你自己的 tailnet，**无需把 7788
 端口映射到公网**，也无需自建反向代理。默认 userspace-networking 模式
 （`TAILSCALE_USERSPACE=true`）**不依赖 `/dev/net/tun`、不需要 NET_ADMIN**，
 在任何 Unraid 版本上开箱即用。
@@ -129,10 +129,10 @@ tailnet IP + 端口映射可达，此时无需任何容器内 Tailscale 配置�
 
 ## 反向代理建议
 
-- Nginx Proxy Manager / SWAG 均可：转发 8090，开启 HTTPS 与基础认证之外的额外保护。
-- 不要将 8090 直接端口转发到公网。
+- Nginx Proxy Manager / SWAG 均可：转发 7788，开启 HTTPS 与基础认证之外的额外保护。
+- 不要将 7788 直接端口转发到公网。
 - 启用内置 Tailscale 后，远程访问可以完全不走端口映射（甚至可把 ports 保持在
-  `127.0.0.1:8090:8080` 只在本机访问），Tailscale 即 VPN 路径。
+  `127.0.0.1:7788:8080` 只在本机访问），Tailscale 即 VPN 路径。
 
 ## 故障排查
 
