@@ -19,10 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-Third-party code: `backend/vendor/` contains code from the
-icloud_photos_downloader project (https://github.com/icloud-photos-downloader/icloud_photos_downloader),
-licensed under the MIT License — see backend/vendor/LICENSE.icloudpd
-and backend/vendor/PROVENANCE.md for provenance details.
