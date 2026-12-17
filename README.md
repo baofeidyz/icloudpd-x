@@ -4,7 +4,7 @@
 
 # icloudpd-x — Reliable iCloud Photos Backup
 
-An enhanced [icloudpd](https://github.com/icloud-photos-downloader/icloud_photos_downloader)
+A derivative work based on [icloudpd](https://github.com/icloud-photos-downloader/icloud_photos_downloader)
 (icloud-photos-downloader): the same proven download engine, wrapped in a fully
 managed experience.
 
@@ -272,6 +272,13 @@ re-login to trigger pushes, delete the `apple-id-password` file in the config di
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=baofeidyz/icloudpd-x&type=Timeline)](https://star-history.com/#baofeidyz/icloudpd-x&Timeline)
+
+## Acknowledgements
+
+- [icloud-photos-downloader/icloud_photos_downloader](https://github.com/icloud-photos-downloader/icloud_photos_downloader)
+  — this project is a derivative of icloudpd; the vendored `pyicloud_ipd` in `backend/vendor/` comes from its source.
+- [boredazfcuk/docker-icloudpd](https://github.com/boredazfcuk/docker-icloudpd)
+  — the widely used icloudpd Docker container; its design (e.g. `PHOTO_SIZE` semantics) informed parts of this project.
 
 ## License
 
