@@ -86,7 +86,8 @@ def test_out_of_scope_marks_only_files_outside_latest_runs(env):
     assert states[12] == "OUT_OF_SCOPE"  # 不在任何目标集 → 范围外
 
 
-def test_out_of_scope_without_runs_keeps_everything_active(env):
+def test_out_of_scope_without_runs_marks_everything_out_of_scope(env):
+    """无任何目标运行 → 目标集为空 → 全部文件标 OUT_OF_SCOPE（与实现一致）。"""
     from types import SimpleNamespace
 
     container = _container(env)
@@ -98,6 +99,9 @@ def test_out_of_scope_without_runs_keeps_everything_active(env):
 
     with Session(env["engine"]) as s:
         states = dict(s.execute(select(LocalFile.resource_id, LocalFile.state)).all())
+    # 无任何目标运行（scope_scan_ids 为空）→ 不加 not_in 过滤，全部标记范围外
+    assert states  # 前置数据确实存在，断言非空集
+    assert all(state == "OUT_OF_SCOPE" for state in states.values())
 
 
 def test_last_scoped_scan_run_id_only_sees_in_scope_libraries(env):

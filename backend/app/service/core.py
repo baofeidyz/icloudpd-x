@@ -6,6 +6,7 @@ import logging
 import os
 import threading
 from collections import deque
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -13,6 +14,15 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.adapters.base import ICloudAdapter
 from backend.app.domain.completion_evaluator import CompletionEvaluator
+from backend.app.domain.photo_size import (
+    DEFAULT_PHOTO_SIZES,
+    LEGACY_GLOBAL_KEY,
+    PHOTO_SIZE_SETTING_PREFIX,
+    expand_config,
+    normalize_photo_sizes,
+    photo_size_setting_key,
+    photo_sizes_from_settings_row,
+)
 from backend.app.downloads.downloader import ResourceDownloader
 from backend.app.downloads.scrub import ScrubService
 from backend.app.events import EventHub
@@ -65,6 +75,15 @@ class ServiceContainer(AccountsMixin, ScanningMixin, SyncingMixin, PacingMixin):
         provider = getattr(self.adapter, "set_metadata_provider", None)
         if provider is not None:
             provider(self._resource_metadata_provider)
+        # photo_size 设置（如 adjusted，按账号）→ 扫描枚举/URL 刷新的额外纳管
+        # 版本。回调现读 DB（每次扫描页一次主键查询），设置变更即时生效无需重启。
+        photo_size_setter = getattr(self.adapter, "set_photo_size_provider", None)
+        if callable(photo_size_setter):
+            photo_size_setter(self._photo_sizes_for)
+        # 会话失效 → auth 事件 → Telegram/SSE 主动提醒（边沿触发，适配器自去重）
+        event_hub_setter = getattr(self.adapter, "set_event_hub", None)
+        if callable(event_hub_setter):
+            event_hub_setter(self.hub)
         self.queue = TaskQueue(self.session_factory, hub=self.hub)
         self.downloader = ResourceDownloader(
             self.adapter,
@@ -83,6 +102,11 @@ class ServiceContainer(AccountsMixin, ScanningMixin, SyncingMixin, PacingMixin):
         self.evaluator = CompletionEvaluator(self.session_factory)
         self.scrub = ScrubService(self.session_factory, self.queue)
         self.scanner = InventoryScanner(self.adapter)
+        # 校验（scrub）后台执行状态：WebUI 触发后立即返回，轮询读取结果
+        # （全量批哈希可能耗时数分钟，同步 HTTP 会长期挂起且切页即断）
+        self._scrub_lock = threading.Lock()
+        self._scrub_running = False
+        self.last_scrub_report: dict | None = None
         self.storage_root_path = storage_root_path
         self.storage_root_id = storage_root_id
         # 迁移 preview 登记表（内存）：migration_id -> {"path", "candidate_ids"}
@@ -114,6 +138,53 @@ class ServiceContainer(AccountsMixin, ScanningMixin, SyncingMixin, PacingMixin):
         self._scan_logs: deque[dict] = deque(maxlen=500)  # 环形日志，seq 单调递增
         self._scan_log_seq = 0
         self._scan_progress_lock = threading.Lock()
+
+    def _photo_sizes_ui(self, account_id: int) -> list[str]:
+        """photo_size 设置的 UI 口径（候选值列表）；回退链 legacy 全局键 → 默认。"""
+        from backend.app.persistence.models import Setting
+
+        with self.session_factory() as session:
+            row = session.get(Setting, photo_size_setting_key(account_id))
+            if row is not None:
+                return normalize_photo_sizes(photo_sizes_from_settings_row(row.value))
+            legacy = session.get(Setting, LEGACY_GLOBAL_KEY)
+            if legacy is not None:
+                return normalize_photo_sizes(photo_sizes_from_settings_row(legacy.value))
+        return normalize_photo_sizes(None)
+
+    def _photo_sizes_for(self, account_id: int | None) -> frozenset[str] | None:
+        """photo_size 生效集合（vendor 角色键）；适配器 role_for_size 的权威开关。
+
+        - account_id：该账号配置（回退链 legacy 全局键 → 默认）→ 展开角色键；
+        - None：全部账号配置的并集（URL 刷新兜底）—— 与单账号路径同一条回退
+          链：legacy 全局键也参与并集；完全无任何配置行时回退默认配置（而非
+          静态基线），保证刷新口径不会窄于扫描纳管口径（扫描路径无配置时按
+          DEFAULT_PHOTO_SIZES 纳管，若并集路径回 None 会漏掉 adjusted 等版本
+          的 URL 刷新）。
+        """
+        from backend.app.persistence.models import Setting
+
+        with self.session_factory() as session:
+            if account_id is None:
+                rows = session.scalars(
+                    select(Setting).where(Setting.key.like(f"{PHOTO_SIZE_SETTING_PREFIX}%"))
+                ).all()
+                sizes: set[str] | None = None
+                for row in rows:
+                    sizes = (sizes or set()) | photo_sizes_from_settings_row(row.value)
+                legacy = session.get(Setting, LEGACY_GLOBAL_KEY)
+                if legacy is not None:
+                    sizes = (sizes or set()) | photo_sizes_from_settings_row(legacy.value)
+                if sizes is None:
+                    return expand_config(DEFAULT_PHOTO_SIZES)
+                return expand_config(frozenset(sizes))
+            row = session.get(Setting, photo_size_setting_key(account_id))
+            if row is not None:
+                return expand_config(photo_sizes_from_settings_row(row.value))
+            legacy = session.get(Setting, LEGACY_GLOBAL_KEY)
+            if legacy is not None:
+                return expand_config(photo_sizes_from_settings_row(legacy.value))
+        return expand_config(DEFAULT_PHOTO_SIZES)
 
     def _resource_metadata_provider(self, resource_key: str, version_key: str):
         """从 DB 读取资源元数据（含扫描时登记的下载 URL）。"""
@@ -196,6 +267,39 @@ class ServiceContainer(AccountsMixin, ScanningMixin, SyncingMixin, PacingMixin):
             self._legacy_confirmation_run_id = value
         else:
             rt.confirmation_run_id = value
+
+    def scrub_status(self) -> dict:
+        """校验执行状态 + 最近一次结果（WebUI 跨页数据源，切 tab 不丢）。"""
+        return {"running": self._scrub_running, "report": self.last_scrub_report}
+
+    def trigger_scrub_background(self) -> dict:
+        """后台触发完整性校验：已在运行则幂等返回，否则起线程执行。
+
+        重入判定统一在 trigger_scrub（_scrub_running 标志，调度器/Telegram
+        同步入口共用）；本路径先置位再起线程，线程内直接跑 _run_scrub_once
+        （标志已由本方法持有，不再走 trigger_scrub 的二次判定）。
+        """
+        with self._scrub_lock:
+            if self._scrub_running:
+                return {"status": "running", **(self.last_scrub_report or {})}
+            self._scrub_running = True
+
+        def _run() -> None:
+            try:
+                report = self._run_scrub_once()
+                with self._scrub_lock:
+                    self.last_scrub_report = {
+                        **report,
+                        "finished_at": datetime.now(ZoneInfo("UTC")).isoformat(),
+                    }
+            except Exception:  # noqa: BLE001 —— 后台校验失败不拖垮容器
+                logger.exception("background scrub failed")
+            finally:
+                with self._scrub_lock:
+                    self._scrub_running = False
+
+        threading.Thread(target=_run, daemon=True, name="scrub").start()
+        return {"status": "scheduled", **(self.last_scrub_report or {})}
 
     def _dir_timezone(self):
         """目录时间换算的显式时区：TZ 环境变量 → ZoneInfo，失败回退 UTC。

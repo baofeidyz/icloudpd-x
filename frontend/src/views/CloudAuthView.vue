@@ -5,6 +5,7 @@ import { createThrottled, SSE_FALLBACK_POLL_MS, subscribeEvents } from '../event
 import Icon from '../components/Icon.vue'
 import ScopeEditor from '../components/ScopeEditor.vue'
 import LayoutEditor from '../components/LayoutEditor.vue'
+import PhotoSizeEditor from '../components/PhotoSizeEditor.vue'
 import { useI18n } from '../i18n'
 
 const { t, locale } = useI18n()
@@ -256,15 +257,22 @@ function toggleScopeEditor(accountId: number) {
 
 // 合并保存：范围（PUT /scope）+ 目录（PUT /storage-layout）一次提交。
 // 范围校验失败（emptyScope）时跳过目录保存；任一失败都展示各自错误框，均成功才亮「已保存」。
+// 配置真实变更时后端会自动暂停同步（sync_paused），保存后提示用户显式恢复。
 const saveAllBusy = ref(false)
 const allSaved = ref(false)
+const syncAutoPaused = ref(false)
 async function saveAll(accountId: number) {
   saveAllBusy.value = true
   allSaved.value = false
-  await scopeEd.value?.save()
-  if (!scopeEd.value?.error) await layoutEd.value?.save()
+  syncAutoPaused.value = false
+  const r1 = await scopeEd.value?.save()
+  let r2: { sync_paused?: boolean } | undefined
+  if (!scopeEd.value?.error) r2 = await layoutEd.value?.save()
   saveAllBusy.value = false
-  if (!scopeEd.value?.error && !layoutEd.value?.error) allSaved.value = true
+  if (!scopeEd.value?.error && !layoutEd.value?.error) {
+    allSaved.value = true
+    syncAutoPaused.value = !!(r1?.sync_paused || r2?.sync_paused)
+  }
 }
 </script>
 
@@ -362,10 +370,13 @@ async function saveAll(accountId: number) {
       />
       <template v-if="!editorLoading">
         <LayoutEditor :ref="(el) => (layoutEd = el as any)" :account-id="acc.account_id" />
+        <!-- 备份照片版本（photo_size，按账号）：变更后需重新扫描 -->
+        <PhotoSizeEditor :account-id="acc.account_id" style="margin-top: 0.7rem" />
 
         <div class="scope-actions">
           <span v-if="allSaved" class="saved-tip">{{ scopeEd?.changed() ? t('scope.savedAllRescan') : t('scope.savedAllLayoutOnly') }}</span>
           <span v-else class="hint">{{ scopeEd?.changed() ? t('scope.saveAllHintRescan') : t('scope.saveAllHintLayoutOnly') }}</span>
+          <span v-if="allSaved && syncAutoPaused" class="paused-tip">{{ t('scope.savedPaused') }}</span>
           <button class="btn primary" :disabled="saveAllBusy" @click="saveAll(acc.account_id)">
             {{ t('scope.save') }}
           </button>
@@ -390,6 +401,7 @@ async function saveAll(accountId: number) {
 }
 .hint { font-size: 0.74rem; color: var(--text-dim); line-height: 1.5; margin: 0.25rem 0.4rem 0; }
 .saved-tip { font-size: 0.78rem; color: var(--ok); }
+.paused-tip { font-size: 0.78rem; color: var(--warn, #e0a94c); }
 /* 底部操作条：保存动作靠右下角 + 就近提示 */
 .scope-actions {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 0.6rem;

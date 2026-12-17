@@ -221,6 +221,16 @@ ROUTE_SNAPSHOT = [
  ],
  [
   "GET",
+  "/api/v1/photo-size",
+  []
+ ],
+ [
+  "PUT",
+  "/api/v1/photo-size",
+  []
+ ],
+ [
+  "GET",
   "/api/v1/settings",
   []
  ],
@@ -327,6 +337,11 @@ ROUTE_SNAPSHOT = [
  [
   "POST",
   "/api/v1/telegram/test",
+  []
+ ],
+ [
+  "GET",
+  "/api/v1/verifications",
   []
  ],
  [

@@ -70,6 +70,62 @@ def test_role_for_size_single_mapping(tmp_path):
     assert DOWNLOADABLE_ROLES == vg.DOWNLOADABLE_ROLE_KEYS
 
 
+def test_role_for_size_adjusted_gated_by_photo_size(tmp_path):
+    """photo_size 配置权威门控：集合成员资格决定纳管；None → 静态基线。"""
+    ensure_vendor_on_path()
+    from pyicloud_ipd.version_size import AssetVersionSize
+
+    from backend.app.domain.enums import ResourceRole
+
+    # None → 静态基线：adjusted/medium/thumb 不纳管（历史行为）
+    assert vg.role_for_size(AssetVersionSize.ADJUSTED, is_video=False) is None
+    assert vg.role_for_size(AssetVersionSize.MEDIUM, is_video=False) is None
+    assert vg.role_for_size(AssetVersionSize.THUMB, is_video=False) is None
+    # 配置权威：启用后按各自角色纳管
+    full = frozenset({"original", "original_alt", "live_motion_original", "adjusted", "medium", "thumb"})
+    assert vg.role_for_size(AssetVersionSize.ADJUSTED, is_video=False, config_sizes=full) is ResourceRole.EDITED_IMAGE
+    assert vg.role_for_size(AssetVersionSize.MEDIUM, is_video=False, config_sizes=full) is ResourceRole.MEDIUM_IMAGE
+    assert vg.role_for_size(AssetVersionSize.THUMB, is_video=False, config_sizes=full) is ResourceRole.THUMB_IMAGE
+    # 预览级版本对视频不存在（video_role UNKNOWN → None，绝不产出 UNKNOWN 资源）
+    assert vg.role_for_size(AssetVersionSize.MEDIUM, is_video=True, config_sizes=full) is None
+    assert vg.role_for_size(AssetVersionSize.THUMB, is_video=True, config_sizes=full) is None
+    # adjusted 对视频同样不纳管（video_role=UNKNOWN 防御）：上游 VIDEO_VERSION_LOOKUP
+    # 无 ADJUSTED 条目，adjusted 内容是 JPEG 预览字节，绝不注册成视频文件
+    assert vg.role_for_size(AssetVersionSize.ADJUSTED, is_video=True, config_sizes=full) is None
+    # 防御依据与上游一致：视频 versions 走的 lookup 确实不含 ADJUSTED（vendor
+    # 结构漂移时本断言先红，提醒重新评估 adjusted 的 video_role）
+    from pyicloud_ipd.services.photos import PhotoAsset
+
+    assert AssetVersionSize.ADJUSTED not in PhotoAsset.VIDEO_VERSION_LOOKUP
+    # 集合外的基线版本也不纳管（配置权威，含基线版本同样需在集合内）
+    assert vg.role_for_size(AssetVersionSize.ORIGINAL, is_video=False, config_sizes=frozenset({"adjusted"})) is None
+
+
+def test_role_for_size_live_motion_gated_by_photo_size(tmp_path):
+    """live_photo 关闭 → live_motion 不纳管；开启/None 基线 → 纳管。"""
+    ensure_vendor_on_path()
+    from pyicloud_ipd.version_size import LivePhotoVersionSize
+
+    from backend.app.domain.enums import ResourceRole
+
+    assert vg.role_for_size(LivePhotoVersionSize.ORIGINAL, is_video=False) is ResourceRole.LIVE_MOTION
+    with_live = frozenset({"original", "original_alt", "live_motion_original"})
+    assert (
+        vg.role_for_size(LivePhotoVersionSize.ORIGINAL, is_video=False, config_sizes=with_live)
+        is ResourceRole.LIVE_MOTION
+    )
+    without_live = frozenset({"original", "original_alt"})
+    assert vg.role_for_size(LivePhotoVersionSize.ORIGINAL, is_video=False, config_sizes=without_live) is None
+
+
+def test_expected_roles_include_live_flag():
+    """expected_roles include_live=False：Live Photo 期望收窄为仅照片。"""
+    master = {"fields": {"resOriginalVidComplRes": {"value": {}}}}
+    assert vg.expected_roles(master, is_video=False) == ("original_image", "live_motion")
+    assert vg.expected_roles(master, is_video=False, include_live=False) == ("original_image",)
+    assert vg.expected_roles(master, is_video=True) == ("original_video",)
+
+
 def test_backup_versions_normalization(tmp_path):
     """归一化投影：VendorVersion 携带 role/url/size/checksum，vendor 对象不外渗。"""
     ensure_vendor_on_path()

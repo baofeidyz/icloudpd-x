@@ -35,6 +35,9 @@ class ResourceRole(StrEnum):
     LIVE_MOTION = "live_motion"
     EDITED_IMAGE = "edited_image"
     EDITED_VIDEO = "edited_video"
+    # photo_size 设置的预览级版本（optional，永不影响「已验证备份」结论）
+    MEDIUM_IMAGE = "medium_image"
+    THUMB_IMAGE = "thumb_image"
     UNKNOWN = "unknown"
 
 

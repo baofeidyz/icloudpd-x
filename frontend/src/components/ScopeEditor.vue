@@ -93,7 +93,10 @@ async function save() {
   }
   error.value = ''
   try {
-    await api.put(`/api/v1/scope`, { account_id: props.accountId, ...config.value })
+    return await api.put<{ sync_paused?: boolean }>(`/api/v1/scope`, {
+      account_id: props.accountId,
+      ...config.value,
+    })
   } catch (e: any) {
     error.value = e.message
   }

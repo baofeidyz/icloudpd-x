@@ -1,24 +1,68 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+// 校验报告页：校验在后台执行，状态与最近结果存于后端——
+// 切换页面/重进本页数据不丢（不再只存组件内存）。
+import { ref, onMounted, onUnmounted } from 'vue'
 import { api } from '../api'
 import { useI18n } from '../i18n'
 import Icon from '../components/Icon.vue'
 
 const { t } = useI18n()
 
-const report = ref<Record<string, unknown> | null>(null)
+const report = ref<Record<string, any> | null>(null)
 const running = ref(false)
+const starting = ref(false)
 const error = ref('')
+let pollTimer: number | null = null
+
+async function loadStatus() {
+  try {
+    const s = await api.get<{ running: boolean; report: Record<string, any> | null }>('/api/v1/verifications')
+    running.value = s.running
+    if (s.report) report.value = s.report
+    if (s.running) startPolling()
+    else stopPolling()
+  } catch {
+    /* 状态读取失败静默（页面其余部分可用） */
+  }
+}
+
+function startPolling() {
+  if (pollTimer !== null) return
+  pollTimer = window.setInterval(async () => {
+    try {
+      const s = await api.get<{ running: boolean; report: Record<string, any> | null }>('/api/v1/verifications')
+      running.value = s.running
+      if (s.report) report.value = s.report
+      if (!s.running) stopPolling()
+    } catch {
+      /* 轮询错误忽略 */
+    }
+  }, 2000)
+}
+
+function stopPolling() {
+  if (pollTimer !== null) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+}
 
 async function runScrub() {
-  running.value = true
+  starting.value = true
   error.value = ''
   try {
-    report.value = await api.post('/api/v1/verifications')
+    const r = await api.post<{ status: string; report?: Record<string, any> | null }>('/api/v1/verifications')
+    if (r.report) report.value = r.report
+    // 后端返回 {status: 'scheduled'|'running', checked, ...}：running 状态表示
+    // 校验已在进行中（重入幂等返回），同样要置位并启动轮询
+    if (r.status === 'scheduled' || r.status === 'running') {
+      running.value = true
+      startPolling()
+    }
   } catch (e: any) {
     error.value = e.message
   } finally {
-    running.value = false
+    starting.value = false
   }
 }
 
@@ -31,6 +75,9 @@ async function exportJson() {
   a.click()
   URL.revokeObjectURL(a.href)
 }
+
+onMounted(loadStatus)
+onUnmounted(stopPolling)
 </script>
 
 <template>
@@ -39,8 +86,9 @@ async function exportJson() {
   <div v-if="error" class="error-box" style="margin-top: 1rem">{{ error }}</div>
 
   <div class="actions" style="margin: 1.1rem 0">
-    <button class="btn primary" @click="runScrub" :disabled="running">
-      <Icon name="verify" :size="15" /> {{ running ? t('v.verify.verifying') : t('v.verify.verifyNow') }}
+    <button class="btn primary" @click="runScrub" :disabled="running || starting">
+      <Icon name="verify" :size="15" />
+      {{ running ? t('v.verify.verifying') : starting ? t('v.verify.verifying') : t('v.verify.verifyNow') }}
     </button>
     <button class="btn" @click="exportJson">{{ t('v.verify.exportJson') }}</button>
   </div>

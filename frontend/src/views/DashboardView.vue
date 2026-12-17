@@ -232,6 +232,25 @@ const pacingLine = computed(() => {
   return t('dash.batchProgress', { p: p.processed, l: p.limit })
 })
 
+// 结论条的动态原因徽章：从 factors 里挑未满足的条件（最多 4 个，控制一行宽度）。
+// 判定标准的完整说明走 ⓘ 悬浮提示，不再整段常驻。
+const conclusionReasons = computed(() => {
+  const f = (status.value?.completion as any)?.factors
+  if (!f) return []
+  const out: string[] = []
+  if (f.waiting_auth) out.push(t('dash.r.auth'))
+  if (f.failed_tasks > 0) out.push(t('dash.r.failed', { n: f.failed_tasks }))
+  if (f.waiting_retry > 0) out.push(t('dash.r.retry', { n: f.waiting_retry }))
+  if (f.missing_components > 0) out.push(t('dash.r.missing', { n: f.missing_components }))
+  if (f.corrupted_resources > 0) out.push(t('dash.r.corrupt', { n: f.corrupted_resources }))
+  if (f.insufficiently_verified_resources > 0)
+    out.push(t('dash.r.unverified', { n: f.insufficiently_verified_resources }))
+  if (f.unresolved_tasks > 0) out.push(t('dash.r.unresolved', { n: f.unresolved_tasks }))
+  if (!f.coverage_ok) out.push(t('dash.r.coverage'))
+  if (f.confirmation_scan_matches === false) out.push(t('dash.r.confirm'))
+  return out.slice(0, 4)
+})
+
 // 完成判定由 SSE 事件驱动：任一状态变化事件到达即刷新（节流，事件风暴下至多每秒一次）。
 const throttledRefresh = createThrottled(refresh, 1000)
 let unsubscribers: Array<() => void> = []
@@ -277,15 +296,22 @@ onUnmounted(() => {
   </div>
 
   <template v-if="status">
-    <div v-if="status.completion.complete" class="banner ok">
-      <Icon name="verify" :size="20" />
-      <div><b>{{ tState(status.completion.state_label) }}</b></div>
+    <!-- 备份结论：压成一条细行——结论 + 未满足条件的动态原因徽章；
+         恒定的判定标准说明降级为 ⓘ 悬浮提示（不再整块常驻） -->
+    <div v-if="status.completion.complete" class="banner ok slim">
+      <div class="concl-line">
+        <b>{{ tState(status.completion.state_label) }}</b>
+        <span class="ops-help" :title="t('dash.hint')"><Icon name="info" :size="13" /></span>
+      </div>
     </div>
-    <div v-else class="banner warn">
-      <div>
+    <div v-else class="banner warn slim">
+      <div class="concl-line">
         <b>{{ t('dash.conclusion') }}: {{ tState(status.completion.state_label) }}</b>
-        <p v-if="status.completion.empty_library">{{ t('dash.emptyLibrary') }}</p>
-        <p v-else>{{ t('dash.hint') }}</p>
+        <span v-if="status.completion.empty_library" class="concl-reason">{{ t('dash.emptyLibrary') }}</span>
+        <template v-else>
+          <span v-for="r in conclusionReasons" :key="r" class="concl-reason">{{ r }}</span>
+        </template>
+        <span class="ops-help" :title="t('dash.hint')"><Icon name="info" :size="13" /></span>
       </div>
     </div>
 
@@ -342,28 +368,33 @@ onUnmounted(() => {
       <button class="btn" @click="action('/api/v1/tasks/retry-failed')">
         <Icon name="retry" :size="15" /> {{ t('dash.retryAllFailed') }}
       </button>
-      <button class="btn" @click="action('/api/v1/verifications')">
+      <button class="btn" @click="action('/api/v1/verifications', {}, 'dash.verifyStarted')">
         <Icon name="verify" :size="15" /> {{ t('dash.reverify') }}
       </button>
     </div>
     <div v-if="actionNotice" class="toast-ok">
       <Icon name="check" :size="13" /> {{ actionNotice }}
     </div>
-    <div class="notice" style="margin-top: 0.45rem">{{ t('dash.actionsHint') }}</div>
-    <!-- 批次节流状态：本批进度 + 批间休息倒计时（有活动时才展示） -->
-    <div v-if="pacingLine" class="notice" style="margin-top: 0.3rem">{{ pacingLine }}</div>
 
-    <!-- 失败通知：有失败/重试中的任务时醒目展示，不让失败静默 -->
-    <div v-if="(status.failed_tasks ?? 0) > 0 || (status.queue?.retry_wait ?? 0) > 0" class="banner bad" style="margin-top: 1rem">
-      <template v-if="(status.failed_tasks ?? 0) > 0">
+    <!-- 操作区状态条：批次节流 / 失败任务 / 语义说明合并为一行（原三块各占一整行，
+         信息密度低；说明文字降级为 hover 提示，失败重试内联为链接，不再重复按钮） -->
+    <div
+      v-if="pacingLine || (status.failed_tasks ?? 0) > 0 || (status.queue?.retry_wait ?? 0) > 0"
+      class="ops-status"
+    >
+      <span v-if="pacingLine" class="ops-item">{{ pacingLine }}</span>
+      <span v-if="(status.failed_tasks ?? 0) > 0" class="ops-item ops-bad">
         {{ t('dash.failedBanner', { n: status.failed_tasks ?? 0 }) }}
-        <button class="btn" style="margin-left: 0.8rem; padding: 0.2rem 0.6rem; font-size: 0.76rem" @click="action('/api/v1/tasks/retry-failed')">
+        <button class="ops-link" @click="action('/api/v1/tasks/retry-failed')">
           {{ t('dash.retryAllFailed') }}
         </button>
-      </template>
-      <template v-else>
+      </span>
+      <span v-else-if="(status.queue?.retry_wait ?? 0) > 0" class="ops-item">
         {{ t('dash.retryingBanner', { n: status.queue?.retry_wait ?? 0 }) }}
-      </template>
+      </span>
+      <span class="ops-help" :title="t('dash.actionsHint')">
+        <Icon name="info" :size="13" />
+      </span>
     </div>
 
     <!-- 实时下载进度：正在下载 + 最近完成 + 最近失败（未知总大小时为流动条） -->

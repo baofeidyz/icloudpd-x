@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import json
+
 from fastapi import APIRouter, Request
 
 from backend.app.api.common import (
     ApiContext,
     ApiError,
+)
+from backend.app.domain.photo_size import (
+    ALLOWED_PHOTO_SIZES,
+    is_valid_photo_sizes,
+    normalize_photo_sizes,
+    photo_size_setting_key,
 )
 
 
@@ -16,6 +24,41 @@ def register(app, ctx: ApiContext):
     require_admin = ctx.require_admin
 
     router = APIRouter()
+
+    @router.get("/api/v1/photo-size")
+    def get_photo_size(request: Request, account_id: int | None = None) -> dict:
+        """备份照片版本（photo_size，按账号）：对齐上游 icloudpd PHOTO_SIZE。"""
+        require_admin(request)
+        runtime = ctx.scope_runtime(account_id)
+        return {
+            "account_id": runtime.account_id,
+            "sizes": container._photo_sizes_ui(runtime.account_id),
+        }
+
+    @router.put("/api/v1/photo-size")
+    def update_photo_size(request: Request, body: dict) -> dict:
+        """保存账号的照片版本集合；original 恒纳管。存量文件不动，需重新扫描生效。"""
+        require_admin(request)
+        runtime = ctx.scope_runtime(body.get("account_id"))
+        sizes = body.get("sizes")
+        if not is_valid_photo_sizes(sizes):
+            raise ApiError(
+                400,
+                "VALIDATION",
+                f"sizes must be a non-empty subset of {list(ALLOWED_PHOTO_SIZES)}",
+            )
+        normalized = normalize_photo_sizes(sizes)
+        from backend.app.persistence.models import Setting
+
+        with container.session_factory() as session, session.begin():
+            key = photo_size_setting_key(runtime.account_id)
+            row = session.get(Setting, key)
+            payload = json.dumps(normalized)
+            if row is None:
+                session.add(Setting(key=key, value=payload))
+            else:
+                row.value = payload
+        return {"account_id": runtime.account_id, "sizes": normalized}
 
     @router.get("/api/v1/scope/options")
     def scope_options(request: Request, account_id: int | None = None) -> dict:
@@ -96,11 +139,15 @@ def register(app, ctx: ApiContext):
         changed = any(before.get(k) != public.get(k) for k in public)
         # 计划清空：让剩余下载按新目录重建（已 VERIFIED 的不动，存量文件不重下）
         cancelled = container.cancel_pending_tasks(runtime.account_id) if changed else 0
+        # 目录/结构变更 → 同步自动暂停（同 scope：变更后由用户显式恢复）
+        if changed:
+            container.sync_control.set_paused(True)
         return {
             "account_id": runtime.account_id,
             "config": public,
             "requires_rescan": False,
             "plan_cancelled": cancelled,
+            "sync_paused": container.sync_control.is_paused(),
         }
 
     @router.put("/api/v1/scope")
@@ -132,12 +179,17 @@ def register(app, ctx: ApiContext):
         changed = config != before
         # 计划清空：旧范围入队的任务会被 worker 照常下载，与用户意图矛盾
         cancelled = container.cancel_pending_tasks(runtime.account_id) if changed else 0
+        # 范围变更 → 同步自动暂停：旧计划已清空，重新扫描后由用户显式「开始同步」
+        # 恢复（sync/start 会自动解除暂停，不会出现点了开始却没反应的死锁）
+        if changed:
+            container.sync_control.set_paused(True)
         return {
             "account_id": runtime.account_id,
             "config": config,
             "requires_rescan": changed,
             "plan_cancelled": cancelled,
             "cancelled_out_of_scope_tasks": cancelled,
+            "sync_paused": container.sync_control.is_paused(),
         }
 
     app.include_router(router)

@@ -472,6 +472,43 @@ def test_convert_photo_asset_video(tmp_path):
     assert res.role == ResourceRole.ORIGINAL_VIDEO
 
 
+def test_fetch_page_resolves_config_sizes_once_per_page(tmp_path, monkeypatch):
+    """photo_size 配置每扫描页解析一次（不再逐资产查 DB，全量扫描纯开销）。"""
+    from pyicloud_ipd.version_size import AssetVersionSize
+
+    adapter, AssetItemType = _authenticated_adapter(tmp_path)
+    master = {"recordName": "M", "fields": {}}
+    assets = [
+        FakePhotoAsset(
+            master,
+            {"recordName": f"A{i}", "fields": {}},
+            {AssetVersionSize.ORIGINAL: FakeAssetVersion(100, f"https://apple/{i}")},
+            item_type=AssetItemType.IMAGE,
+            filename=f"IMG_{i}.HEIC",
+        )
+        for i in range(3)
+    ]
+
+    class FakeAlbum:
+        photos = iter(assets)
+
+    monkeypatch.setattr(adapter, "_route_album", lambda route: FakeAlbum())
+    monkeypatch.setattr(adapter, "_expected_count", lambda album: len(assets))
+    calls: list[int] = []
+    orig = adapter._config_sizes
+
+    def _spy():
+        calls.append(1)
+        return orig()
+
+    monkeypatch.setattr(adapter, "_config_sizes", _spy)
+    page = adapter.fetch_page("library", None, 10)
+    assert len(page.assets) == 3
+    assert len(calls) == 1  # 修复前逐资产解析 → 每页 3 次
+    # 显式传入的 config_sizes 生效：资产转换与期望组件同口径
+    assert all(r.role == ResourceRole.ORIGINAL_IMAGE for a in page.assets for r in a.resources)
+
+
 def test_build_download_metadata_provider_fallback(tmp_path):
     """C2: 进程重启后注册表为空 → 经持久化 metadata 恢复 URL。"""
     adapter, _ = _authenticated_adapter(tmp_path)

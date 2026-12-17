@@ -80,3 +80,66 @@ def test_ui_language_persisted_and_validated(sched_client):
     from backend.app.channel.telegram import resolve_ui_language
 
     assert resolve_ui_language(container) == "en"
+
+
+def test_scrub_background_and_status(sched_client):
+    """校验后台执行：POST 立即返回，GET 轮询读到运行态与最终结果。"""
+    import time
+
+    c, _container, _sched = sched_client
+    headers = login(c)
+    r = c.post("/api/v1/verifications", headers=headers)
+    assert r.status_code == 202
+    assert r.json()["status"] in ("scheduled", "running")
+    # 轮询至完成（空库批很快）
+    deadline = time.monotonic() + 10
+    status_json = None
+    while time.monotonic() < deadline:
+        status_json = c.get("/api/v1/verifications", headers=headers).json()
+        if not status_json["running"] and status_json["report"] is not None:
+            break
+        time.sleep(0.1)
+    assert status_json is not None
+    assert status_json["running"] is False
+    assert status_json["report"] is not None
+    assert "checked" in status_json["report"] and "corrupt" in status_json["report"]
+    # 已完成后再次触发：幂等成功
+    r = c.post("/api/v1/verifications", headers=headers)
+    assert r.status_code == 202
+    assert r.json()["status"] in ("scheduled", "running")
+
+
+def test_photo_size_persisted_and_validated(sched_client):
+    """photo-size（按账号的照片版本）可写可读；非法值 400；original 恒纳管。"""
+    c, container, _sched = sched_client
+    headers = login(c)
+    account_id = container.account_id
+    r = c.put(
+        "/api/v1/photo-size",
+        json={"account_id": account_id, "sizes": ["adjusted"]},
+        headers=headers,
+    )
+    assert r.status_code == 200
+    # original 强制纳入：存储值即生效值
+    assert r.json()["sizes"] == ["original", "adjusted"]
+    r = c.get(f"/api/v1/photo-size?account_id={account_id}", headers=headers)
+    assert r.json()["sizes"] == ["original", "adjusted"]
+    # 非法值（未开放值 / 空数组 / 非数组）→ 400
+    for bad in (["heic"], [], "original"):
+        r = c.put(
+            "/api/v1/photo-size",
+            json={"account_id": account_id, "sizes": bad},
+            headers=headers,
+        )
+        assert r.status_code == 400
+    # 容器 provider 按账号现读 DB（返回 vendor 角色键展开集）
+    assert container._photo_sizes_for(account_id) == {"original", "adjusted"}
+    # 未配置账号回退默认（original/original_alt/adjusted/live_motion_original）
+    assert container._photo_sizes_for(account_id + 100) == {
+        "original",
+        "original_alt",
+        "adjusted",
+        "live_motion_original",
+    }
+    # None = 全部账号并集（URL 刷新兜底；仅一个账号有配置 → 并集即其配置）
+    assert container._photo_sizes_for(None) == {"original", "adjusted"}

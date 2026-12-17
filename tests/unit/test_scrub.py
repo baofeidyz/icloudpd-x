@@ -150,3 +150,53 @@ def test_rotation_wraps_around_when_anchor_is_at_tail(env):
     checked_counts = [svc.run().checked for _ in range(6)]
     assert all(c > 0 for c in checked_counts)
     assert sum(checked_counts) >= total
+
+
+def test_trigger_scrub_reentry_guard(tmp_path):
+    """scrub 防重入唯一入口回归：后台运行期间，调度器/Telegram 的同步入口
+    （trigger_scrub）与 WebUI 后台入口幂等返回 running，绝不并发第二个 run
+    （并发会交错同一 _anchor 键集游标，产生重复修复任务）。"""
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from backend.app.service import ServiceContainer
+
+    container = ServiceContainer(db_url=f"sqlite+pysqlite:///{tmp_path/'scrub-guard.db'}")
+    release = threading.Event()
+    started = threading.Event()
+    entries: list[int] = []
+
+    def _slow_run():
+        entries.append(1)
+        started.set()
+        release.wait(5)
+        return SimpleNamespace(checked=3, corrupt=[], missing_on_disk=[], repair_task_ids=[])
+
+    container.scrub = SimpleNamespace(run=_slow_run)
+
+    bg = container.trigger_scrub_background()
+    assert bg["status"] == "scheduled"
+    assert started.wait(5)
+
+    # 运行期间：同步入口（调度器 _monthly_scrub / Telegram _cmd_scrub 路径）幂等
+    sync = container.trigger_scrub()
+    assert sync["status"] == "running"
+    # WebUI 后台入口同样幂等
+    assert container.trigger_scrub_background()["status"] == "running"
+    assert len(entries) == 1  # 第二个 run 从未启动（防重入生效）
+
+    release.set()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        with container._scrub_lock:
+            if not container._scrub_running:
+                break
+        time.sleep(0.05)
+    assert container.last_scrub_report is not None
+    assert container.last_scrub_report["checked"] == 3
+    assert len(entries) == 1
+
+    # 运行结束后同步入口恢复正常执行
+    assert container.trigger_scrub()["checked"] == 3
+    assert len(entries) == 2
