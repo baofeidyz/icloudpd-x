@@ -3,6 +3,7 @@
 // 策略：全部可选启用；注册 ≥1 把通行密钥后密码登录整体禁用（删最后一把自动恢复）；
 // 本页不提供任何「重置/恢复」入口——因素全丢 = 清空 config_dir 重建（诚实披露）。
 import { ref, computed, onMounted } from 'vue'
+import QRCode from 'qrcode'
 import { api } from '../api'
 import { useI18n } from '../i18n'
 import { registerPasskey, webauthnAvailable } from '../webauthn'
@@ -19,6 +20,7 @@ const error = ref('')
 // TOTP 绑定流程状态
 const setupSecret = ref('')
 const setupUri = ref('')
+const setupQr = ref('') // 二维码 data URL（本地生成，不走网络）
 const confirmCode = ref('')
 const disableCode = ref('')
 
@@ -60,6 +62,7 @@ async function totpSetup() {
     const r = await api.post<{ secret: string; otpauth_uri: string }>('/api/v1/auth/totp/setup')
     setupSecret.value = r.secret
     setupUri.value = r.otpauth_uri
+    setupQr.value = await QRCode.toDataURL(r.otpauth_uri, { width: 180, margin: 1 })
   } catch (e: any) {
     error.value = e.message ?? String(e)
   }
@@ -71,6 +74,7 @@ async function totpConfirm() {
     await api.post('/api/v1/auth/totp/confirm', { code: confirmCode.value })
     setupSecret.value = ''
     setupUri.value = ''
+    setupQr.value = ''
     confirmCode.value = ''
     flash(t('v.sec.totpEnabled'))
     await refresh()
@@ -167,9 +171,14 @@ const hasPasskeys = computed(() => passkeys.value.length > 0)
       <p class="sec-note">{{ t('v.sec.totpIntro') }}</p>
       <button v-if="!setupSecret" class="btn" @click="totpSetup">{{ t('v.sec.totpSetup') }}</button>
       <template v-else>
-        <p class="sec-note">{{ t('v.sec.totpScan') }}</p>
-        <code class="sec-secret">{{ setupUri }}</code>
-        <p class="sec-note">{{ t('v.sec.totpManual') }} <code class="sec-secret">{{ setupSecret }}</code></p>
+        <div class="totp-setup">
+          <img v-if="setupQr" :src="setupQr" alt="TOTP QR code" class="totp-qr" />
+          <div class="totp-links">
+            <p class="sec-note">{{ t('v.sec.totpScan') }}</p>
+            <code class="sec-secret">{{ setupUri }}</code>
+            <p class="sec-note">{{ t('v.sec.totpManual') }} <code class="sec-secret">{{ setupSecret }}</code></p>
+          </div>
+        </div>
         <div style="display: flex; gap: 0.6rem; margin-top: 0.6rem">
           <input v-model="confirmCode" class="input" inputmode="numeric" maxlength="6" :placeholder="t('v.sec.totpCodePlaceholder')" style="max-width: 10rem; letter-spacing: 0.3em; text-align: center" />
           <button class="btn primary" :disabled="confirmCode.length !== 6" @click="totpConfirm">{{ t('v.sec.totpConfirm') }}</button>
@@ -245,4 +254,12 @@ const hasPasskeys = computed(() => passkeys.value.length > 0)
   border-bottom: 1px solid var(--glass-border);
 }
 .sec-created { color: var(--text-dim); font-size: 0.72rem; }
+.totp-setup {
+  display: flex; align-items: flex-start; gap: 1.2rem; flex-wrap: wrap;
+}
+.totp-qr {
+  width: 180px; height: 180px; border-radius: 12px;
+  background: #fff; padding: 8px; flex-shrink: 0;
+}
+.totp-links { min-width: 0; }
 </style>
