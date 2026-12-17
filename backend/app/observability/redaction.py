@@ -89,3 +89,12 @@ def configure_root_logging(level: int = logging.INFO) -> None:
     # pyicloud_ipd / icloudpd 的 logger 也统一走根 handler
     for name in ("pyicloud_ipd", "icloudpd"):
         logging.getLogger(name).addHandler(logging.NullHandler())
+
+
+def mask_username(username: str) -> str:
+    """Apple ID 脱敏展示名：j***@icloud.com（与 api/common._mask_username 同一语义）。"""
+    if "@" in username:
+        local, _, domain = username.partition("@")
+        head = local[:1] if local else "*"
+        return f"{head}***@{domain}"
+    return f"{username[:1]}***" if username else "account"

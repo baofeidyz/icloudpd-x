@@ -115,7 +115,13 @@ async function passkeyRegister() {
   } catch (e: any) {
     // 用户取消（NotAllowed）不当作错误展示
     if (e.name === 'NotAllowedError') return
-    error.value = e.message ?? String(e)
+    // 浏览器 WebAuthn 原生报错（如 Safari "This is an invalid domain."）不透传英文原文，
+    // 按类型映射为本地化的环境说明（需 localhost / HTTPS 且域名匹配）
+    if (e instanceof DOMException || /domain|insecure|allowed/i.test(e.message ?? '')) {
+      error.value = t('v.sec.passkeyEnvError')
+    } else {
+      error.value = e.message ?? String(e)
+    }
   } finally {
     registering.value = false
   }
