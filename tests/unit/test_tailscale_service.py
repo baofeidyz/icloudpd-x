@@ -123,13 +123,35 @@ def test_status_permission_keyword(fake_cli: dict) -> None:
     assert svc._classify_failure("Failed to connect to local tailscaled") == "no-socket"
 
 
+def test_cmd_prefix_sudo_toggle() -> None:
+    """TS_CLI_SUDO=true 时经 sudo -n 以 root 执行 CLI（容器降权部署）。"""
+    base = dict(
+        enabled=True, mode="builtin", socket="/tmp/s.sock", extra_args="", serve_port=7788
+    )
+    assert TailscaleConfig(**base).cmd_prefix() == []
+    assert TailscaleConfig(sudo=True, **base).cmd_prefix() == ["sudo", "-n"]
+
+
+def test_status_null_ips_needslogin(
+    fake_cli: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """未登录时 status --json 返回 "TailscaleIPs": null，不得崩溃（曾抛 TypeError）。"""
+    _set_status(fake_cli, monkeypatch, '{"BackendState": "NeedsLogin", "TailscaleIPs": null}')
+    snap = _service(fake_cli).status()
+    assert snap["available"] is True
+    assert snap["running"] is False
+    assert snap["ipv4"] is None
+
+
 # ---------- 登录状态机 ----------
 
 def test_login_full_flow(fake_cli: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    """真实 tailscale 把认证 URL 打到 stderr：stderr 路径必须解析出 url-ready。"""
     url_file = fake_cli["tmp"] / "url.txt"
     url_file.write_text("https://login.tailscale.com/a/abc123def")
     monkeypatch.setenv("TS_UP_URL_FILE", str(url_file))
     monkeypatch.setenv("TS_UP_SLEEP", "30")
+    monkeypatch.delenv("TS_UP_URL_STREAM", raising=False)  # 默认 stderr
 
     svc = _service(fake_cli)
     snap = svc.start_login()
@@ -138,6 +160,21 @@ def test_login_full_flow(fake_cli: dict, monkeypatch: pytest.MonkeyPatch) -> Non
     snap = _wait_state(svc, "url-ready")
     assert snap["state"] == "url-ready"
     assert snap["url"] == "https://login.tailscale.com/a/abc123def"
+
+
+def test_login_url_from_stdout_fallback(fake_cli: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    """兜底：个别版本/封装把 URL 打到 stdout 时也要能解析。"""
+    url_file = fake_cli["tmp"] / "url.txt"
+    url_file.write_text("https://login.tailscale.com/a/stdout42")
+    monkeypatch.setenv("TS_UP_URL_FILE", str(url_file))
+    monkeypatch.setenv("TS_UP_SLEEP", "30")
+    monkeypatch.setenv("TS_UP_URL_STREAM", "stdout")
+
+    svc = _service(fake_cli)
+    svc.start_login()
+    snap = _wait_state(svc, "url-ready")
+    assert snap["state"] == "url-ready"
+    assert snap["url"] == "https://login.tailscale.com/a/stdout42"
 
     # 用户完成认证：daemon 状态切 Running → poll 判 running 并清理进程
     _set_status(fake_cli, monkeypatch, _status_json(state="Running"))
@@ -206,6 +243,67 @@ def test_auth_url_never_logged(
 
 
 # ---------- 登出 / serve ----------
+
+def test_login_success_auto_serves(fake_cli: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    """网页登录成功后自动开启 serve（entrypoint 只覆盖启动路径，未登录时必失败）。"""
+    url_file = fake_cli["tmp"] / "url.txt"
+    url_file.write_text("https://login.tailscale.com/a/autoserve")
+    monkeypatch.setenv("TS_UP_URL_FILE", str(url_file))
+    monkeypatch.setenv("TS_UP_SLEEP", "30")
+
+    svc = _service(fake_cli)
+    svc.start_login()
+    assert _wait_state(svc, "url-ready")["state"] == "url-ready"
+    # 用户完成授权：daemon 切 Running → finalize 判定登录成功 → 自动 serve
+    _set_status(fake_cli, monkeypatch, _status_json(state="Running"))
+    snap = _wait_state(svc, "running")
+    assert snap["state"] == "running"
+    # serve --bg 已被自动调用（argv 日志逐参数一行）
+    with open(fake_cli["log_file"]) as f:
+        assert "--bg" in f.read()
+
+
+def test_auto_serve_reconfigures_stale_hostname(
+    fake_cli: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """serve 记录挂在旧主机名上（容器曾用随机 ID）→ reset 后按现名重配。"""
+    url_file = fake_cli["tmp"] / "url.txt"
+    url_file.write_text("https://login.tailscale.com/a/stale")
+    monkeypatch.setenv("TS_UP_URL_FILE", str(url_file))
+    monkeypatch.setenv("TS_UP_SLEEP", "30")
+    # serve status 返回旧主机名的记录（status fixture 的 dns 是 box.tailnet.ts.net → 不匹配）
+    serve_file = fake_cli["tmp"] / "serve.json"
+    serve_file.write_text(
+        '{"Web": {"609ae4dbbd75.manee-qilin.ts.net:443": {"Handlers": {}}}}'
+    )
+    monkeypatch.setenv("TS_SERVE_FILE", str(serve_file))
+
+    svc = _service(fake_cli)
+    svc.start_login()
+    assert _wait_state(svc, "url-ready")["state"] == "url-ready"
+    _set_status(fake_cli, monkeypatch, _status_json(state="Running"))
+    snap = _wait_state(svc, "running")
+    assert snap["state"] == "running"
+    with open(fake_cli["log_file"]) as f:
+        log = f.read()
+    assert "reset" in log and "--bg" in log  # 先清残留再重配
+
+
+def test_auto_serve_disabled(fake_cli: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    url_file = fake_cli["tmp"] / "url.txt"
+    url_file.write_text("https://login.tailscale.com/a/noserve")
+    monkeypatch.setenv("TS_UP_URL_FILE", str(url_file))
+    monkeypatch.setenv("TS_UP_SLEEP", "30")
+
+    svc = _service(fake_cli)
+    svc._cfg.serve_auto = False
+    svc.start_login()
+    assert _wait_state(svc, "url-ready")["state"] == "url-ready"
+    _set_status(fake_cli, monkeypatch, _status_json(state="Running"))
+    snap = _wait_state(svc, "running")
+    assert snap["state"] == "running"
+    with open(fake_cli["log_file"]) as f:
+        assert "--bg" not in f.read()  # serve_auto=False：登录成功也不调 serve
 
 def test_logout_requires_running(fake_cli: dict) -> None:
     with pytest.raises(TailscaleError) as ei:

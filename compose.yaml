@@ -4,6 +4,8 @@ services:
     build: .
     image: icloudpd-x:latest
     container_name: icloud-backup
+    # 固定容器主机名：默认是随机容器 ID（如 609ae4dbbd75），影响 shell 提示符与日志辨识
+    hostname: icloudpd-x
     restart: unless-stopped
     ports:
       - '127.0.0.1:7788:7788'
@@ -17,15 +19,16 @@ services:
       # 仍可防目录被备份/同步时裸露明文。建议用 env_file 引入，勿提交进仓库。
       # 32 字节 hex 生成：openssl rand -hex 32
       # ICLOUDPD_MASTER_KEY: '6b9f...'
-      # —— 远程访问：内置 Tailscale（可选，默认关闭）——
-      # 启用后在 WebUI「远程访问」页点击登录即可完成认证（也可用 auth key 静默登录）。
+      # —— 远程访问：内置 Tailscale（默认启用，设 'false' 可关闭）——
+      # 在 WebUI「远程访问」页点击登录即可完成认证（也可用 auth key 静默登录）。
       # auth key 在 https://login.tailscale.com/admin/settings/keys 生成；
       # 建议用 env_file 引入，勿把明文 key 提交进仓库。
-      # TAILSCALE_ENABLED: 'true'
+      # TAILSCALE_ENABLED: 'true'           # 默认 true；不需要 Tailscale 时设 'false'
       # TAILSCALE_MODE: 'auto'              # auto（默认，自动检测外部插件 socket）/ builtin / external
       # TAILSCALE_AUTH_KEY: 'tskey-auth-xxxxxxxx'
       # TAILSCALE_EXTRA_ARGS: ''            # 如 '--advertise-exit-node'、'--ssh'
       # TAILSCALE_STATE_DIR: /config/.tailscale
+      # TAILSCALE_HOSTNAME: 'icloudpd-x'    # tailnet 里的节点名/MagicDNS 前缀，默认 icloudpd-x
       # TAILSCALE_USERSPACE: 'true'         # 默认 true，Unraid 等无 /dev/net/tun 环境可用
       # TAILSCALE_SERVE: 'true'             # tailscale serve：WebUI 以 HTTPS 暴露到 tailnet（仅 builtin 模式）
       # TAILSCALE_SERVE_PORT: '7788'        # 不填默认与 PORT 一致

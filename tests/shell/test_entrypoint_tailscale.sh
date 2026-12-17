@@ -37,12 +37,13 @@ EOF
 cat > "$MOCKBIN/tailscaled" <<'EOF'
 #!/bin/sh
 # 解析 --socket=PATH，用 python3 建真实 unix socket 文件（[ -S ] 判定需要）后退出；
-# socket 文件在进程退出后仍保留为 socket inode。
+# socket 文件在进程退出后仍保留为 socket inode。argv 记入日志供断言。
 for a in "$@"; do
   case "$a" in
     --socket=*) SOCK="${a#--socket=}" ;;
   esac
 done
+printf '%s\n' "$@" >> "$FAKE_TS_LOG"
 python3 - "$SOCK" <<'PY'
 import os, socket, sys
 p = sys.argv[1]
@@ -95,7 +96,7 @@ run_ts() {  # $@ = 要执行的 entrypoint 函数名
     export ENTRYPOINT_SKIP_MAIN=1
     export TS_SOCKET="$SOCK"
     export TAILSCALE_STATE_DIR="$TSSTATE"
-    export PGID=1000
+    export PGID="${PGID:-1000}"
     export FAKE_TS_LOG
     : > "$FAKE_TS_LOG"
     # shellcheck disable=SC1090
@@ -163,6 +164,85 @@ FAKE_TS_UP_URL='https://login.tailscale.com/a/secrettoken' \
 check "F1 auth key 经 CLI 参数传递" grep -q "tskey-auth-SECRET123" "$FAKE_TS_LOG"
 check_not "F2 auth key 不出现在日志" grep -q "tskey-auth-SECRET123" "$TMP/last_log"
 check_not "F3 认证 URL 不出现在日志" grep -q "login.tailscale.com/a/" "$TMP/last_log"
+
+# G. operator 设置：builtin 下 root 阶段设置 operator；external 下不动宿主机 daemon
+rm -f "$SOCK"; rm -f "$FAKE_TS_LOG"
+TAILSCALE_MODE=builtin FAKE_TS_STATUS_RC=0 run_ts start_tailscale
+check "G1 builtin 设置 operator" grep -q -- "--operator=" "$FAKE_TS_LOG"
+check "G2 operator 日志提示" grep -q "operator 已设为" "$TMP/last_log"
+# operator 必须在 serve 之后设置（serve 内部 Start 会重置 prefs 清掉 OperatorUser）
+SERVE_LINE=$(grep -n "serve" "$TMP/last_log" | head -1 | cut -d: -f1)
+OP_LINE=$(grep -n "operator 已设为" "$TMP/last_log" | head -1 | cut -d: -f1)
+check "G4 operator 在 serve 之后设置" test -n "$SERVE_LINE" -a -n "$OP_LINE" -a "$SERVE_LINE" -lt "$OP_LINE"
+
+rm -f "$SOCK"; rm -f "$FAKE_TS_LOG"
+TAILSCALE_MODE=external FAKE_TS_STATUS_RC=0 run_ts start_tailscale
+check_not "G3 external 不设置 operator（daemon 属宿主机）" grep -q -- "--operator=" "$FAKE_TS_LOG"
+
+# H. 运行时用户重建：镜像预建系统用户 icloudx（uid 999）必须先删后建，uid 对齐 PUID
+cat > "$MOCKBIN/userdel" <<'EOF'
+#!/bin/sh
+printf 'userdel %s\n' "$*" >> "$USER_CMDS_LOG"
+exit 0
+EOF
+cat > "$MOCKBIN/groupdel" <<'EOF'
+#!/bin/sh
+printf 'groupdel %s\n' "$*" >> "$USER_CMDS_LOG"
+exit 0
+EOF
+cat > "$MOCKBIN/groupadd" <<'EOF'
+#!/bin/sh
+printf 'groupadd %s\n' "$*" >> "$USER_CMDS_LOG"
+exit 0
+EOF
+cat > "$MOCKBIN/useradd" <<'EOF'
+#!/bin/sh
+printf 'useradd %s\n' "$*" >> "$USER_CMDS_LOG"
+exit 0
+EOF
+chmod +x "$MOCKBIN"/userdel "$MOCKBIN"/groupdel "$MOCKBIN"/groupadd "$MOCKBIN"/useradd
+
+rm -f "$SOCK"; rm -f "$FAKE_TS_LOG"
+USER_CMDS_LOG="$TMP/user_cmds.log"
+: > "$USER_CMDS_LOG"
+export USER_CMDS_LOG
+PUID=1100 PGID=1100 run_ts ensure_runtime_user
+check "H1 先删除镜像预建用户" grep -q "^userdel icloudx" "$USER_CMDS_LOG"
+check "H2 groupadd 按 PGID 重建" grep -q "groupadd -o -g 1100" "$USER_CMDS_LOG"
+check "H3 useradd 按 PUID 重建" grep -q "useradd -o -u 1100" "$USER_CMDS_LOG"
+DEL_LINE=$(grep -n "^userdel" "$USER_CMDS_LOG" | head -1 | cut -d: -f1)
+ADD_LINE=$(grep -n "^useradd" "$USER_CMDS_LOG" | head -1 | cut -d: -f1)
+check "H4 删除先于重建" test -n "$DEL_LINE" -a -n "$ADD_LINE" -a "$DEL_LINE" -lt "$ADD_LINE"
+
+# I. grant_cli_sudo：写 sudoers（限定二进制+socket）并通过校验；visudo 失败则回退
+cat > "$MOCKBIN/visudo" <<'EOF'
+#!/bin/sh
+case "$*" in
+  *-c*) exit "${FAKE_VISUDO_RC:-0}" ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$MOCKBIN/visudo"
+
+rm -f "$SOCK"; rm -f "$FAKE_TS_LOG"
+SUDOERS="$TMP/sudoers-test"
+FAKE_VISUDO_RC=0 PGID=1000 TS_SUDOERS_FILE="$SUDOERS" run_ts grant_cli_sudo
+check "I1 写入 sudoers 规则" grep -q "^icloudx ALL=(root) NOPASSWD: /usr/bin/tailscale --socket=$SOCK \*$" "$SUDOERS"
+check "I2 成功日志" grep -q "已授权 WebUI" "$TMP/last_log"
+
+rm -f "$SUDOERS"
+FAKE_VISUDO_RC=1 PGID=1000 TS_SUDOERS_FILE="$SUDOERS" run_ts grant_cli_sudo
+check "I3 visudo 校验失败删除文件" test ! -e "$SUDOERS"
+check "I4 失败告警日志" grep -q "sudoers 校验失败" "$TMP/last_log"
+
+# J. 节点主机名：默认 icloudpd-x（容器主机名是随机 ID，MagicDNS 名不可读）；可覆盖
+rm -f "$SOCK"; rm -f "$FAKE_TS_LOG"
+PGID=1000 run_ts start_builtin_daemon
+check "J1 默认主机名 icloudpd-x" grep -q -- "--hostname=icloudpd-x" "$FAKE_TS_LOG"
+
+rm -f "$SOCK"; rm -f "$FAKE_TS_LOG"
+TAILSCALE_HOSTNAME=mybox PGID=1000 run_ts start_builtin_daemon
+check "J2 TAILSCALE_HOSTNAME 覆盖生效" grep -q -- "--hostname=mybox" "$FAKE_TS_LOG"
 
 # 汇总
 if [ "$FAILURES" -ne 0 ]; then
