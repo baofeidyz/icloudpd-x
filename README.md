@@ -25,7 +25,7 @@ npm ci --prefix frontend && npm run build --prefix frontend   # 生成前端产�
 docker compose up -d --build
 ```
 
-访问 `http://127.0.0.1:8090`。**Unraid 部署见 [docs/deployment-unraid.md](docs/deployment-unraid.md)**。
+访问 `http://127.0.0.1:7788`。**Unraid 部署见 [docs/deployment-unraid.md](docs/deployment-unraid.md)**。
 
 ### 使用流程（全程 WebUI，无终端操作）
 
