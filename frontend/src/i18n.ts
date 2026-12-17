@@ -2,6 +2,7 @@
 // 字典来源：baseDicts（本文件）+ viewDicts（i18n-views.ts，视图层键，"v." 前缀）。
 import { ref } from 'vue'
 import { viewDicts, type Locale } from './i18n-views'
+import { api } from './api'
 
 export type { Locale }
 
@@ -941,6 +942,9 @@ function dictFor(locale: Locale): Record<string, string> {
 export function setLocale(l: Locale): void {
   locale.value = l
   localStorage.setItem(STORAGE_KEY, l)
+  // 语种同步到后端：Telegram 命令菜单说明跟随页面语言。
+  // fire-and-forget：非管理员/离线时静默失败，绝不阻断语言切换本身。
+  api.patch('/api/v1/settings', { ui_language: l }).catch(() => {})
 }
 
 export function t(key: string, params?: Record<string, string | number>): string {

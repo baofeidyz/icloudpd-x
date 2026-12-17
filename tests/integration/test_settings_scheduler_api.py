@@ -64,3 +64,19 @@ def test_settings_read_back_after_patch(sched_client):
     headers = login(c)
     c.patch("/api/v1/settings", json={"scrub_interval_days": 90}, headers=headers)
     assert c.get("/api/v1/settings", headers=headers).json()["scrub_interval_days"] == 90
+
+
+def test_ui_language_persisted_and_validated(sched_client):
+    """ui_language（Telegram 菜单语种）可写可读；非法值 400。"""
+    c, container, _sched = sched_client
+    headers = login(c)
+    r = c.patch("/api/v1/settings", json={"ui_language": "en"}, headers=headers)
+    assert r.status_code == 200
+    r = c.patch("/api/v1/settings", json={"ui_language": "fr"}, headers=headers)
+    assert r.status_code == 400
+    # 读回（GET 返回 JSON 解析后的字符串）
+    assert c.get("/api/v1/settings", headers=headers).json()["ui_language"] == "en"
+    # Telegram 菜单按该语言解析
+    from backend.app.channel.telegram import resolve_ui_language
+
+    assert resolve_ui_language(container) == "en"
