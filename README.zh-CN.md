@@ -4,8 +4,15 @@
 
 # icloudpd-x — 可靠的 iCloud 照片备份
 
-基于 [icloudpd](https://github.com/icloud-photos-downloader/icloud_photos_downloader) 上游能力的独立 Docker 备份服务。
-核心目标：**避免下载进程提前退出却误报完成** —— 扫描可信、任务可恢复、校验诚实。
+[icloudpd](https://github.com/icloud-photos-downloader/icloud_photos_downloader)（icloud-photos-downloader）的增强版：
+同样的成熟下载引擎，套上一层完全托管的使用体验。
+
+- **全程 WebUI 或 Telegram Bot 操作** —— 登录、2FA、备份范围、调度、校验，无需终端
+- **内置 Tailscale** —— 浏览器一键登录并自动获得 HTTPS 证书，无需公网端口、无需自建反代
+- **多国语言界面** —— 简体中文、繁體中文、English、日本語、한국어
+- **对图库做真实盘点** —— 备份进度实时可见、五级文件校验、诚实的完成结论，绝无盲目"已完成"
+
+核心原则：**避免下载进程提前退出却误报完成** —— 扫描可信、任务可恢复、校验诚实。
 
 ## 界面预览
 

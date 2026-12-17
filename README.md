@@ -4,9 +4,16 @@
 
 # icloudpd-x — Reliable iCloud Photos Backup
 
-A standalone Docker backup service built on the capabilities of
-[icloudpd](https://github.com/icloud-photos-downloader/icloud_photos_downloader).
-Core goal: **prevent download processes from exiting early while reporting success** —
+An enhanced [icloudpd](https://github.com/icloud-photos-downloader/icloud_photos_downloader)
+(icloud-photos-downloader): the same proven download engine, wrapped in a fully
+managed experience.
+
+- **Everything from the WebUI or a Telegram Bot** — login, 2FA, scope, scheduling, verification; no terminal required
+- **Built-in Tailscale** — one-click login from your browser with an automatic HTTPS certificate; no public ports, no reverse proxy to configure
+- **Multi-language UI** — English, 简体中文, 繁體中文, 日本語, 한국어
+- **A real inventory of your photo library** — live backup progress, five-level file verification and honest completion verdicts, never a blind "done"
+
+Core principle: **prevent download processes from exiting early while reporting success** —
 trustworthy scans, resumable tasks, honest verification.
 
 ## Screenshots
