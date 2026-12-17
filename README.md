@@ -1,25 +1,42 @@
+<p align="center">
+  <b>English</b> | <a href="README.zh-CN.md">简体中文</a>
+</p>
+
 # icloudpd-x — Reliable iCloud Photos Backup
 
-基于 [icloudpd](https://github.com/icloud-photos-downloader/icloud_photos_downloader) 上游能力的独立 Docker 备份服务。
-核心目标：**避免下载进程提前退出却误报完成** —— 扫描可信、任务可恢复、校验诚实。
+A standalone Docker backup service built on the capabilities of
+[icloudpd](https://github.com/icloud-photos-downloader/icloud_photos_downloader).
+Core goal: **prevent download processes from exiting early while reporting success** —
+trustworthy scans, resumable tasks, honest verification.
 
-## 特性
+## Screenshots
 
-- 全量扫描云端资源并建立持久化不可变清单（offset 分页 + 云端计数交叉验证）
-- 按资源身份及版本计算云端与本地差异（不信任数据库状态，核验磁盘实况）
-- 独立下载任务：lease 认领、指数退避重试、429 限流暂停、容器重启恢复
-- 五级校验模型（UNVERIFIED → REMOTE_HASH_VERIFIED）+ 周期性 scrub
-- WebUI 展示真实进度与**有条件的**备份结论（绝无无条件"全部永久完整"）
-- 旧 icloudpd 目录只读迁移（dry-run 先行，不移动不删除）
-- Telegram Bot 远程操控（白名单命令全集 + 客户端菜单按钮）+ WebUI 页面配置与 chat_id 自动发现；状态与事件推送与 WebUI SSE 同源
-- 默认单向备份，绝不删除云端或本地原始文件
+| Dashboard (real progress, conditional backup verdicts) | iCloud Auth (full WebUI flow, incl. 2FA) |
+|---|---|
+| ![Dashboard](docs/screenshots/dashboard-en.jpg) | ![iCloud Auth](docs/screenshots/auth-en.jpg) |
 
-架构见 [ARCHITECTURE.md](ARCHITECTURE.md)；上游审计见 [docs/upstream-audit.md](docs/upstream-audit.md)；
-关键决策见 [docs/adr.md](docs/adr.md)。
+| Scans & Tasks | Verification Report | Telegram Remote Control |
+|---|---|---|
+| ![Scans](docs/screenshots/scans-en.jpg) | ![Verify](docs/screenshots/verify-en.jpg) | ![Telegram](docs/screenshots/telegram-en.jpg) |
 
-## 快速开始（Docker Compose）
+## Features
 
-**方式 1：从 GHCR 拉取官方镜像（推荐）**——多架构（amd64/arm64），CI 在推送 `v*` tag 后自动发布：
+- Full cloud scan with a persistent, immutable inventory (offset pagination + cloud count cross-check)
+- Cloud-vs-local diff by asset identity and version (never trusts database state; verifies the disk)
+- Independent download tasks: lease claiming, exponential backoff retries, 429 rate-limit pause, container-restart recovery
+- Five-level verification model (UNVERIFIED → REMOTE_HASH_VERIFIED) + periodic scrub
+- WebUI shows real progress and **conditional** backup verdicts (never an unconditional "everything is forever complete")
+- Read-only migration from existing icloudpd directories (dry-run first; never moves or deletes)
+- Telegram Bot remote control (full whitelisted command set + client menu button) with WebUI-based setup and automatic chat_id discovery; status/event pushes share the same event source as the WebUI SSE
+- One-way backup by default — never deletes anything in the cloud or on local disk
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for architecture, [docs/upstream-audit.md](docs/upstream-audit.md)
+for the upstream audit, and [docs/adr.md](docs/adr.md) for key decisions.
+
+## Quick Start (Docker Compose)
+
+**Option 1: Pull the official image (recommended)** — multi-arch (amd64/arm64), CI publishes
+to both GHCR and Docker Hub on `v*` tags:
 
 ```bash
 docker run -d --name icloud-backup --restart unless-stopped \
@@ -29,183 +46,222 @@ docker run -d --name icloud-backup --restart unless-stopped \
   -v /mnt/user/appdata/icloudpd-x/database:/database \
   -v /mnt/user/photos:/photos \
   ghcr.io/baofeidyz/icloudpd-x:latest
+# Also mirrored on Docker Hub: docker.io/baofeidyz/icloudpd-x:latest
 ```
 
-> 镜像在推送 GitHub tag 后才可用（此前请用方式 2）。Unraid 用户可用 CA 模板一键安装，见 [docs/deployment-unraid.md](docs/deployment-unraid.md)。
+> Images become available after a GitHub tag is pushed (use Option 2 before that).
+> Unraid users can install via a CA template, see [docs/deployment-unraid.md](docs/deployment-unraid.md).
 
-**方式 2：本地构建**
+**Option 2: Build locally**
 
 ```bash
-git clone <this-repo> && cd icloudpd-x
-npm ci --prefix frontend && npm run build --prefix frontend   # 生成前端产物
+git clone https://github.com/baofeidyz/icloudpd-x && cd icloudpd-x
+npm ci --prefix frontend && npm run build --prefix frontend   # build the frontend
 docker compose up -d --build
 ```
 
-访问 `http://127.0.0.1:7788`。**Unraid 部署见 [docs/deployment-unraid.md](docs/deployment-unraid.md)**。
+Open `http://127.0.0.1:7788`. **For Unraid deployment see [docs/deployment-unraid.md](docs/deployment-unraid.md)**.
 
-### 使用流程（全程 WebUI，无终端操作）
+### Workflow (entirely in the WebUI, no terminal required)
 
-1. 首次打开 → 设置管理员密码
-   - **登录安全**（可选增强）：TOTP 双因素（验证器 App）与通行密钥（Passkey，需 HTTPS 或 localhost）
-     可在「登录安全」页绑定；注册通行密钥后密码登录自动禁用（删全部通行密钥自动恢复）
-   - **不提供管理员密码重置**：无任何"忘记密码"入口。全部登录凭证（密码 / TOTP / 通行密钥）
-     同时丢失时，唯一恢复方式是停止服务、清空 `config` 目录后重新初始化；
-     备份进度数据在 `database` 目录，不受影响
-2. 「iCloud 认证」页 → 输入 Apple ID 和**登录密码** → 手机收到验证码后输入 → 状态变为 AUTHENTICATED
-   （密码仅写入受限文件 `/config/apple-id-password`，0600，不入日志）
-   - 账户需开启「设置 > Apple ID > iCloud > **在网络上访问 iCloud 数据**」并**关闭高级数据保护（ADP）**，否则 Apple 返回 ACCESS_DENIED（上游要求）
-   - 登录须使用 **Apple ID 主密码**，且账户已开启双重认证（2FA）；**App 专用密码不适用于 iCloud 照片，无法登录**（上游 icloudpd 同样不支持，见 [issue #948](https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues/948)）
-3. 仪表盘 → 立即扫描 → 自动生成下载计划并开始同步
-4. 全部任务完成后系统自动触发确认扫描；两次扫描一致且全部校验达标后才显示
-   **"已验证备份（范围 / 时间点 / 校验等级）"**——这是本系统唯一的"完成"表述
+1. First open → set the admin password
+   - **Login hardening** (optional): TOTP two-factor (authenticator app) and passkeys
+     (requires HTTPS or localhost) can be bound on the "Security" page. Once a passkey is
+     registered, password login is disabled automatically (restored when all passkeys are removed)
+   - **No admin password reset**: there is no "forgot password" path. If all credentials
+     (password / TOTP / passkey) are lost at once, the only recovery is to stop the service,
+     wipe the `config` directory, and re-initialize; backup progress lives in the `database`
+     directory and is unaffected
+2. "iCloud Auth" page → enter your Apple ID and **login password** → enter the verification
+   code sent to your devices → status becomes AUTHENTICATED
+   (the password is written only to the restricted file `/config/apple-id-password`, mode 0600, never logged)
+   - The account must enable "Settings > Apple ID > iCloud > **Access iCloud Data on the Web**"
+     and **disable Advanced Data Protection (ADP)**, or Apple returns ACCESS_DENIED (upstream requirement)
+   - Login requires the **primary Apple ID password** with two-factor authentication (2FA) enabled;
+     **app-specific passwords do not work for iCloud Photos** (upstream icloudpd doesn't support
+     them either, see [issue #948](https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues/948))
+3. Dashboard → Scan now → download tasks are generated automatically and syncing starts
+4. When all tasks finish, a confirmation scan is triggered automatically. Only after two
+   consecutive identical scans and all verifications passing does the system show
+   **"Verified backup (scope / point-in-time / verification level)"** — the only "done" wording this system ever uses
 
-### 旧目录迁移
+### Migrating an Existing icloudpd Directory
 
-「迁移」页 → 输入旧 icloudpd 目录路径（容器内，可额外只读挂载）→ dry-run 预览
-匹配/歧义/缺失计数 → 确认纳管。未强验证的候选按策略重新下载到独立路径；
-**系统不会移动或删除你的旧文件**。
+"Migration" page → enter the old icloudpd directory path (inside the container; an extra
+read-only mount works) → dry-run preview of matched/ambiguous/missing counts → confirm
+adoption. Candidates without strong verification are re-downloaded per policy into a
+separate path; **the system never moves or deletes your old files**.
 
-### 多账号体系
+### Multi-Account
 
-支持同一部署备份多个 Apple ID：「iCloud 认证」页输入新的 Apple ID 即可添加账号
-（已认证账号重新输入同一 Apple ID 则触发重新登录）。每个账号：
+One deployment can back up multiple Apple IDs: enter another Apple ID on the "iCloud Auth"
+page to add an account (re-entering the same Apple ID for an authenticated account triggers
+re-login). Each account gets:
 
-- 独立 iCloud 会话与凭据（`/config/accounts/<id>/`，互不可见；首个账号沿用
-  `/config` 根以兼容单账号部署）
-- 独立图库清单与下载计划；文件按账号分目录存放（`<PHOTOS_DIR>/account-<id>/`）
-- 独立完成判定；仪表盘展示逐账号进度，聚合结论为全账号诚实合并（AND，不取最优）
+- Its own iCloud session and credentials (`/config/accounts/<id>/`, isolated; the first
+  account keeps using the `/config` root for single-account compatibility)
+- Its own library inventory and download plan; files are stored per account
+  (`<PHOTOS_DIR>/account-<id>/`)
+- Its own completion verdict; the dashboard shows per-account progress and the aggregate
+  verdict is the honest AND across accounts (never the best case)
 
-2FA 支持推送验证码与**短信验证码**（push 失败时可选择可信号码发送）；
-每日扫描与确认扫描按账号独立调度。
+2FA supports both push codes and **SMS codes** (pick a trusted device when push fails);
+daily scans and confirmation scans are scheduled per account.
 
-## 开发
+## Development
 
 ```bash
-uv sync                                   # 后端（含锁文件 uv.lock）
-uv run pytest -m "not real_icloud"        # 全部模拟测试（105+）
-uv run pytest -m real_icloud              # 真实账户 smoke test（需环境变量，默认跳过）
+uv sync                                   # backend (locked via uv.lock)
+uv run pytest -m "not real_icloud"        # all mocked tests (105+)
+uv run pytest -m real_icloud              # real-account smoke test (needs env vars, skipped by default)
 uv run ruff check backend tests
 npm ci --prefix frontend && npm run build --prefix frontend
 docker compose up -d --build
 ```
 
-配置：环境变量 `ICLOUD_BACKUP_DB`（SQLite 路径，**必须本地文件系统，勿放 SMB/NFS**）、
-`PHOTOS_DIR`、`PUID`/`PGID`、`PORT`、`BIND_HOST`、`TZ`、`FRONTEND_DIST`。
+Configuration: env vars `ICLOUD_BACKUP_DB` (SQLite path, **must be on a local filesystem,
+not SMB/NFS**), `PHOTOS_DIR`, `PUID`/`PGID`, `PORT`, `BIND_HOST`, `TZ`, `FRONTEND_DIST`.
 
-### Telegram Bot（可选）
+### Telegram Bot (optional)
 
-推荐全程在 WebUI 配置（底部 dock「Telegram」页），无需终端：
+Setup is fully WebUI-driven (the "Telegram" page in the bottom dock), no terminal needed:
 
-1. 在 Telegram 找 [@BotFather](https://t.me/BotFather) 建一个 bot，拿到 token
-2. WebUI「Telegram」页填入 token 并保存（AES-GCM 加密存储，页面只回显尾 4 位掩码）
-3. 用你的 Telegram 账号给这个 bot 发任意一条消息 —— 该 chat 会自动出现在页面
-   「待发现」面板（SSE 实时推送，无需手动查 chat_id）
-4. 点「允许」将其加入白名单
-5. 点「发送测试消息」验证链路
+1. Create a bot with [@BotFather](https://t.me/BotFather) and get the token
+2. Paste the token on the "Telegram" page and save (stored AES-GCM encrypted; the page only
+   shows the last 4 characters)
+3. Send any message to the bot from your Telegram account — the chat appears automatically
+   in the "discovered" panel (real-time via SSE, no manual chat_id lookup)
+4. Click "Allow" to whitelist it
+5. Click "Send test message" to verify the link
 
-**配置来源与兼容**：优先级为环境变量（`TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_IDS`）>
-WebUI 加密存储 > 旧文件 `/config/telegram.token` + `/config/telegram.chat_ids`（只读兼容）。
-env 用户升级后行为不变；检测到旧文件时页面提供一键迁移（迁入加密存储并删除旧文件，
-删除失败仅警告不阻断）。配置保存后热生效，无需重启容器；未配置时功能完全禁用（零网络请求）。
+**Config sources and compatibility**: priority is env vars (`TELEGRAM_BOT_TOKEN` /
+`TELEGRAM_CHAT_IDS`) > WebUI encrypted storage > legacy files `/config/telegram.token` +
+`/config/telegram.chat_ids` (read-only compatibility). Env users keep their behavior after
+upgrade; when legacy files are detected the page offers one-click migration (into encrypted
+storage, deleting the old files — deletion failure warns but doesn't block). Saved config
+takes effect hot, no container restart; with nothing configured the feature is fully
+disabled (zero network requests).
 
-**命令菜单**（channel 启动时经 `setMyCommands` 注册，Telegram 客户端菜单按钮可见；
-仅白名单 chat 响应，白名单外消息零副作用）：
+**Command menu** (registered via `setMyCommands` when the channel starts; visible as the
+client's menu button; only whitelisted chats get responses — messages outside the whitelist
+have zero side effects):
 
 `/status /accounts /tasks /scan /pause /resume /retry_failed /verify /scrub /settings /help`
 
-登录与 2FA **仅限 WebUI**：bot 不提供任何接受 Apple ID、密码或验证码的命令；
-白名单外或疑似凭证的消息不处理、不回显、不写日志，仅提示经 WebUI 登录。
-任务终态、扫描完成、认证暂停等事件会自动推送到允许列表中的聊天
-（与 WebUI SSE 同一事件源，内容脱敏；Telegram 页面状态刷新同样以 SSE 为主、轮询兜底）。
+Login and 2FA are **WebUI-only**: the bot offers no command that accepts Apple IDs,
+passwords, or verification codes; messages outside the whitelist or resembling credentials
+are not processed, echoed, or logged — the bot only points you to the WebUI. Task finals,
+scan completions, auth suspensions and similar events are pushed automatically to
+whitelisted chats (same event source as the WebUI SSE, redacted; the Telegram page also
+refreshes via SSE with polling as fallback).
 
-### 远程访问（内置 Tailscale，可选）
+### Remote Access (built-in Tailscale, optional)
 
-镜像内置 Tailscale，可将 WebUI 安全暴露到你自己的 tailnet —— 这是**推荐的远程访问路径**之一
-（spec §13 的"HTTPS 反代或受信 VPN"中 VPN 一项即指此类方案），无需公网暴露端口、无需自配反代。
-默认关闭（`TAILSCALE_ENABLED=false`），零额外进程，行为与之前完全一致。
+The image ships with Tailscale so the WebUI can be exposed securely to your own tailnet —
+one of the **recommended remote access paths** (the VPN option of "HTTPS reverse proxy or
+trusted VPN" from spec §13). No public port exposure, no reverse proxy to configure.
+Off by default (`TAILSCALE_ENABLED=false`): zero extra processes, behavior unchanged.
 
-**登录方式（二选一，可叠加）**：
+**Login methods (either, or both):**
 
-1. **WebUI 登录（推荐，无需 auth key）**：启用后在 WebUI「远程访问」页点击「登录 Tailscale」，
-   点击/复制认证链接到任意已登录同一 tailnet 的设备完成认证即可（10 分钟内有效）。
-2. **auth key 静默登录**：启动时自动完成，适合无人值守部署。
+1. **WebUI login (recommended, no auth key)**: after enabling, click "Log in to Tailscale"
+   on the "Remote Access" page, then open/copy the auth URL on any device logged into the
+   same tailnet (valid for 10 minutes).
+2. **Auth key silent login**: happens automatically at startup, ideal for headless setups.
 
 ```yaml
-# compose.yaml（完整注释示例见 compose.yaml 内 Tailscale 块）
+# compose.yaml (fully commented example in compose.yaml's Tailscale block)
 environment:
   TAILSCALE_ENABLED: 'true'
-  # TAILSCALE_AUTH_KEY: 'tskey-auth-xxxxxxxx'   # 可选；见下方"获取 auth key"
+  # TAILSCALE_AUTH_KEY: 'tskey-auth-xxxxxxxx'   # optional; see "Getting an auth key"
 ```
 
-| 环境变量 | 默认 | 说明 |
+| Env var | Default | Description |
 |---|---|---|
-| `TAILSCALE_ENABLED` | `false` | 启用 Tailscale 管理功能（builtin 模式需 root 运行容器） |
-| `TAILSCALE_MODE` | `auto` | `auto`：检测到外部挂载的 `tailscaled.sock`（如 Unraid 插件 "Use Tailscale"）即用外部 daemon，否则启动容器内 `tailscaled`；`builtin`：强制容器内 daemon；`external`：强制外部 socket（容器内不起 daemon） |
-| `TS_SOCKET` | `/var/run/tailscale/tailscaled.sock` | tailscaled socket 路径（Unraid 插件挂载到非默认路径时覆盖） |
-| `TAILSCALE_AUTH_KEY` | — | 一次性登录 auth key；仅作为 CLI 参数传递，**不会打印到日志**。未设置时服务照常启动，可在 WebUI 登录 |
-| `TAILSCALE_EXTRA_ARGS` | — | 透传给 `tailscale up` 的额外 flags，如 `--advertise-exit-node`、`--ssh` |
-| `TAILSCALE_STATE_DIR` | `/config/.tailscale` | tailscaled 状态目录（在 /config 卷内，重启不失联） |
-| `TAILSCALE_USERSPACE` | `true` | 默认 userspace-networking 模式，**无需 `/dev/net/tun` 与 NET_ADMIN**（Unraid 可用）。设 `false` 切换内核 tun（需 `cap_add: NET_ADMIN` + `/dev/net/tun` 设备映射，见 compose.yaml 注释） |
-| `TAILSCALE_SERVE` | `true` | 登录成功后自动 `tailscale serve`，WebUI 以 HTTPS 暴露到 tailnet；失败仅警告不阻断。**仅 builtin 模式**（external 模式下 serve 由宿主机插件管理，容器端口可经节点 Tailnet IP 直达） |
-| `TAILSCALE_SERVE_PORT` | 与 `PORT` 一致（7788） | serve 代理的目标端口 |
+| `TAILSCALE_ENABLED` | `false` | Enable Tailscale management (builtin mode requires running the container as root) |
+| `TAILSCALE_MODE` | `auto` | `auto`: use an externally mounted `tailscaled.sock` (e.g. the Unraid plugin "Use Tailscale") if detected, otherwise start the in-container `tailscaled`; `builtin`: force in-container daemon; `external`: force external socket (no in-container daemon) |
+| `TS_SOCKET` | `/var/run/tailscale/tailscaled.sock` | tailscaled socket path (override when the Unraid plugin mounts it elsewhere) |
+| `TAILSCALE_AUTH_KEY` | — | One-time auth key; passed only as a CLI argument, **never printed to logs**. If unset the service still starts and you can log in from the WebUI |
+| `TAILSCALE_EXTRA_ARGS` | — | Extra flags passed to `tailscale up`, e.g. `--advertise-exit-node`, `--ssh` |
+| `TAILSCALE_STATE_DIR` | `/config/.tailscale` | tailscaled state directory (inside the /config volume, survives restarts) |
+| `TAILSCALE_USERSPACE` | `true` | Userspace-networking by default: **no `/dev/net/tun` or NET_ADMIN needed** (works on Unraid). Set `false` for kernel tun (requires `cap_add: NET_ADMIN` + `/dev/net/tun` mapping, see compose.yaml comments) |
+| `TAILSCALE_SERVE` | `true` | After login, automatically `tailscale serve` so the WebUI is exposed to the tailnet over HTTPS; failure warns but doesn't block. **builtin mode only** (in external mode, serve is managed by the host plugin; the container port is reachable via the node's Tailnet IP) |
+| `TAILSCALE_SERVE_PORT` | same as `PORT` (7788) | Target port that serve proxies to |
 
-**Unraid Tailscale 插件适配**：Unraid 7 / 官方插件的容器 "Use Tailscale" 开关会把宿主机
-插件的 `tailscaled.sock` 挂载进容器（路径与本容器一致），`TAILSCALE_MODE=auto` 会自动检测
-并切换为 external 模式——WebUI「远程访问」页直接操作该节点（登录/状态/登出），不会再起
-容器内 `tailscaled` 产生多余节点。详见 `docs/deployment-unraid.md`。
+**Unraid Tailscale plugin**: Unraid 7 / the official plugin's "Use Tailscale" toggle mounts
+the host plugin's `tailscaled.sock` into the container (same path as this container);
+`TAILSCALE_MODE=auto` detects this and switches to external mode — the WebUI "Remote Access"
+page then operates that node directly (login/status/logout) without spawning an extra
+in-container node. See `docs/deployment-unraid.md`.
 
-**获取 auth key**：登录 [Tailscale 管理台](https://login.tailscale.com/admin/settings/keys) →
-Generate auth key，建议选 **Reusable**（重启重登录不失效）。auth key 是敏感凭据，
-建议经 env 文件注入而非写进 compose.yaml 提交仓库。
+**Getting an auth key**: log in to the [Tailscale admin console](https://login.tailscale.com/admin/settings/keys) →
+Generate auth key; **Reusable** is recommended (survives restarts). Auth keys are sensitive
+credentials — inject them via an env file rather than committing them in compose.yaml.
 
-**如何访问**：登录成功后，WebUI 可经两条路径访问——
+**How to access**: after login, the WebUI is reachable two ways —
 
-1. **tailnet IP 直连**：`http://<容器节点的 100.x.x.x>:7788`（WebUI「远程访问」页直接展示节点 IP）
-2. **HTTPS（推荐）**：`https://<机器名>.<tailnet 名>.ts.net`（需在管理台开启 MagicDNS 与 HTTPS 证书，`tailscale serve` 自动反代，免自配证书；builtin 模式可在 WebUI 直接开关 serve）
+1. **Direct tailnet IP**: `http://<node's 100.x.x.x>:7788` (shown on the "Remote Access" page)
+2. **HTTPS (recommended)**: `https://<machine-name>.<tailnet-name>.ts.net` (requires MagicDNS
+   and HTTPS certificates in the admin console; `tailscale serve` proxies automatically, no
+   cert management; in builtin mode serve can be toggled from the WebUI)
 
-说明：userspace-networking 模式下**入站访问 WebUI 完全可用**；若还需容器内主动访问
-tailnet 其他设备（出站），userspace 模式需额外配置 SOCKS/HTTP 代理，或改用内核 tun
-模式（`TAILSCALE_USERSPACE=false`）。容器健康检查仍打 `127.0.0.1:7788`，Tailscale
-登录状态不参与健康判定（未登录不会导致容器被标记 unhealthy）。停止容器时 tailscaled
-随容器一起退出（tini/容器运行时统一收尾）；依赖状态持久化，下次启动自动重连，不做
-显式 `tailscale down`（若不 exec 而改用 trap + wait 方式则需自担信号转发复杂度，收益有限）。
+Note: in userspace-networking mode **inbound access to the WebUI works fully**; outbound
+access from the container to other tailnet devices requires extra SOCKS/HTTP proxy config
+in userspace mode, or kernel tun mode (`TAILSCALE_USERSPACE=false`). The container health
+check still hits `127.0.0.1:7788`; Tailscale login state does not affect health (not being
+logged in never marks the container unhealthy). When the container stops, tailscaled exits
+with it (tini/container runtime handles signals); state persists, so the next start
+reconnects automatically without an explicit `tailscale down`.
 
-## ⚠️ 限制与未实测项（诚实披露）
+## ⚠️ Limitations & Unverified Items (Honest Disclosure)
 
-以下能力经源码审计**实现存在**，但**未经真实 iCloud 账户验证**：
+The following capabilities are **implemented per source-code audit** but have **not been
+verified against a real iCloud account**:
 
-1. **真实认证/2FA 全流程**（SRP 协议、push notification 触发）—— 程序化路径源码确认，真实行为待用户验收；**SMS 验证码 / 2SA 设备选择的 WebUI 编排待补**（当前仅支持推送码）
-2. **云端 checksum 语义**（`fileChecksum` 的哈希对象/算法）—— 上游从未与内容比对，`REMOTE_HASH_VERIFIED` 等级默认不可达
-3. **Range 断点续传** —— 上游有实现，v0.1 未启用（ADR-0003），失败整体重下
-4. **图库范围** —— 共享相册（订阅型）上游不支持；共享图库（iOS 16 多 zone）/ 隐藏 / 最近删除有实现入口但真实覆盖待验证，UI 以 unknown 标示
-5. **429 / ACCESS_DENIED 的真实形态与 Retry-After 行为**
-6. **FIDO 安全密钥账户**无法纯 WebUI 完成认证（需物理密钥，上游限制）
-7. 两次扫描一致**不能证明** Apple 服务端没有系统性遗漏；"已验证备份"仅指接口可见范围内
-8. **文件名解密（filenameEnc）与 `res*Fingerprint` 语义**、下载 URL 有效期、分页排序方向（上游源码自相矛盾）—— 均待真实账户实测；v0.1 文件以资源键确定性命名
+1. **The real auth/2FA flow** (SRP protocol, push notification trigger) — programmatically
+   confirmed from source, real-world behavior awaits user validation; **SMS codes / 2SA
+   device selection WebUI orchestration is still pending** (currently push codes only)
+2. **Cloud checksum semantics** (`fileChecksum` hash object/algorithm) — upstream never
+   compares it with content; `REMOTE_HASH_VERIFIED` is unreachable by default
+3. **Range-based resume** — implemented upstream, not enabled in v0.1 (ADR-0003); failures re-download whole files
+4. **Library scope** — shared albums (subscription-type) unsupported upstream; shared
+   library (iOS 16 multi-zone) / hidden / recently-deleted have implementation entry points
+   but real coverage is unverified; the UI marks them as unknown
+5. **Real-world shape of 429 / ACCESS_DENIED and Retry-After behavior**
+6. **FIDO security key accounts** cannot complete auth via WebUI alone (physical key needed, upstream limitation)
+7. Two identical scans **do not prove** Apple's servers have no systematic omission;
+   "verified backup" only refers to what the API can see
+8. **Filename decryption (filenameEnc) and `res*Fingerprint` semantics**, download URL
+   lifetime, pagination sort direction (upstream source contradicts itself) — all pending
+   real-account testing; v0.1 names files deterministically by resource key
 
-非目标：照片浏览、AI 分类、双向同步、删除云端文件、跨账户去重、高并发下载。
+Non-goals: photo browsing, AI classification, two-way sync, cloud-side deletion,
+cross-account dedup, high-concurrency downloads.
 
-### 重启后的自动恢复与自动重登
+### Auto-Recovery and Auto Re-Login After Restart
 
-服务重启后会先复用落盘 session token 静默恢复登录态；Apple 对刚完成 2FA 的新 token
-有约 5-7 分钟的恢复拒绝窗口（cn 域实测更明显），期间恢复失败会每 90 秒自动重试、最多
-5 次。全部重试失败（token 确认失效）后，适配器会用落盘的 Apple ID 密码**自动重新
-登录**：你的 iPhone 会收到一次 2FA 推送，**批准即可**，全程无需在 WebUI 重输用户名
-和密码；推送不可用时 WebUI 会照常引导输入验证码（PENDING_MFA / SMS 分支）。不希望
-自动重登触发推送的话，删除配置目录下的 `apple-id-password` 文件即可（之后恢复失败需
-手动登录）。
+On restart the service first restores the login state from the persisted session token;
+Apple rejects tokens right after a fresh 2FA for about 5–7 minutes (more pronounced on the
+cn domain). During that window, resume failures retry every 90 seconds, up to 5 times.
+Once all retries fail (token confirmed dead), the adapter **re-logs-in automatically** with
+the stored Apple ID password: your iPhone gets a 2FA push — **just approve it**, no need to
+re-enter username or password in the WebUI. If push is unavailable, the WebUI guides you
+through the code entry as usual (PENDING_MFA / SMS branches). If you don't want auto
+re-login to trigger pushes, delete the `apple-id-password` file in the config directory
+(recovery then requires manual login).
 
-## 故障排查
+## Troubleshooting
 
-| 现象 | 处理 |
+| Symptom | Fix |
 |---|---|
-| 容器反复重启 | `docker logs icloud-backup`；最常见是 /database 在网络挂载上 |
-| ACCESS_DENIED | 检查「在网络上访问 iCloud 数据」已开启、ADP 已关闭 |
-| 仪表盘"等待认证" | 会话过期，到「iCloud 认证」页重新提交 2FA，队列自动恢复 |
-| 任务 RETRY_WAIT 不动 | 指数退避中（默认最长 1 小时）；手动重试会重置计数 |
-| 文件校验失败 | 「校验报告」页手动 scrub；损坏文件隔离保留原件，自动生成修复任务 |
+| Container keeps restarting | `docker logs icloud-backup`; most common cause: /database on a network mount |
+| ACCESS_DENIED | Check "Access iCloud Data on the Web" is on and ADP is off |
+| Dashboard shows "waiting for auth" | Session expired; re-submit 2FA on the "iCloud Auth" page, the queue recovers automatically |
+| Tasks stuck in RETRY_WAIT | Exponential backoff (up to 1 hour by default); manual retry resets the counter |
+| File verification failed | Manual scrub on the "Verification" page; corrupt files are quarantined with originals kept, repair tasks generated automatically |
 
-## 许可
+## License
 
-MIT（见 [LICENSE](LICENSE)）。`backend/vendor/` 内为 icloud_photos_downloader v1.35.0 的
-pyicloud_ipd / foundation（MIT），出处见 [backend/vendor/PROVENANCE.md](backend/vendor/PROVENANCE.md)。
+MIT (see [LICENSE](LICENSE)). `backend/vendor/` contains pyicloud_ipd / foundation from
+icloud_photos_downloader v1.35.0 (MIT); see [backend/vendor/PROVENANCE.md](backend/vendor/PROVENANCE.md)
+for provenance.
