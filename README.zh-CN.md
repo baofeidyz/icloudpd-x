@@ -9,13 +9,15 @@
 
 ## 界面预览
 
-| 仪表盘（真实进度与有条件的备份结论） | iCloud 认证（全程 WebUI，含 2FA） |
-|---|---|
-| ![仪表盘](docs/screenshots/dashboard-zh.jpg) | ![iCloud 认证](docs/screenshots/auth-zh.jpg) |
+![仪表盘——真实进度与有条件的备份结论](docs/screenshots/dashboard-zh.jpg)
 
-| 扫描与任务 | 校验报告 | Telegram 远程操控 |
-|---|---|---|
-| ![扫描与任务](docs/screenshots/scans-zh.jpg) | ![校验报告](docs/screenshots/verify-zh.jpg) | ![Telegram](docs/screenshots/telegram-zh.jpg) |
+| iCloud 认证（全程 WebUI，含 2FA） | 扫描与任务 |
+|---|---|
+| ![iCloud 认证](docs/screenshots/auth-zh.jpg) | ![扫描与任务](docs/screenshots/scans-zh.jpg) |
+
+| 校验报告 | Telegram 远程操控 |
+|---|---|
+| ![校验报告](docs/screenshots/verify-zh.jpg) | ![Telegram](docs/screenshots/telegram-zh.jpg) |
 
 ## 特性
 
