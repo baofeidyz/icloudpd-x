@@ -139,14 +139,15 @@ async function startSync(accountId: number | null) {
   }
 }
 
-// 同步单按钮状态机：队列有活动（执行中/待执行/重试等待/扫描中）即视为「同步进行中」，
+// 同步单按钮状态机：队列有活动（执行中/待执行/重试等待）即视为「同步进行中」，
 // 展示「暂停同步」；否则展示「开始同步」。批间休息（pending>0）仍算进行中。
+// 注意：scan_in_progress 不算同步进行中——扫描时队列必然为空，把它算进去会
+// 在从未同步过的部署上误显示「暂停同步」（2026-12 用户报告的交互错误）。
 const syncRunning = computed(
   () =>
     (status.value?.active_tasks ?? 0) > 0 ||
     (status.value?.queue?.pending ?? 0) > 0 ||
-    (status.value?.queue?.retry_wait ?? 0) > 0 ||
-    status.value?.scan_in_progress === true,
+    (status.value?.queue?.retry_wait ?? 0) > 0,
 )
 
 const firstProblemDetail = computed(() => {
@@ -387,7 +388,13 @@ onUnmounted(() => {
       <button v-else-if="syncRunning" class="btn" @click="action('/api/v1/sync/pause')">
         <Icon name="pause" :size="15" /> {{ t('dash.pauseSync') }}
       </button>
-      <button v-else class="btn primary" :disabled="syncStarting" @click="startSync(selectedAccountId)">
+      <button
+        v-else
+        class="btn primary"
+        :disabled="syncStarting || status.scan_in_progress"
+        :title="status.scan_in_progress ? t('dash.startSyncAfterScan') : undefined"
+        @click="startSync(selectedAccountId)"
+      >
         <Icon name="download" :size="15" :class="{ spin: syncStarting }" />
         {{ syncStarting ? t('dash.syncing') : t('dash.startSync') }}
       </button>
