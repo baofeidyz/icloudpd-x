@@ -262,6 +262,10 @@ re-login to trigger pushes, delete the `apple-id-password` file in the config di
 | Tasks stuck in RETRY_WAIT | Exponential backoff (up to 1 hour by default); manual retry resets the counter |
 | File verification failed | Manual scrub on the "Verification" page; corrupt files are quarantined with originals kept, repair tasks generated automatically |
 
+## Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=baofeidyz/icloudpd-x&type=Timeline)](https://star-history.com/#baofeidyz/icloudpd-x&Timeline)
+
 ## License
 
 MIT (see [LICENSE](LICENSE)). `backend/vendor/` contains pyicloud_ipd / foundation from
