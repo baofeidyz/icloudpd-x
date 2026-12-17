@@ -36,7 +36,7 @@ from typing import Any, Protocol
 import requests
 
 from backend.app.channel.base import InteractiveChannel
-from backend.app.observability.redaction import redact_text
+from backend.app.observability.redaction import mask_username, redact_text
 from backend.app.service import ServiceContainer
 
 logger = logging.getLogger(__name__)
@@ -1132,18 +1132,32 @@ class TelegramChannel(InteractiveChannel):
         self._stream_send("scan", self._scan_progress_text(event))
 
     def _scan_progress_text(self, event: dict[str, Any]) -> str:
-        run = event.get("scan_run_id")
-        lib = event.get("library") or ""
-        head = self._t("tg_scan_head", run=run) + (f" · {lib}" if lib else "")
+        # 前缀与 WebUI 日志行同构：本地时间 + 脱敏账号（Apple ID 绝不明文出 Telegram）
+        prefix = ""
+        raw_time = event.get("time")
+        if raw_time:
+            try:
+                ts = datetime.fromisoformat(raw_time).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                ts = ""
+            if ts:
+                prefix = ts
+        display = event.get("display_name")
+        if display:
+            prefix += f" [{mask_username(display)}]"
+        if prefix:
+            prefix += " · "
         if event.get("phase") == "started":
             expected = event.get("expected_total")
-            return head + (self._t("tg_scan_expected", n=expected) if expected else "")
+            head = self._t("tg_scan_head", run=event.get("scan_run_id"))
+            return prefix + head + (self._t("tg_scan_expected", n=expected) if expected else "")
         # 逐页扫描中：页级一行式「第 N 页：本页 X 项，累计 Y 项（云端计数 Z）」
         if event.get("page_no") is not None and event.get("page_items") is not None:
             cloud = event.get("expected_total")
             line = self._t(
                 "tg_scan_page_line" if cloud is not None else "tg_scan_page_line_nocloud",
-                page=event["page_no"],
+                # scanner 的 page_no 为 0 基，展示语义与 WebUI 日志一致（+1）
+                page=event["page_no"] + 1,
                 page_items=event["page_items"],
                 total=event.get("observed_unique"),
                 cloud=cloud,
@@ -1151,7 +1165,7 @@ class TelegramChannel(InteractiveChannel):
             problems = event.get("problem_count") or 0
             if problems:
                 line += " · " + self._t("tg_scan_problems", n=problems)
-            return head + "\n" + line
+            return prefix + line
         # validating / 无页级字段的兜底：沿用旧的汇总式
         parts = []
         if event.get("pages_done") is not None:
@@ -1161,7 +1175,7 @@ class TelegramChannel(InteractiveChannel):
         problems = event.get("problem_count") or 0
         if problems:
             parts.append(self._t("tg_scan_problems", n=problems))
-        return head + (" · " + " · ".join(parts) if parts else "")
+        return prefix + (" · ".join(parts) if parts else "").strip()
 
     def _on_sync_start(self, event: dict[str, Any]) -> None:
         """同步开始（start_sync 显式触发；扫描绝不自动带起同步）。"""
