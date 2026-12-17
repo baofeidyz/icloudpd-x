@@ -72,6 +72,7 @@ class ScanningMixin:
                             session, runtime.account_id, target.external_library_id, target.scope
                         )
                     pointers = runtime.run_pointers(target.external_library_id)
+                    scan_summary: dict = {}
                     run_id = self.scanner.run(
                         self.session_factory,
                         account_id=runtime.account_id,
@@ -79,23 +80,44 @@ class ScanningMixin:
                         previous_run_id=pointers["last_scan_run_id"],
                         on_progress=self._scan_progress_callback(runtime, target.external_library_id),
                         routes=target.routes,
+                        summary_out=scan_summary,
                     )
                     if confirmation:
                         pointers["confirmation_run_id"] = run_id
                     else:
                         pointers["last_scan_run_id"] = run_id
                     results[f"{runtime.account_id}:{target.external_library_id}"] = run_id
-                    # 发布扫描终态事件（SSE + Telegram 共享）
+                    # 发布扫描终态事件（SSE + Telegram 共享）：结构化字段供双端
+                    # 各自做本地化摘要（新增项数/预计占用由成员表对历史成功扫描求差）
                     with self.session_factory() as session:
 
                         run = session.get(ScanRun, run_id)
                         if run is not None:
+                            new_count, new_bytes = self._new_asset_stats(session, run_id)
+                            duration = None
+                            if run.started_at is not None and run.finished_at is not None:
+                                duration = max(
+                                    0, int((run.finished_at - run.started_at).total_seconds())
+                                )
                             self.hub.publish("scan", {
                                 "account_id": runtime.account_id,
+                                "display_name": runtime.display_name,
                                 "library": target.external_library_id,
                                 "scan_run_id": run_id,
                                 "state": run.state,
                                 "coverage": run.coverage_state,
+                                "confirmation": confirmation,
+                                "pages_done": run.page_count,
+                                "observed_unique": run.observed_unique_count,
+                                "expected_total": run.expected_asset_count,
+                                "duplicate_count": run.duplicate_count,
+                                "problem_count": scan_summary.get("problem_count", 0),
+                                "problems": scan_summary.get("problems", []),
+                                "new_assets": new_count,
+                                "new_assets_bytes": new_bytes,
+                                "duration_seconds": duration,
+                                "manifest_digest": run.manifest_digest,
+                                "error_code": run.error_code,
                             })
 
                     # 注意：扫描到此为止——只产出不可变清单，绝不自动生成同步计划/入队。
@@ -109,6 +131,53 @@ class ScanningMixin:
 
     def scan_in_progress(self) -> bool:
         return self._scan_lock.locked()
+
+    @staticmethod
+    def _new_asset_stats(session, run_id: int) -> tuple[int, int]:
+        """本次扫描相对全部历史成功扫描的新增资产数与预计占用字节。
+
+        新增 = 出现在本运行成员表、且从未出现在任何更早的 COMPLETE 运行中的
+        asset（失败/不完整扫描不作为基线，避免把中断扫描的半拉子清单当历史）。
+        预计占用 = 这些 asset 的 required 资源的 expected_size 之和（可选预览级
+        版本不计入——它们不参与「已验证备份」结论，下载亦受 photo_size 配置约束）。
+        """
+        from sqlalchemy import func, select
+
+        from backend.app.domain.enums import ScanState
+        from backend.app.persistence.models import (
+            CloudResource,
+            ScanAsset,
+            ScanAssetResource,
+            ScanRun,
+        )
+
+        prior = (
+            select(ScanAsset.asset_id)
+            .join(ScanRun, ScanRun.id == ScanAsset.scan_id)
+            .where(ScanRun.id < run_id, ScanRun.state == ScanState.COMPLETE.value)
+            .scalar_subquery()
+        )
+        count = session.scalar(
+            select(func.count())
+            .select_from(ScanAsset)
+            .where(ScanAsset.scan_id == run_id, ScanAsset.asset_id.not_in(prior))
+        )
+        new_ids = (
+            select(ScanAsset.asset_id)
+            .where(ScanAsset.scan_id == run_id, ScanAsset.asset_id.not_in(prior))
+            .scalar_subquery()
+        )
+        total_bytes = session.scalar(
+            select(func.coalesce(func.sum(CloudResource.expected_size), 0))
+            .select_from(ScanAssetResource)
+            .join(CloudResource, CloudResource.id == ScanAssetResource.resource_id)
+            .where(
+                ScanAssetResource.scan_id == run_id,
+                ScanAssetResource.required.is_(True),
+                ScanAssetResource.asset_id.in_(new_ids),
+            )
+        )
+        return int(count or 0), int(total_bytes or 0)
 
     # ---------- 备份范围 ----------
 
