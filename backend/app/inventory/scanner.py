@@ -125,6 +125,10 @@ class InventoryScanner:
         """
         ctx = ScanContext()
         ctx.routes = list(routes) if routes else ["library"]
+        # photo_size 按账号解析的数据源：扫描前登记账号（适配器无此方法则忽略）
+        set_scan_account = getattr(self.adapter, "set_scan_account", None)
+        if callable(set_scan_account):
+            set_scan_account(account_id)
         with session_factory() as session, session.begin():
             library = get_or_create_library(session, account_id, external_library_id)
             ctx.library_id = library.id

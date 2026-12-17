@@ -17,8 +17,8 @@ interface LayoutConfig {
   dir_template: string
 }
 const config = ref<LayoutConfig>({
-  personal_dir: 'personal',
-  shared_dir: 'shared',
+  personal_dir: '', // 未指定 = 存储根本身（加载后由后端回填实际路径）
+  shared_dir: '',
   dir_structure: 'year_month', // 产品默认：按拍摄时间（年/月）落盘
   dir_template: '',
 })
@@ -59,7 +59,10 @@ async function load(accountId: number) {
 async function save() {
   error.value = ''
   try {
-    await api.put('/api/v1/storage-layout', { account_id: props.accountId, ...config.value })
+    return await api.put<{ sync_paused?: boolean }>('/api/v1/storage-layout', {
+      account_id: props.accountId,
+      ...config.value,
+    })
   } catch (e: any) {
     error.value = e.message
   }

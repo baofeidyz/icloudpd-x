@@ -249,6 +249,17 @@ h2.section { font-size: 0.85rem; font-weight: 600; color: var(--text-dim); margi
 }
 .banner.bad b { color: var(--bad); }
 
+/* 结论条瘦身版：一行排布——结论 + 动态原因徽章 + ⓘ 说明（悬浮） */
+.banner.slim { padding: 0.5rem 1.1rem; margin: 0.9rem 0; border-radius: 14px; }
+.concl-line { display: flex; flex-wrap: wrap; align-items: center; gap: 0.7rem; width: 100%; }
+.concl-line b { font-size: 0.84rem; }
+.concl-reason {
+  font-size: 0.72rem; color: var(--text-dim);
+  padding: 0.1rem 0.55rem; border-radius: 999px;
+  background: color-mix(in oklab, var(--text) 8%, transparent);
+  white-space: nowrap;
+}
+
 /* ---------- 按钮 ---------- */
 
 .btn {
@@ -357,6 +368,23 @@ select.input { appearance: none; padding-right: 2rem; cursor: pointer; }
   background: var(--glass); border: 1px solid var(--glass-border);
   color: var(--text-dim); font-size: 0.8rem; line-height: 1.65;
 }
+
+/* 操作区状态条：批次节流 / 失败任务 / 语义说明合并一行（替代三块整行提示） */
+.ops-status {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.9rem;
+  margin-top: 0.45rem; padding: 0.45rem 0.9rem;
+  border-radius: 12px; background: var(--glass); border: 1px solid var(--glass-border);
+  color: var(--text-dim); font-size: 0.76rem;
+}
+.ops-item { display: inline-flex; align-items: center; gap: 0.4rem; }
+.ops-bad { color: var(--bad); }
+.ops-link {
+  background: none; border: none; padding: 0; cursor: pointer;
+  color: var(--accent); font-size: 0.76rem; text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.ops-link:hover { opacity: 0.8; }
+.ops-help { margin-left: auto; color: var(--text-dim); opacity: 0.7; cursor: help; display: inline-flex; }
 .error-box {
   border-radius: 16px; padding: 0.8rem 1rem; margin-bottom: 1rem;
   background: var(--bad-bg); border: 1px solid var(--bad-border);

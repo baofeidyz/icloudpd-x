@@ -92,9 +92,17 @@ VERSION_SPECS: tuple[VersionSpec, ...] = (
     VersionSpec(
         "live_motion_original", "resOriginalVidCompl", True, ResourceRole.LIVE_MOTION, ResourceRole.LIVE_MOTION
     ),
-    VersionSpec("medium", "resJPEGMed", False, ResourceRole.UNKNOWN, ResourceRole.UNKNOWN),
-    VersionSpec("thumb", "resJPEGThumb", False, ResourceRole.UNKNOWN, ResourceRole.UNKNOWN),
-    VersionSpec("adjusted", "resJPEGFull", False, ResourceRole.UNKNOWN, ResourceRole.UNKNOWN),
+    # 预览级版本：photo_size 显式启用后按各自预览角色纳管（optional）；
+    # 视频无此版本（video_role UNKNOWN → role_for_size 恒 None）
+    VersionSpec("medium", "resJPEGMed", False, ResourceRole.MEDIUM_IMAGE, ResourceRole.UNKNOWN),
+    VersionSpec("thumb", "resJPEGThumb", False, ResourceRole.THUMB_IMAGE, ResourceRole.UNKNOWN),
+    # adjusted（resJPEGFull，编辑后 JPEG）：photo_size 设置显式启用后按
+    # edited 系角色纳管（optional，不进「已验证备份」必需集）。
+    # video_role=UNKNOWN 是防御：上游为视频只发 ORIGINAL/MEDIUM/THUMB
+    # （vendor photos.py 的 VIDEO_VERSION_LOOKUP 无 ADJUSTED 条目），adjusted
+    # 内容是 JPEG 预览字节——若 vendor 结构漂移真的为视频发出该条目，UNKNOWN
+    # → role_for_size 返回 None 跳过，绝不把 JPEG 注册成 -adjusted 视频文件。
+    VersionSpec("adjusted", "resJPEGFull", False, ResourceRole.EDITED_IMAGE, ResourceRole.UNKNOWN),
 )
 
 
@@ -121,20 +129,38 @@ def _version_spec_for_size(size_key: Any) -> VersionSpec | None:
             AssetVersionSize.ORIGINAL: VERSION_SPECS[0],
             AssetVersionSize.ALTERNATIVE: VERSION_SPECS[1],
             LivePhotoVersionSize.ORIGINAL: VERSION_SPECS[2],
+            AssetVersionSize.MEDIUM: VERSION_SPECS[3],
+            AssetVersionSize.THUMB: VERSION_SPECS[4],
+            AssetVersionSize.ADJUSTED: VERSION_SPECS[5],
         }
     return _size_role_map.get(size_key)
 
 
-def role_for_size(size_key: Any, is_video: bool) -> ResourceRole | None:
-    """vendor 枚举 size_key → 备份角色；非备份版本（medium/thumb/adjusted）→ None。
+def role_for_size(
+    size_key: Any, is_video: bool, config_sizes: frozenset[str] | None = None
+) -> ResourceRole | None:
+    """vendor 枚举 size_key → 备份角色；未启用版本 → None。
 
     扫描转换（_convert_photo_asset）与下载 URL 刷新（lookup_master_versions）
     共用的唯一映射 —— 两路径角色口径由构造保证一致。
+
+    - config_sizes=None：无 photo_size 配置（如旧 stub），按 spec.downloadable
+      静态基线（original/original_alt/live_motion）—— 历史行为；
+    - config_sizes=frozenset：photo_size 展开后的角色键集合，**权威开关**
+      （集合成员资格决定纳管与否，含基线版本也需在集合内）；
+    - 角色解析结果为 UNKNOWN（如视频的 medium/thumb）→ None（unknown 绝不
+      静默纳管）。
     """
     spec = _version_spec_for_size(size_key)
-    if spec is None or not spec.downloadable:
+    if spec is None:
         return None
-    return spec.video_role if is_video else spec.image_role
+    if config_sizes is None:
+        if not spec.downloadable:
+            return None
+    elif spec.role_key not in config_sizes:
+        return None
+    role = spec.video_role if is_video else spec.image_role
+    return None if role is ResourceRole.UNKNOWN else role
 
 
 # ---------- vendor 对象构造（签名断言 + 关键字构造） ----------
@@ -216,13 +242,15 @@ class VendorVersion:
     download_prefix: str  # str(size_key)（metadata.download_prefix 透传）
 
 
-def backup_versions(photo_asset: Any, *, is_video: bool) -> list[VendorVersion]:
+def backup_versions(
+    photo_asset: Any, *, is_video: bool, config_sizes: frozenset[str] | None = None
+) -> list[VendorVersion]:
     """PhotoAsset.versions → 归一化备份版本列表。
 
     - ``versions`` 是 @property（误加调用括号会 TypeError，历史上让全量资产
       版本解析失败、零资源纳管）—— 这里断言其存在且为 dict，契约漂移显式报错；
-    - 仅保留备份集合角色（original/original_alt/live_motion），medium/thumb
-      等（role_for_size → None）与无 URL 的条目跳过，口径与下载刷新一致。
+    - 仅保留 photo_size 配置纳管的版本（config_sizes=None → 静态基线），
+      其余（role_for_size → None）与无 URL 的条目跳过，口径与下载刷新一致。
     """
     versions = _require_attr(photo_asset, "versions", "PhotoAsset")
     if not isinstance(versions, dict):
@@ -232,7 +260,7 @@ def backup_versions(photo_asset: Any, *, is_video: bool) -> list[VendorVersion]:
         )
     out: list[VendorVersion] = []
     for size_key, version in versions.items():
-        role = role_for_size(size_key, is_video)
+        role = role_for_size(size_key, is_video, config_sizes)
         if role is None:
             continue
         url = getattr(version, "url", None)
@@ -256,11 +284,15 @@ def has_companion_video(master_fields: dict[str, Any]) -> bool:
     return any(key.startswith("resOriginalVidCompl") for key in master_fields)
 
 
-def expected_roles(master_record: dict[str, Any] | None, is_video: bool) -> tuple[str, ...]:
+def expected_roles(
+    master_record: dict[str, Any] | None, is_video: bool, include_live: bool = True
+) -> tuple[str, ...]:
     """上游期望组件（T04）—— 记录级解析与 vendor 对象路径共用的唯一实现。
 
     - 视频 → original_video
-    - Live Photo（含伴随视频）→ 照片 + live_motion
+    - Live Photo（含伴随视频）→ 照片 + live_motion（include_live=False 时
+      只期望照片 —— photo_size 关闭 live_photo 时期望随之收窄，完成度判定
+      不再因「未纳管组件」扣减）
     - master 记录缺失（None）→ 空元组（调用方以 uncategorized_components 标记）
     """
     if master_record is None:
@@ -268,11 +300,13 @@ def expected_roles(master_record: dict[str, Any] | None, is_video: bool) -> tupl
     if is_video:
         return ("original_video",)
     if has_companion_video(master_record.get("fields", {})):
-        return ("original_image", "live_motion")
+        return ("original_image", "live_motion") if include_live else ("original_image",)
     return ("original_image",)
 
 
-def lookup_master_versions(photos_service: Any, master_name: str) -> list[VendorVersion]:
+def lookup_master_versions(
+    photos_service: Any, master_name: str, config_sizes: frozenset[str] | None = None
+) -> list[VendorVersion]:
     """按 master recordName 逐 zone 单查 CPLMaster，返回解析出的备份版本。
 
     vendor 没有单资产 API，这里收口 real.py 的 records/lookup 本地补丁：
@@ -318,7 +352,7 @@ def lookup_master_versions(photos_service: Any, master_name: str) -> list[Vendor
                 continue
             pa = new_photo_asset(records[0], {"fields": {}})
             is_video = pa.item_type == AssetItemType.MOVIE
-            out.extend(backup_versions(pa, is_video=is_video))
+            out.extend(backup_versions(pa, is_video=is_video, config_sizes=config_sizes))
         except VendorCompatibilityError:
             raise
         except Exception:  # noqa: BLE001 —— 单 zone 网络级失败换下一个；全部失败返回 []

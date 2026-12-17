@@ -226,8 +226,9 @@ def test_storage_layout_get_put(client):
     r = c.get("/api/v1/storage-layout")
     assert r.status_code == 200
     body = r.json()
-    assert body["personal_dir"] == f"{root}/personal"
-    assert body["shared_dir"] == f"{root}/shared"
+    # 未指定目录 → 存储根本身（绝不发明 personal/shared 默认子目录）
+    assert body["personal_dir"] == root
+    assert body["shared_dir"] == root
     assert body["dir_structure"] == "year_month"
     headers = {"X-CSRF-Token": c.get("/api/v1/auth/csrf").json()["csrf_token"]}
     r = c.put(
@@ -254,7 +255,36 @@ def test_storage_layout_get_put(client):
     # 穿越 .. 被 sanitize 清洗：落在备份根之下、不含 ..、保留 escape 字样
     assert cfg["personal_dir"].startswith(root)
     assert ".." not in cfg["personal_dir"] and "escape" in cfg["personal_dir"]
-    assert cfg["shared_dir"] == f"{root}/shared"
+    # shared_dir=None → 未指定 → 存储根本身
+    assert cfg["shared_dir"] == root
+
+
+def test_scope_save_auto_pauses_and_start_resumes(client):
+    """备份设置真实变更 → 同步自动暂停；显式「开始同步」自动恢复（不会死锁）。"""
+    c, container, _adapter = client
+    headers = login(c)
+    # 范围真实变更 → 自动暂停
+    r = c.put(
+        "/api/v1/scope",
+        json={"personal_mode": "none", "shared_libraries": ["家庭"]},
+        headers=headers,
+    )
+    assert r.status_code == 200
+    assert r.json()["sync_paused"] is True
+    assert container.sync_control.is_paused() is True
+    # 无变化保存：不重复动作，暂停状态如实回传
+    r = c.put(
+        "/api/v1/scope",
+        json={"personal_mode": "none", "shared_libraries": ["家庭"]},
+        headers=headers,
+    )
+    assert r.status_code == 200
+    assert r.json()["plan_cancelled"] == 0
+    assert container.sync_control.is_paused() is True
+    # 显式开始同步：即使无成功扫描（409），暂停也已被自动解除（不会点了没反应）
+    r = c.post("/api/v1/sync/start", json={}, headers=headers)
+    assert r.status_code == 409
+    assert container.sync_control.is_paused() is False
 
 
 def test_storage_layout_dir_structure(client):

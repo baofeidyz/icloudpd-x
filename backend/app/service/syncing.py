@@ -171,6 +171,25 @@ class SyncingMixin:
         return {"recovered_tasks": recovered, "auth_resumed_tasks": auth_resumed, **orphans}
 
     def trigger_scrub(self) -> dict:
+        """同步触发完整性校验（防重入唯一入口）。
+
+        调度器周期校验 / Telegram 手动触发 / WebUI 后台触发全部经本方法进入，
+        运行标志检查在此统一完成：已有校验在跑（无论哪个入口启动）时幂等返回
+        running，绝不并发运行两个 ScrubService.run()（并发会交错同一 _anchor
+        键集游标，产生重复修复任务）。
+        """
+        with self._scrub_lock:
+            if self._scrub_running:
+                return {"status": "running", **(self.last_scrub_report or {})}
+            self._scrub_running = True
+        try:
+            return self._run_scrub_once()
+        finally:
+            with self._scrub_lock:
+                self._scrub_running = False
+
+    def _run_scrub_once(self) -> dict:
+        """执行一次校验并汇总报告（调用方负责 _scrub_running 的置位/复位）。"""
         report = self.scrub.run()
         return {
             "checked": report.checked,

@@ -23,11 +23,11 @@ token 泄漏修复（design D6）：异常日志只记 ``type(exc).__name__`` + 
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
 import threading
-import json
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -175,6 +175,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "set_confirm": "确认扫描间隔（分钟）",
         "set_scrub": "完整性校验间隔（天）",
         "set_min_verify": "最低校验等级",
+        "set_photo_size": "照片版本",
         "scan_running": "⟳ 已有扫描进行中（并发扫描自动合并）。",
         "scan_no_targets": "⟳ 扫描已启动，但当前备份范围内没有可扫描的库。",
         "scan_started": "⟳ 全量扫描已启动：run {ids}{suffix}。完成后会在此通知。",
@@ -266,6 +267,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "set_confirm": "Confirmation scan interval (minutes)",
         "set_scrub": "Integrity scrub interval (days)",
         "set_min_verify": "Minimum verify level",
+        "set_photo_size": "Photo sizes",
         "scan_running": "⟳ A scan is already running (concurrent scans merge automatically).",
         "scan_no_targets": "⟳ Scan started, but no libraries are in the current backup scope.",
         "scan_started": "⟳ Full scan started: run {ids}{suffix}. You will be notified here when it finishes.",
@@ -357,6 +359,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "set_confirm": "確認掃描間隔（分鐘）",
         "set_scrub": "完整性校驗間隔（天）",
         "set_min_verify": "最低校驗等級",
+        "set_photo_size": "照片版本",
         "scan_running": "⟳ 已有掃描進行中（並發掃描自動合併）。",
         "scan_no_targets": "⟳ 掃描已啟動，但目前備份範圍內沒有可掃描的庫。",
         "scan_started": "⟳ 全量掃描已啟動：run {ids}{suffix}。完成後會在此通知。",
@@ -448,6 +451,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "set_confirm": "確認スキャン間隔（分）",
         "set_scrub": "整合性チェック間隔（日）",
         "set_min_verify": "最低検証レベル",
+        "set_photo_size": "写真バージョン",
         "scan_running": "⟳ スキャンが既に実行中です（同時実行は自動マージ）。",
         "scan_no_targets": "⟳ スキャンを開始しましたが、対象ライブラリがありません。",
         "scan_started": "⟳ フルスキャン開始：run {ids}{suffix}。完了時にここへ通知します。",
@@ -539,6 +543,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "set_confirm": "확인 스캔 간격(분)",
         "set_scrub": "무결성 검사 간격(일)",
         "set_min_verify": "최소 검증 수준",
+        "set_photo_size": "사진 버전",
         "scan_running": "⟳ 이미 스캔이 진행 중입니다(동시 스캔은 자동 병합).",
         "scan_no_targets": "⟳ 스캔이 시작되었으나 현재 백업 범위에 대상 라이브러리가 없습니다.",
         "scan_started": "⟳ 전체 스캔 시작: run {ids}{suffix}. 완료 시 여기로 알려드립니다.",
@@ -1035,7 +1040,6 @@ class TelegramChannel(InteractiveChannel):
     def format_event(self, event: dict[str, Any]) -> str | None:
         """事件推送文案本地化（跟随 ui_language）；未识别类型回退共享默认。"""
         etype = event.get("type")
-        lang = self._lang()
         if etype == "task":
             state = event.get("state", "")
             key = {"VERIFIED": "ev_task_ok", "FAILED": "ev_task_fail", "AUTH_REQUIRED": "ev_task_fail"}.get(state)
@@ -1504,6 +1508,7 @@ class TelegramChannel(InteractiveChannel):
             "confirmation_scan_interval_minutes": "set_confirm",
             "scrub_interval_days": "set_scrub",
             "min_verify_level": "set_min_verify",
+            "photo_size": "set_photo_size",
         }
         lines = [self._t("set_title")]
         for key, label_key in labels.items():

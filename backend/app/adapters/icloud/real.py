@@ -61,6 +61,11 @@ VERSION_FIELDS = vendor_gateway.master_field_version_table()
 
 DOWNLOADABLE_ROLES = vendor_gateway.DOWNLOADABLE_ROLE_KEYS
 
+# _convert_photo_asset 的 config_sizes 未显式传入时的哨兵（None 是合法值 = 静态
+# 基线，不能兼任默认值）：fetch_page 每扫描页解析一次后显式传入，避免逐资产
+# DB 查询；省略时按当前扫描账号即时解析（既有单测/外部调用路径）
+_UNSET_CONFIG_SIZES: Any = object()
+
 
 def real_adapter_available() -> tuple[bool, str]:
     """探测真实适配器栈是否可导入（pyicloud_ipd + 传递依赖如 srp/fido2）。
@@ -99,6 +104,7 @@ def cpl_checksum_to_hex(b64_checksum: str) -> str:
 def parse_cpl_page(
     response: dict[str, Any],
     expected_roles_versions: set[str] | None = None,
+    config_sizes: frozenset[str] | None = None,
 ) -> tuple[list[AssetDTO], bool]:
     """将 /records/query 响应转换为 DTO（记录级**参考解析**）。
 
@@ -139,13 +145,17 @@ def parse_cpl_page(
         if master is None:
             uncategorized.append(f"master-{master_ref}-missing")
         else:
-            resources = _parse_master_versions(master)
+            resources = _parse_master_versions(master, config_sizes)
 
         # itemType.value 是 MIME 字符串（vendor photos.py ITEM_TYPES），不是整数
         item_type = asset.get("fields", {}).get("itemType", {}).get("value", "")
         is_video = item_type == "com.apple.quicktime-movie"
         media_type = MediaType.VIDEO if is_video else MediaType.IMAGE
-        expected_roles = vendor_gateway.expected_roles(master, is_video)
+        expected_roles = vendor_gateway.expected_roles(
+            master,
+            is_video,
+            include_live=config_sizes is None or "live_motion_original" in config_sizes,
+        )
 
         assets.append(
             AssetDTO(
@@ -159,14 +169,18 @@ def parse_cpl_page(
     return assets, False
 
 
-def _parse_master_versions(master: dict[str, Any]) -> list[ResourceDTO]:
+def _parse_master_versions(master: dict[str, Any], config_sizes: frozenset[str] | None = None) -> list[ResourceDTO]:
     fields = master.get("fields", {})
     resources: list[ResourceDTO] = []
     master_id = master.get("recordName", "")
     filename = None  # 文件名需解密逻辑，v0.1 以 asset id 命名（path_policy 兜底）
     for role_key, prefix in VERSION_FIELDS.items():
-        if role_key not in DOWNLOADABLE_ROLES:
-            continue  # medium/thumb 不纳入备份集合（spec §5 默认策略）
+        # config_sizes=None → 静态基线（DOWNLOADABLE_ROLES）；提供时权威开关
+        if config_sizes is None:
+            if role_key not in DOWNLOADABLE_ROLES:
+                continue  # 基线：medium/thumb 等不纳入备份集合（spec §5 默认策略）
+        elif role_key not in config_sizes:
+            continue
         entry = fields.get(f"{prefix}Res")  # 上游字段名为 {prefix}Res / {prefix}FileType
         if not entry or "value" not in entry:
             continue
@@ -181,8 +195,14 @@ def _parse_master_versions(master: dict[str, Any]) -> list[ResourceDTO]:
         if role_key == "original":
             role = ResourceRole.ORIGINAL_IMAGE
             media_type = MediaType.IMAGE
-        elif role_key == "original_alt":
+        elif role_key in ("original_alt", "adjusted"):
             role = ResourceRole.EDITED_IMAGE
+            media_type = MediaType.IMAGE
+        elif role_key == "medium":
+            role = ResourceRole.MEDIUM_IMAGE
+            media_type = MediaType.IMAGE
+        elif role_key == "thumb":
+            role = ResourceRole.THUMB_IMAGE
             media_type = MediaType.IMAGE
         else:
             role = ResourceRole.LIVE_MOTION
@@ -216,6 +236,9 @@ class RealICloudAdapter:
     # 会话恢复自动重试：覆盖新 2FA token 在 Apple 服务端的生效延迟窗口
     RESUME_RETRY_ATTEMPTS = 5
     RESUME_RETRY_DELAY_SECONDS = 90.0
+    # 自动重登（begin_login）异步建连：轮询等 CONNECTING 落定再判定是否告警
+    # （网络建连通常远快于此；超时仍 CONNECTING 视为需人工介入，照常提醒）
+    AUTO_RELOGIN_SETTLE_SECONDS = 120.0
     _ACCOUNT_FILE = "icloud-account"  # 记录上次登录的 Apple ID 与 domain（username:domain）
 
     def __init__(
@@ -260,9 +283,77 @@ class RealICloudAdapter:
         # 下载 URL 持久化兜底：容器注入回调 (resource_key, version_key) -> dict | None
         # （扫描时 URL 落库 metadata_json；重启后注册表为空，由此恢复）
         self._metadata_provider: Callable[[str, str], dict[str, Any] | None] | None = None
+        # photo_size 设置回调（按账号）：入参 account_id（None = 全部账号并集，
+        # 供 URL 刷新兜底），返回 vendor 角色键集合（photo_size.expand_config
+        # 展开结果）或 None（无配置/读取失败 → 静态基线）。
+        # 每次扫描页/URL 刷新现读（DB 主键查询开销极低），设置变更即时生效。
+        self._photo_sizes_provider: Callable[[int | None], frozenset[str] | None] | None = None
+        # 会话失效主动提醒：EventHub 注入（容器装配）；边沿触发——一次失效周期
+        # 只发一条 auth 事件，恢复认证后重置，绝不逐请求刷屏
+        self._event_hub: Any | None = None
+        self._auth_event_notified = False
+        # 当前扫描上下文的账号（scanner.run 前经 set_scan_account 登记；
+        # 扫描由全局锁串行化，单适配器多账号复用安全）
+        self._scan_account_id: int | None = None
         # 构造不再自动启动 resume（架构还债 5.3：构造副作用可能在无人操作时
         # 触发 2FA 推送）；显式 start() / set_metadata_provider 惰性触发
         self._resume_started = False
+
+    def set_photo_size_provider(self, provider: Callable[[int | None], frozenset[str] | None]) -> None:
+        """容器装配时注入 photo_size 设置读取回调（见 ServiceContainer）。"""
+        self._photo_sizes_provider = provider
+
+    def set_event_hub(self, hub: Any) -> None:
+        """容器装配时注入 EventHub（会话失效 → auth 事件 → Telegram/SSE 提醒）。"""
+        self._event_hub = hub
+
+    def _notify_auth_event(self) -> None:
+        """会话需要人工重新认证 → 发布 auth 事件（边沿触发，一次周期一条）。
+
+        边沿标志仅在发布成功后置位：publish 失败（被捕获记 warning）不置位，
+        本失效周期内的下一次探测可重试；无 hub 视为无需发布，直接置位避免
+        后续每次探测都空转。
+        """
+        if self._auth_event_notified:
+            return
+        if self._event_hub is None:
+            self._auth_event_notified = True
+            return
+        try:
+            # 不带 message 文本：渠道各自本地化（Telegram 按页面语种渲染）
+            self._event_hub.publish("auth", {"state": "AUTH_REQUIRED"})
+        except Exception as exc:  # noqa: BLE001 —— 提醒是旁路，绝不阻断主流程
+            logger.warning("auth event publish failed: %s", type(exc).__name__)
+            return
+        self._auth_event_notified = True
+
+    def _mark_authenticated(self) -> None:
+        """恢复/登录成功：重置失效提醒边沿（下次失效再发一条）。"""
+        self._auth_event_notified = False
+
+    def set_scan_account(self, account_id: int) -> None:
+        """登记当前扫描的账号（photo_size 按账号解析的数据源）。"""
+        self._scan_account_id = account_id
+
+    def _photo_sizes_for(self, account_id: int | None) -> frozenset[str] | None:
+        provider = self._photo_sizes_provider
+        if provider is None:
+            return None  # 无配置 → 静态基线
+        try:
+            result = provider(account_id)
+        except Exception:  # noqa: BLE001 —— 设置读取失败绝不阻断扫描/下载
+            logger.warning("photo_size provider failed; baseline sizes only")
+            return None
+        return frozenset(result) if result is not None else None
+
+    def _config_sizes(self) -> frozenset[str] | None:
+        """当前扫描账号的 photo_size 角色键集合（None → 基线）。"""
+        return self._photo_sizes_for(self._scan_account_id)
+
+    def _config_sizes_all(self) -> frozenset[str] | None:
+        """全部账号 photo_size 并集（URL 刷新无账号上下文，取并集保证
+        任一账号已纳管的资源总能刷新到 URL；只影响 URL 查找，不产生资源）。"""
+        return self._photo_sizes_for(None)
 
     def set_metadata_provider(
         self, provider: Callable[[str, str], dict[str, Any] | None]
@@ -381,8 +472,16 @@ class RealICloudAdapter:
                 _resume_once()
                 if self._state == AuthState.AUTHENTICATED.value:
                     return
-            # 全部重试用尽：token 确认不可恢复 → 自动重登兜底
+            # 全部重试用尽：token 确认不可恢复 → 自动重登兜底。AUTH_REQUIRED
+            # 提醒延后到重登尘埃落定：提前发会在自动重登随后成功（或用户批准
+            # 推送即恢复）时变成假提醒；只有落定后仍未恢复认证（PENDING_MFA
+            # 待输验证码 / ERROR / NOT_CONFIGURED 无密码）才需要人工介入。
             self._auto_relogin_with_stored_password(username, domain)
+            deadline = time.monotonic() + self.AUTO_RELOGIN_SETTLE_SECONDS
+            while self._state == "CONNECTING" and time.monotonic() < deadline:
+                time.sleep(0.5)
+            if self._state != AuthState.AUTHENTICATED.value:
+                self._notify_auth_event()
 
         threading.Thread(target=_resume_with_retry, name="icloud-resume", daemon=True).start()
 
@@ -408,6 +507,7 @@ class RealICloudAdapter:
                 self._domain = domain
                 self._auth_method = None
                 self._state = AuthState.AUTHENTICATED.value
+                self._mark_authenticated()
             self._pcs_consent_async()
             logger.info("icloud session resumed silently (%s)", username)
         except Exception as exc:  # noqa: BLE001 —— 恢复失败静默回退，不打扰用户
@@ -545,6 +645,7 @@ class RealICloudAdapter:
                     self._state = AuthState.PENDING_MFA.value
                 else:
                     self._state = AuthState.AUTHENTICATED.value
+                    self._mark_authenticated()
                     self._pcs_consent_async()
             except Exception as exc:  # noqa: BLE001
                 logger.error("login failed: %s", type(exc).__name__)
@@ -594,6 +695,7 @@ class RealICloudAdapter:
         ok = bool(self._service.validate_2fa_code(code))
         if ok:
             self._state = AuthState.AUTHENTICATED.value
+            self._mark_authenticated()
             self._pcs_consent_async()
             return self._state
         raise AuthRequiredError("AUTH_EXPIRED", "2fa code rejected by Apple")
@@ -667,6 +769,7 @@ class RealICloudAdapter:
         )
         if ok:
             self._state = AuthState.AUTHENTICATED.value
+            self._mark_authenticated()
             self._pcs_consent_async()
             return self._state
         raise AuthRequiredError("AUTH_EXPIRED", "sms 2fa code rejected by Apple")
@@ -694,6 +797,7 @@ class RealICloudAdapter:
         )
         if ok:
             self._state = AuthState.AUTHENTICATED.value
+            self._mark_authenticated()
             self._pcs_consent_async()
             return self._state
         raise AuthRequiredError("AUTH_EXPIRED", "2sa code rejected by Apple")
@@ -704,6 +808,8 @@ class RealICloudAdapter:
         # 会话过期探测：真实行为未经专项验收
         if bool(getattr(self._service, "requires_2fa", False)):
             self._state = AuthState.EXPIRED.value
+            # 会话失效 → 主动提醒（边沿触发：整个失效周期只发一条）
+            self._notify_auth_event()
             raise AuthRequiredError("AUTH_EXPIRED", "session requires re-authentication")
 
     # ---------- 枚举 ----------
@@ -870,13 +976,16 @@ class RealICloudAdapter:
         assets: list[AssetDTO] = []
         duplicates = 0
         seen_in_page: set[str] = set()
+        # photo_size 配置每扫描页解析一次（DB 主键查询），整页资产复用；
+        # 逐资产解析会让每页多出 page_size 次查询（全量扫描纯开销）
+        page_config_sizes = self._config_sizes()
         for _ in range(page_size):
             try:
                 photo_asset = next(self._photos_gen)
             except StopIteration:
                 break
             self._gen_pos += 1
-            asset = self._convert_photo_asset(photo_asset)
+            asset = self._convert_photo_asset(photo_asset, config_sizes=page_config_sizes)
             if asset.external_asset_id in seen_in_page:
                 duplicates += 1
             seen_in_page.add(asset.external_asset_id)
@@ -968,7 +1077,9 @@ class RealICloudAdapter:
             _ = exc
             return None
 
-    def _convert_photo_asset(self, photo_asset: Any) -> AssetDTO:
+    def _convert_photo_asset(
+        self, photo_asset: Any, config_sizes: Any = _UNSET_CONFIG_SIZES
+    ) -> AssetDTO:
         """vendor PhotoAsset → AssetDTO。
 
         审计修正（登录后链路审计 C1/C2/M1/M2/M3）：
@@ -1022,8 +1133,12 @@ class RealICloudAdapter:
         # （误当方法调用曾致零资源纳管 → 假"已验证备份"，2026-12 修复）+ size→role
         # 单一映射（与下载刷新共用）；角色口径与 refresh_download_url 由构造一致
         resources: list[ResourceDTO] = []
+        # config_sizes 由调用方（fetch_page 每页解析一次）显式传入，避免逐资产
+        # DB 查询；未传入时（既有单测/外部调用）按当前扫描账号即时解析
+        if config_sizes is _UNSET_CONFIG_SIZES:
+            config_sizes = self._config_sizes()
         try:
-            versions = vendor_gateway.backup_versions(photo_asset, is_video=is_video)
+            versions = vendor_gateway.backup_versions(photo_asset, is_video=is_video, config_sizes=config_sizes)
         except vendor_gateway.VendorCompatibilityError:
             raise
         except Exception as exc:  # noqa: BLE001 —— vendor 解析记录的数据级失败，告警跳过
@@ -1034,14 +1149,27 @@ class RealICloudAdapter:
             # 按版本修正落盘文件名（对齐上游 icloudpd 语义）：
             # - live_motion 是视频内容，必须用 .MOV 扩展名（误用照片的 .HEIC 名
             #   会让 macOS 预览打不开 → 用户侧表现为「文件损坏」）；
-            # - edited 版本与 original 同名（Apple 都给 IMG_x.HEIC）→ 加 -edited
-            #   后缀防同路径互覆（DB 对 (storage_root_id, relative_path) 有唯一约束）。
+            # - Apple 对 HEVC/HEIF 系照片的 filenameEnc 原生命名是 .HIF，统一
+            #   归一为 .HEIC（同一容器格式，用户期望的扩展名）；
+            # - edited 系版本（alternative/adjusted）与 original 同名（Apple 都给
+            #   IMG_x.HEIC）→ 加后缀防同路径互覆（DB 对 (storage_root_id,
+            #   relative_path) 有唯一约束）：alternative 用 -edited（上游语义），
+            #   adjusted 用 -adjusted（对齐 icloudpd PHOTO_SIZE=adjusted 命名）。
             version_filename = filename
             if role is ResourceRole.LIVE_MOTION and version_filename:
                 version_filename = f"{Path(version_filename).stem}.MOV"
-            elif role in (ResourceRole.EDITED_IMAGE, ResourceRole.EDITED_VIDEO) and version_filename:
+            elif version_filename and version_filename.lower().endswith(".hif"):
+                # Apple 对 HEVC/HEIF 系照片（含替代格式）的 filenameEnc 原生命名
+                # 是 .HIF；同一容器格式，统一归一为 .HEIC（用户期望的扩展名）
+                version_filename = version_filename[:-4] + ".HEIC"
+            if version_filename and role in (ResourceRole.MEDIUM_IMAGE, ResourceRole.THUMB_IMAGE):
+                suffix = "-medium" if role is ResourceRole.MEDIUM_IMAGE else "-thumb"
                 stem, dot, ext = version_filename.rpartition(".")
-                version_filename = f"{stem}-edited.{ext}" if dot else f"{version_filename}-edited"
+                version_filename = f"{stem}{suffix}.{ext}" if dot else f"{version_filename}{suffix}"
+            elif role in (ResourceRole.EDITED_IMAGE, ResourceRole.EDITED_VIDEO) and version_filename:
+                suffix = "-adjusted" if version.size_key == "adjusted" else "-edited"
+                stem, dot, ext = version_filename.rpartition(".")
+                version_filename = f"{stem}{suffix}.{ext}" if dot else f"{version_filename}{suffix}"
             checksum = None
             if version.checksum_b64:
                 try:
@@ -1074,7 +1202,9 @@ class RealICloudAdapter:
             )
 
         expected_roles = vendor_gateway.expected_roles(
-            vendor_gateway.master_record_of(photo_asset), is_video
+            vendor_gateway.master_record_of(photo_asset),
+            is_video,
+            include_live=config_sizes is None or "live_motion_original" in config_sizes,
         )
         return AssetDTO(
             external_asset_id=asset_id,
@@ -1098,7 +1228,7 @@ class RealICloudAdapter:
         """
         master_name = resource_key.split(":", 1)[0]
         photos = self._photos_service()
-        versions = vendor_gateway.lookup_master_versions(photos, master_name)
+        versions = vendor_gateway.lookup_master_versions(photos, master_name, config_sizes=self._config_sizes_all())
         target_url: str | None = None
         if versions:
             with self._url_registry_lock:

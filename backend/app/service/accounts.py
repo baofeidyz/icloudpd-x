@@ -152,6 +152,13 @@ class AccountsMixin:
 
         adapter = RealICloudAdapter(config_dir=account_config_dir)
         adapter.set_metadata_provider(self._resource_metadata_provider)
+        # photo_size（按账号）与会话失效 auth 事件：多账号适配器同样接线
+        photo_size_setter = getattr(adapter, "set_photo_size_provider", None)
+        if callable(photo_size_setter):
+            photo_size_setter(self._photo_sizes_for)
+        event_hub_setter = getattr(adapter, "set_event_hub", None)
+        if callable(event_hub_setter):
+            event_hub_setter(self.hub)
         return adapter
 
     def primary_runtime(self) -> AccountRuntime | None:

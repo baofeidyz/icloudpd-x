@@ -32,5 +32,13 @@ DEFAULT_POLICY = BackupPolicy(
     required_roles=frozenset(
         {ResourceRole.ORIGINAL_IMAGE, ResourceRole.ORIGINAL_VIDEO, ResourceRole.LIVE_MOTION}
     ),
-    optional_roles=frozenset({ResourceRole.EDITED_IMAGE, ResourceRole.EDITED_VIDEO}),
+    optional_roles=frozenset(
+        {
+            ResourceRole.EDITED_IMAGE,
+            ResourceRole.EDITED_VIDEO,
+            # photo_size 预览级版本：optional，绝不影响「已验证备份」结论
+            ResourceRole.MEDIUM_IMAGE,
+            ResourceRole.THUMB_IMAGE,
+        }
+    ),
 )

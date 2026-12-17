@@ -255,6 +255,9 @@ def register(app, ctx: ApiContext):
         全部库都没有可同步的成功扫描时返回 409（引导先扫描）。
         """
         require_admin(request)
+        # 显式开始同步 = 明确的下载意图：自动解除暂停（备份设置保存后自动暂停，
+        # 若不在这里恢复，用户点「开始同步」会因队列暂停而毫无反应）
+        container.sync_control.set_paused(False)
         results = container.start_sync(account_id=(body or {}).get("account_id"))
         planned = {k: v for k, v in results.items() if v >= 0}
         skipped = {k: v for k, v in results.items() if v < 0}
@@ -276,9 +279,15 @@ def register(app, ctx: ApiContext):
 
     # ---------- 校验 ----------
 
+    @router.get("/api/v1/verifications")
+    def get_verification_status(request: Request) -> dict:
+        """校验执行状态 + 最近一次结果（跨页面/切 tab 后数据源）。"""
+        require_admin(request)
+        return container.scrub_status()
+
     @router.post("/api/v1/verifications", status_code=202)
     def create_verification(request: Request) -> dict:
+        """触发完整性校验：后台执行（结果经 GET 轮询读取，不阻塞请求）。"""
         require_admin(request)
-        result = container.trigger_scrub()
-        return {"status": "scheduled", **result}
+        return container.trigger_scrub_background()
     app.include_router(router)

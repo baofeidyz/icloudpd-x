@@ -1,15 +1,17 @@
-"""存储布局：个人图库与共享图库的独立子目录（相对存储根）。
+"""存储布局：个人图库与共享图库的落盘目录（相对存储根）。
 
 布局配置持久化在 settings 表（key = layout:<account_id>），JSON：
 
-    {"personal_dir": "personal", "shared_dir": "shared",
+    {"personal_dir": "/photos/personal", "shared_dir": "/photos/shared",
      "dir_structure": "year_month", "dir_template": ""}
 
-- 目录名是存储根下的相对路径分量（经 sanitize，绝不允许逃逸存储根）；
-- 目录即最终目录：共享图库不再追加 <图库名> 子目录，选定的目录就是落盘目录；
-- dir_structure = "year_month" 时按资产拍摄时间追加 YYYY/MM 两级目录；
-- dir_structure = "custom" 时按 dir_template 渲染（token：{year} {month} {day}，
+- 目录即最终目录：用户指定的目录就是落盘目录，应用绝不自作主张追加
+  personal/shared 之类的默认子目录；未指定（空）= 存储根本身；
+- 子层级只由 dir_structure 产生：year_month 追加 YYYY/MM；flat 追加
+  任何子目录；custom 按 dir_template 渲染（token：{year} {month} {day}，
   / 分隔层级；每层必须含至少一个 token，非法模板诚实回退平铺）；
+- 注意：personal 与 shared 均未指定时同落存储根（两类资产混放）——
+  需要区隔请显式设置各自目录；
 - 存量文件不动：已有 LocalFile.relative_path 原样保留，仅新下载按布局落盘。
 """
 
@@ -23,8 +25,10 @@ from pathlib import Path
 from backend.app.domain.path_policy import sanitize_filename
 
 LAYOUT_SETTING_PREFIX = "layout:"
-DEFAULT_PERSONAL_DIR = "personal"
-DEFAULT_SHARED_DIR = "shared"
+# 未指定目录 → 存储根本身（绝不发明 personal/shared 之类默认子目录；
+# 两类资产同根会混放，需要区隔请显式设置各自目录）
+DEFAULT_PERSONAL_DIR = ""
+DEFAULT_SHARED_DIR = ""
 SHARED_ZONE_PREFIX = "SharedSync-"
 
 VALID_DIR_STRUCTURES = ("flat", "year_month", "custom")
@@ -59,8 +63,9 @@ def parse_layout_config(raw: object, root_path: str | None = None) -> dict:
 
     def _resolve(value: object, default: str) -> str:
         if not isinstance(value, str) or not value.strip():
+            # 未指定 → 存储根本身（default 为空 = 不追加任何子目录）
             if root_path:
-                return str(Path(root_path) / default)
+                return str(Path(root_path) / default) if default else root_path
             return default
         value = value.strip()
         if is_absolute_dir(value):
