@@ -5,7 +5,7 @@ import Icon from './components/Icon.vue'
 import { useTheme, type ThemeMode } from './theme'
 import { LOCALES, useI18n, type Locale } from './i18n'
 import { api, bootstrapCsrfToken } from './api'
-import { accounts, refreshAccounts, selectAccount, selectedAccountId } from './accountStore'
+import { accountLabel, accounts, refreshAccounts, selectAccount, selectedAccountId } from './accountStore'
 import { SSE_FALLBACK_POLL_MS, subscribeEvents } from './events'
 
 const route = useRoute()
@@ -45,10 +45,16 @@ const unauthAccounts = computed(() =>
 )
 const authAlertTitle = computed(() => {
   const names = unauthAccounts.value
-    .map((a) => a.display_name || t('auth.unnamedAccount'))
+    .filter((a) => a.display_name)
+    .map((a) => a.display_name as string)
     .join('、')
-  return `${names} · ${t('auth.sessionHint')}`
+  // 无账号信息时不展示「未命名账号」前缀，只给提示语
+  return names ? `${names} · ${t('auth.sessionHint')}` : t('auth.sessionHint')
 })
+// 无账号信息（未输入过 Apple ID）时按钮语义是「登录」而非「重新登录」
+const unauthNeedsFirstLogin = computed(
+  () => unauthAccounts.value.length > 0 && unauthAccounts.value.every((a) => !a.display_name),
+)
 let stopAccountPoll: (() => void) | null = null
 let accountTimer: number | null = null
 
@@ -116,16 +122,16 @@ function onAccountChange(e: Event): void {
       <!-- 账号胶囊：单账号只读展示（知道当前是谁在用）；
            多账号变为切换器，选择全局生效（任务/资源过滤、扫描目标） -->
       <div v-if="accounts.length > 0" class="account-capsule">
-        <Icon name="user" :size="15" style="flex-shrink: 0; color: var(--text-dim)" />
+        <Icon v-if="accounts.length > 1" name="user" :size="15" style="flex-shrink: 0; color: var(--text-dim)" />
         <span
-          v-if="accounts.length === 1"
+          v-if="accounts.length === 1 && accounts[0]!.display_name"
           class="account-name"
-          :title="accounts[0]!.display_name || t('auth.unnamedAccount')"
+          :title="accounts[0]!.display_name"
         >
-          {{ accounts[0]!.display_name || t('auth.unnamedAccount') }}
+          {{ accounts[0]!.display_name }}
         </span>
         <select
-          v-else
+          v-else-if="accounts.length > 1"
           class="input lang-select"
           :aria-label="t('auth.accounts')"
           :value="selectedAccountId ?? ''"
@@ -133,7 +139,7 @@ function onAccountChange(e: Event): void {
         >
           <option value="">{{ t('auth.allAccounts') }}</option>
           <option v-for="a in accounts" :key="a.account_id" :value="a.account_id">
-            {{ a.display_name || t('auth.unnamedAccount') }}
+            {{ accountLabel(a, t) }}
           </option>
         </select>
         <!-- iCloud 会话失效：警示按钮引导前往认证页（登录成功后自动消失） -->
@@ -143,7 +149,7 @@ function onAccountChange(e: Event): void {
           :title="authAlertTitle"
           @click="router.push('/icloud-auth')"
         >
-          <Icon name="key" :size="13" /> {{ t('auth.relogin') }}
+          <Icon name="key" :size="13" /> {{ unauthNeedsFirstLogin ? t('auth.loginIcloud') : t('auth.relogin') }}
         </button>
       </div>
     </div>

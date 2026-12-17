@@ -25,11 +25,17 @@ def register(app, ctx: ApiContext):
 
     @router.get("/api/v1/accounts")
     def list_accounts(request: Request) -> dict:
-        """多账号清单：每账号认证状态与下一步引导（脱敏，无 Apple ID 明文）。"""
+        """多账号清单：每账号认证状态与下一步引导（脱敏，无 Apple ID 明文）。
+
+        bootstrap 出的未绑定占位账号（display_name=None，key="local"）不对外呈现：
+        用户从未输入过 Apple ID，UI 上等同于「一个账号都没有」。
+        """
         require_admin(request)
         runtimes = [container.account_runtimes[a] for a in container.account_order]
         return {
-            "accounts": [ctx.account_payload(rt) for rt in runtimes],
+            "accounts": [
+                ctx.account_payload(rt) for rt in runtimes if rt.display_name is not None
+            ],
             "adapter": container.adapter_kind,
         }
 
