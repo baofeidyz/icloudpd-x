@@ -3,7 +3,8 @@
 # 注意：PUID/PGID 由本脚本显式实现，不是自动生效的通用变量。
 #
 # 内置 Tailscale（可选）：TAILSCALE_ENABLED=true 时在本 root 分支先启动 tailscaled，
-# 登录成功后再 gosu 降权运行服务。默认 false，行为与本文件无 Tailscale 时完全一致。
+# 登录成功后再 gosu 降权运行服务。默认 true（开箱即用）；设为 false 可完全关闭，
+# 行为与本文件无 Tailscale 时完全一致。
 #
 # 运行模式 TAILSCALE_MODE（auto/builtin/external）：
 #   builtin  容器内启动 tailscaled（历史行为）
@@ -85,10 +86,18 @@ start_builtin_daemon() {
         log "tailscale: 使用内核 tun 模式（需要 NET_ADMIN 与 /dev/net/tun，缺一不可）"
     fi
 
+    # 固定节点主机名：默认取容器主机名会是 Docker 随机 ID（如 609ae4dbbd75），
+    # tailnet 里的 MagicDNS 名随之不可读；显式指定为 icloudpd-x，可用 TAILSCALE_HOSTNAME 覆盖。
+    # 注意 tailscaled 没有 --hostname flag（曾误加导致 daemon 起不来），须用 CLI set 设置
+    TS_HOSTNAME="${TAILSCALE_HOSTNAME:-icloudpd-x}"
+
     log "tailscale: 启动 tailscaled（状态目录 ${TS_STATE_DIR}）"
+    # 必须用 --statedir（而非 --state=文件）：HTTPS 证书的存储根（varroot）由
+    # statedir 派生，只传 --state 时 varroot 为空，serve 的 TLS 握手报
+    # "no TailscaleVarRoot"；statedir 同时让证书落盘到挂载卷，重建容器不需重签
     tailscaled \
         ${TS_TUN_ARGS} \
-        --state="${TS_STATE_DIR}/tailscaled.state" \
+        --statedir="${TS_STATE_DIR}" \
         --socket="${TS_SOCKET}" &
 
     # 等守护进程就绪（最多 10 秒）；超时不退出，下面的 up/status 会给出警告
@@ -102,6 +111,14 @@ start_builtin_daemon() {
     done
 
     adjust_socket_perms || true
+
+    # 节点主机名（EditPrefs）：root 调用无权限问题；未登录状态下设置的是默认
+    # profile，登录后若被 prefs 重置冲掉，会回落到容器主机名（compose 已固定 icloudpd-x）
+    if tailscale --socket="$TS_SOCKET" set --hostname="$TS_HOSTNAME" >/dev/null 2>&1; then
+        log "tailscale: 节点主机名 ${TS_HOSTNAME}"
+    else
+        log "tailscale: 警告：设置节点主机名失败（daemon 未就绪？）"
+    fi
 }
 
 maybe_auto_login() {
@@ -132,12 +149,45 @@ maybe_serve() {
     fi
     if [ "${TAILSCALE_SERVE:-true}" != "false" ]; then
         TS_SERVE_PORT="${TAILSCALE_SERVE_PORT:-${PORT:-7788}}"
+        # 先清残留：state 持久化的 serve 记录可能挂在旧主机名上（曾用随机 ID 注册），
+        # 不清则按当前名访问无路由、也无对应证书
+        tailscale --socket="${TS_SOCKET}" serve reset >/dev/null 2>&1 || true
         if tailscale --socket="${TS_SOCKET}" serve --bg \
             "http://127.0.0.1:${TS_SERVE_PORT}"; then
             log "tailscale serve: WebUI 已通过 HTTPS 暴露到 tailnet（代理到 127.0.0.1:${TS_SERVE_PORT}）"
         else
             log "tailscale serve: 警告：配置失败（未登录或 tailnet 未开启 HTTPS/MagicDNS），不影响服务启动；仍可用 tailnet IP 直连"
         fi
+    fi
+}
+
+# 确保运行时用户与 PUID/PGID 一致：镜像构建期已预建系统用户 icloudx（uid/gid 999 系统段），
+# 直接 useradd 会因同名用户已存在而失败（错误被 || true 吞掉），icloudx 的 uid 便与
+# WebUI 实际运行 uid（PUID）不一致，导致按用户名授权的机制（tailscale operator）失效。
+ensure_runtime_user() {
+    # 绝不用 userdel -r：home 是 /config，会连带删除用户数据
+    userdel icloudx 2>/dev/null || true
+    groupdel icloudx 2>/dev/null || true
+    groupadd -o -g "$PGID" icloudx 2>/dev/null || true
+    useradd -o -u "$PUID" -g "$PGID" -d /config -s /usr/sbin/nologin icloudx 2>/dev/null || true
+}
+
+# 给降权运行的后端授权：sudo 免密执行 tailscale CLI（仅限本 daemon socket）。
+# 后端（PUID 用户）必须以 root 调 CLI：operator 方案不可靠——未登录 daemon 上
+# `up` 内部的 /start 会重置 prefs 清掉 OperatorUser，随后的 login 即被拒。
+TS_SUDOERS_FILE="${TS_SUDOERS_FILE:-/etc/sudoers.d/icloudx-tailscale}"
+
+grant_cli_sudo() {
+    # 限定命令前缀（二进制 + socket 参数），* 只放开后续子命令与参数
+    printf '%s ALL=(root) NOPASSWD: /usr/bin/tailscale --socket=%s *\n' \
+        icloudx "$TS_SOCKET" > "$TS_SUDOERS_FILE"
+    chmod 0440 "$TS_SUDOERS_FILE" 2>/dev/null || true
+    if visudo -cf "$TS_SUDOERS_FILE" >/dev/null 2>&1; then
+        export TS_CLI_SUDO=true
+        log "tailscale: 已授权 WebUI 经 sudo 调用 tailscale CLI"
+    else
+        rm -f "$TS_SUDOERS_FILE" 2>/dev/null || true
+        log "tailscale: 警告：sudoers 校验失败，WebUI 无法操作 Tailscale"
     fi
 }
 
@@ -162,16 +212,30 @@ start_tailscale() {
 
     maybe_auto_login
     maybe_serve
+
+    # operator 必须最后设置：未登录时 up/serve 等 CLI 会内部走 Start 重置 prefs，
+    # 把先前设置的 OperatorUser 一并清掉（实测 serve --bg 即触发）。放最末尾确保
+    # 设置不被冲掉。降权后的 WebUI（PUID 用户）对 tailscaled 默认只读，无 operator
+    # 时 up/serve 等写操作报 "checkprefs access denied"。builtin 模式下 daemon 是本
+    # 容器的，由 root 设置；external 模式 daemon 属宿主机插件，operator 由宿主管理。
+    if [ "$TS_EFFECTIVE_MODE" = "builtin" ]; then
+        TS_OPERATOR="${TAILSCALE_OPERATOR:-icloudx}"
+        if tailscale --socket="$TS_SOCKET" set --operator="$TS_OPERATOR" >/dev/null 2>&1; then
+            log "tailscale: operator 已设为 ${TS_OPERATOR}（WebUI 可直接操作）"
+        else
+            log "tailscale: 警告：设置 operator 失败；WebUI 登录可能提示 access denied"
+        fi
+    fi
 }
 
 # 测试接缝：shell 测试 source 本文件后直接调用各函数，不执行主流程
 if [ -z "${ENTRYPOINT_SKIP_MAIN:-}" ]; then
 
 if [ "$(id -u)" = "0" ]; then
-    groupadd -o -g "$PGID" icloudx 2>/dev/null || true
-    useradd -o -u "$PUID" -g "$PGID" -d /config -s /usr/sbin/nologin icloudx 2>/dev/null || true
+    ensure_runtime_user
     prepare_dirs
-    if [ "${TAILSCALE_ENABLED:-false}" = "true" ]; then
+    grant_cli_sudo
+    if [ "${TAILSCALE_ENABLED:-true}" = "true" ]; then
         start_tailscale
     fi
     exec gosu "$PUID:$PGID" /run.sh
@@ -179,7 +243,7 @@ fi
 
 # 非 root 启动：无法启动 tailscaled（需要 root）。external 模式不依赖本地 daemon，
 # 只要 socket 权限允许仍可在 WebUI 中操作。
-if [ "${TAILSCALE_ENABLED:-false}" = "true" ]; then
+if [ "${TAILSCALE_ENABLED:-true}" = "true" ]; then
     case "${TAILSCALE_MODE:-auto}" in
         external)
             if [ ! -S "$TS_SOCKET" ]; then

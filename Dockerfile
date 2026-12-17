@@ -34,10 +34,10 @@ FROM python:3.13-slim-bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive
 # tailscale 来自官方 apt 源的 stable 频道（bookworm.list 即指向 /stable/debian），
-# 仅供 TAILSCALE_ENABLED=true 时使用；默认不启动，零额外进程。
+# 供内置 Tailscale 模块使用（TAILSCALE_ENABLED 默认 true；设 false 可关闭）。
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        gosu tini curl ca-certificates \
+        gosu tini curl ca-certificates sudo \
     && curl -fsSL https://pkgs.tailscale.com/stable/debian/bookworm.noarmor.gpg \
         -o /usr/share/keyrings/tailscale-archive-keyring.gpg \
     && curl -fsSL https://pkgs.tailscale.com/stable/debian/bookworm.list \

@@ -54,18 +54,31 @@ class TailscaleConfig:
     extra_args: str
     serve_port: int
     binary: str = "tailscale"
+    sudo: bool = False  # 经 sudo -n 以 root 执行 CLI（容器内降权部署；entrypoint 配好 sudoers）
+    serve_auto: bool = True  # 登录成功后自动开启 serve（TAILSCALE_SERVE=false 关闭）
 
     @classmethod
     def from_env(cls, env: dict | None = None) -> TailscaleConfig:
         e = env if env is not None else os.environ
         return cls(
-            enabled=e.get("TAILSCALE_ENABLED", "false").lower() == "true",
+            enabled=e.get("TAILSCALE_ENABLED", "true").lower() == "true",
             mode=e.get("TS_EFFECTIVE_MODE", e.get("TAILSCALE_MODE", "auto")).lower(),
             socket=e.get("TS_SOCKET", "/var/run/tailscale/tailscaled.sock"),
             extra_args=e.get("TAILSCALE_EXTRA_ARGS", ""),
             serve_port=int(e.get("TAILSCALE_SERVE_PORT", e.get("PORT", "7788"))),
             binary=e.get("TS_CLI_PATH", "tailscale"),
+            sudo=e.get("TS_CLI_SUDO", "").lower() == "true",
+            serve_auto=e.get("TAILSCALE_SERVE", "true").lower() != "false",
         )
+
+    def cmd_prefix(self) -> list[str]:
+        """CLI 调用前缀：容器降权部署时经 sudo 以 root 执行（-n 拒绝交互式提示）。
+
+        为什么不靠 operator：未登录的全新 daemon 上，`tailscale up` 内部会经
+        /localapi/v0/start 重置 prefs，把 OperatorUser 一并清掉，随后紧接的
+        login 请求即被拒（PermitWrite 只认 root/operator）。root 调用不受影响。
+        """
+        return ["sudo", "-n"] if self.sudo else []
 
 
 class TailscaleService:
@@ -80,7 +93,7 @@ class TailscaleService:
     # ---------- CLI 基础 ----------
 
     def _cli(self, args: list[str], timeout: int | None = None) -> tuple[int, str, str]:
-        cmd = [self._cfg.binary, f"--socket={self._cfg.socket}", *args]
+        cmd = [*self._cfg.cmd_prefix(), self._cfg.binary, f"--socket={self._cfg.socket}", *args]
         try:
             proc = subprocess.run(  # noqa: S603
                 cmd, capture_output=True, text=True, timeout=timeout or self._cli_timeout
@@ -128,7 +141,8 @@ class TailscaleService:
 
         backend_state = str(data.get("BackendState", "Unknown"))
         running = backend_state == "Running"
-        ips = [ip for ip in data.get("TailscaleIPs", []) if isinstance(ip, str)]
+        # 未登录时 tailscale 返回 "TailscaleIPs": null（键存在值为 null），不能直接迭代
+        ips = [ip for ip in (data.get("TailscaleIPs") or []) if isinstance(ip, str)]
         ipv4 = next((ip for ip in ips if "." in ip and not ip.startswith("fd")), None)
         self_info = data.get("Self") or {}
         dns_name = str(self_info.get("DNSName", "") or "").removesuffix(".")
@@ -200,7 +214,7 @@ class TailscaleService:
             if session is not None and session["state"] not in TERMINAL_STATES:
                 return self._snapshot(session)  # 幂等：复用进行中的会话
 
-            cmd = [self._cfg.binary, f"--socket={self._cfg.socket}", "up"]
+            cmd = [*self._cfg.cmd_prefix(), self._cfg.binary, f"--socket={self._cfg.socket}", "up"]
             cmd.extend(self._cfg.extra_args.split())
             logger.info("tailscale login: starting up process (mode=%s)", self._cfg.mode)
             try:
@@ -248,8 +262,10 @@ class TailscaleService:
         self._finalize(session, proc_rc=rc)
 
     def _drain_stderr(self, session: dict) -> None:
-        """stderr 排水线程：写入有界环形缓冲（尾 8 行），进程退出后自然结束。
+        """stderr 排水线程：解析认证 URL + 写入有界环形缓冲，进程退出后自然结束。
 
+        tailscale up 把「To authenticate, visit: <url>」打到 stderr（stdout 为空，
+        实测 v1.106），URL 解析必须在这里做；stdout 读者线程保留作兜底。
         内容零日志（可能含网络拓扑细节），仅 _finalize 取错误尾行用。
         """
         proc = session["proc"]
@@ -258,6 +274,13 @@ class TailscaleService:
             return
         try:
             for line in stderr:
+                m = AUTH_URL_RE.search(line)
+                if m:
+                    with self._lock:
+                        if session["state"] in ("pending", "waiting-url"):
+                            session["url"] = m.group(0)
+                            session["state"] = "url-ready"
+                            logger.info("tailscale login: auth url ready")
                 session["stderr_tail"].append(line.strip()[:300])
         finally:
             try:
@@ -266,6 +289,7 @@ class TailscaleService:
                 pass
 
     def _finalize(self, session: dict, *, proc_rc: int | None = None, error: str | None = None) -> None:
+        auto_serve = False
         with self._lock:
             if session["state"] in TERMINAL_STATES:
                 return
@@ -277,16 +301,44 @@ class TailscaleService:
                 session["state"] = "running"
                 self._stop_proc(session)
                 logger.info("tailscale login: success")
-                return
-            session["state"] = "failed"
-            if error is None and proc_rc is not None:
-                # 错误尾行取自排水线程的缓冲（不再直接 read stderr——
-                # 排水线程持有管道且 read 可能阻塞/拿不到数据）
-                stderr = "\n".join(session.get("stderr_tail") or [])
-                error = self._err_tail(stderr) or f"up exited with rc={proc_rc}"
-            session["error"] = error or "login failed"
-            self._stop_proc(session)
-            logger.info("tailscale login: failed (%s)", session["error"])
+                auto_serve = True  # 锁外执行：serve 配置含多次 CLI 调用
+            else:
+                session["state"] = "failed"
+                if error is None and proc_rc is not None:
+                    # 错误尾行取自排水线程的缓冲（不再直接 read stderr——
+                    # 排水线程持有管道且 read 可能阻塞/拿不到数据）
+                    stderr = "\n".join(session.get("stderr_tail") or [])
+                    error = self._err_tail(stderr) or f"up exited with rc={proc_rc}"
+                session["error"] = error or "login failed"
+                self._stop_proc(session)
+                logger.info("tailscale login: failed (%s)", session["error"])
+        if auto_serve:
+            self._auto_serve()
+
+    def _auto_serve(self) -> None:
+        """登录成功后自动开启 serve（entrypoint 只在启动时配置，网页登录路径靠这里补上）。
+
+        未登录时启动阶段的 serve --bg 必然失败，本次登录成功后需重新配置。
+        失败仅记日志（tailnet 未开 HTTPS/MagicDNS 等），不影响登录结果。
+        """
+        if not self._cfg.serve_auto or self._cfg.mode == "external":
+            return
+        try:
+            st = self.status()
+            serve = st.get("serve") or {}
+            url = str(serve.get("url") or "")
+            dns = st.get("dns_name") or ""
+            # 主机名变更残留：serve 记录还挂在旧主机名上（如容器曾用随机 ID），
+            # 当前 MagicDNS 名访问不到该路由，须 reset 后按现名重配
+            stale = bool(serve.get("enabled") and dns and url and dns not in url)
+            if st.get("running") and (not serve.get("enabled") or stale):
+                if stale:
+                    logger.info("tailscale serve: 检测到旧主机名 serve 残留，重配")
+                    self.set_serve(False)
+                self.set_serve(True)
+                logger.info("tailscale serve: login 后自动开启")
+        except TailscaleError as exc:
+            logger.info("tailscale serve: 自动开启失败（%s），可在 WebUI 手动开启", exc.code)
 
     @staticmethod
     def _stop_proc(session: dict) -> None:

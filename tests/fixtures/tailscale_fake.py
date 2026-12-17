@@ -4,6 +4,7 @@
 - TS_STATUS_FILE / TS_STATUS_RC：`status --json` 的输出文件与退出码
 - TS_SERVE_FILE / TS_SERVE_RC：`serve status --json` 输出文件与退出码
 - TS_UP_URL_FILE / TS_UP_SLEEP / TS_UP_RC：`up` 的 URL 输出、驻留、退出码
+- TS_UP_URL_STREAM：URL 输出流，stderr（默认，与真实 tailscale 一致）或 stdout
 - TS_LOGOUT_RC：logout 退出码
 - TS_TEST_LOG：全部调用的 argv 记录（零泄露断言用）
 """
@@ -24,7 +25,11 @@ case "$sub" in
     exit "${TS_STATUS_RC:-0}" ;;
   up)
     if [ -f "$TS_UP_URL_FILE" ]; then
-      printf 'To authenticate, visit: %s\n' "$(cat "$TS_UP_URL_FILE")"
+      if [ "${TS_UP_URL_STREAM:-stderr}" = "stdout" ]; then
+        printf 'To authenticate, visit: %s\n' "$(cat "$TS_UP_URL_FILE")"
+      else
+        printf 'To authenticate, visit: %s\n' "$(cat "$TS_UP_URL_FILE")" >&2
+      fi
     fi
     # stderr 洪泛：验证排水线程（security-contract-fixes D2，不挂死）
     if [ "${TS_UP_STDERR_LINES:-0}" != "0" ]; then

@@ -296,13 +296,11 @@ onUnmounted(() => {
         </p>
       </template>
       <template v-else>
-        <div style="display: flex; align-items: center; gap: 0.6rem">
-          <span class="state-badge" :class="status.serve?.enabled ? 'ok' : 'warn'">
-            {{ status.serve?.enabled ? t('v.ts.serve.on') : t('v.ts.serve.off') }}
-          </span>
-          <code v-if="status.serve?.url" style="font-size: 0.75rem">{{ status.serve.url }}</code>
-        </div>
-        <div style="display: flex; gap: 0.6rem; margin-top: 0.9rem">
+        <span class="state-badge" :class="status.serve?.enabled ? 'ok' : 'warn'">
+          {{ status.serve?.enabled ? t('v.ts.serve.on') : t('v.ts.serve.off') }}
+        </span>
+        <code v-if="status.serve?.url" class="serve-url">{{ status.serve.url }}</code>
+        <div style="display: flex; gap: 0.6rem; margin-top: 1rem">
           <button
             v-if="!status.serve?.enabled"
             class="btn primary"
@@ -326,6 +324,14 @@ onUnmounted(() => {
   border-radius: 8px;
   background: rgba(128, 128, 128, 0.12);
   font-size: 0.78rem;
+  word-break: break-all;
+  user-select: all;
+}
+.serve-url {
+  display: block;
+  margin-top: 0.7rem;
+  font-size: 0.75rem;
+  color: var(--text-dim);
   word-break: break-all;
   user-select: all;
 }
