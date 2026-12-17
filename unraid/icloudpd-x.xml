@@ -1,0 +1,71 @@
+<Container version="2">
+  <Name>icloudpd-x</Name>
+  <Repository>ghcr.io/baofeidyz/icloudpd-x:latest</Repository>
+  <Registry>https://ghcr.io/baofeidyz/icloudpd-x</Registry>
+  <Network>bridge</Network>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/baofeidyz/icloudpd-x/issues</Support>
+  <Project>https://github.com/baofeidyz/icloudpd-x</Project>
+  <Overview>基于 icloudpd 上游能力的 iCloud 照片备份服务（独立 Docker，WebUI 全程操作）。扫描可信、任务可恢复、五级校验 + 周期 scrub；默认单向备份，绝不删除云端或本地文件。诚实结论：仅在扫描与校验达标后显示"已验证备份"，无无条件"全部永久完整"。注意：需在 Apple 账户开启"在网络上访问 iCloud 数据"并关闭高级数据保护（ADP）；登录须使用 Apple ID 主密码 + 2FA，App 专用密码不可用。镜像内置 Tailscale（默认关闭）可免公网端口映射做远程访问。详细部署说明见 https://github.com/baofeidyz/icloudpd-x/blob/main/docs/deployment-unraid.md</Overview>
+  <Category>Backup: STATUS</Category>
+  <WebUI>http://[IP]:[PORT:7788]</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/baofeidyz/icloudpd-x/main/unraid/icloudpd-x.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/baofeidyz/icloudpd-x/main/frontend/public/icon-512.png</Icon>
+  <ExtraParams>--restart unless-stopped</ExtraParams>
+  <PostArgs></PostArgs>
+  <CPUset></CPUset>
+  <DonateText></DonateText>
+  <DonateLink></DonateLink>
+  <Description>SQLite 数据库卷（/database）必须放在本地文件系统（如 appdata 所在 XFS/缓存池），不可放在 SMB/NFS 挂载上，否则 SQLite 锁语义失效有数据损坏风险。建议公网访问经反向代理 + HTTPS，不要把 7788 直接端口转发到公网；或启用内置 Tailscale。</Description>
+  <Networking>
+    <Publish>
+      <Port>
+        <HostPort>7788</HostPort>
+        <ContainerPort>8080</ContainerPort>
+        <Protocol>tcp</Protocol>
+      </Port>
+    </Publish>
+  </Networking>
+  <Data>
+    <Volume>
+      <HostDir>/mnt/user/appdata/icloudpd-x/config</HostDir>
+      <ContainerDir>/config</ContainerDir>
+      <Mode>rw</Mode>
+    </Volume>
+    <Volume>
+      <HostDir>/mnt/user/appdata/icloudpd-x/database</HostDir>
+      <ContainerDir>/database</ContainerDir>
+      <Mode>rw</Mode>
+    </Volume>
+    <Volume>
+      <HostDir>/mnt/user/photos</HostDir>
+      <ContainerDir>/photos</ContainerDir>
+      <Mode>rw</Mode>
+    </Volume>
+  </Data>
+  <Environment>
+    <Variable>
+      <Name>PUID</Name>
+      <Value>99</Value>
+      <Mode/>
+    </Variable>
+    <Variable>
+      <Name>PGID</Name>
+      <Value>100</Value>
+      <Mode/>
+    </Variable>
+    <Variable>
+      <Name>TZ</Name>
+      <Value>Asia/Shanghai</Value>
+      <Mode/>
+    </Variable>
+  </Environment>
+  <Config Name="WebUI 端口" Target="8080" Default="7788" Mode="tcp" Description="容器内 8080 固定，对外默认 7788（可改）" Type="Port" Display="always" Required="true" Mask="false">7788</Config>
+  <Config Name="Config" Target="/config" Default="/mnt/user/appdata/icloudpd-x/config" Mode="rw" Description="配置与认证会话（含 Apple ID 凭据文件，权限受限）；建议放 appdata/缓存池" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/icloudpd-x/config</Config>
+  <Config Name="Database" Target="/database" Default="/mnt/user/appdata/icloudpd-x/database" Mode="rw" Description="SQLite 数据库（WAL）——必须本地文件系统，勿放 SMB/NFS 挂载，否则有数据损坏风险" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/icloudpd-x/database</Config>
+  <Config Name="Photos" Target="/photos" Default="/mnt/user/photos" Mode="rw" Description="照片备份目标目录（多账号时按 account-&lt;id&gt; 子目录存放）" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/photos</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="运行用户 UID（Unraid 默认 99 = nobody，需与 /photos 属主一致）" Type="Variable" Display="always" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="运行组 GID（Unraid 默认 100 = users）" Type="Variable" Display="always" Required="false" Mask="false">100</Config>
+  <Config Name="TZ" Target="TZ" Default="Asia/Shanghai" Mode="" Description="时区" Type="Variable" Display="always" Required="false" Mask="false">Asia/Shanghai</Config>
+</Container>

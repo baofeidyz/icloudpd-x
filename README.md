@@ -19,6 +19,22 @@
 
 ## 快速开始（Docker Compose）
 
+**方式 1：从 GHCR 拉取官方镜像（推荐）**——多架构（amd64/arm64），CI 在推送 `v*` tag 后自动发布：
+
+```bash
+docker run -d --name icloud-backup --restart unless-stopped \
+  -p 7788:8080 \
+  -e TZ=Asia/Shanghai -e PUID=99 -e PGID=100 \
+  -v /mnt/user/appdata/icloudpd-x/config:/config \
+  -v /mnt/user/appdata/icloudpd-x/database:/database \
+  -v /mnt/user/photos:/photos \
+  ghcr.io/baofeidyz/icloudpd-x:latest
+```
+
+> 镜像在推送 GitHub tag 后才可用（此前请用方式 2）。Unraid 用户可用 CA 模板一键安装，见 [docs/deployment-unraid.md](docs/deployment-unraid.md)。
+
+**方式 2：本地构建**
+
 ```bash
 git clone <this-repo> && cd icloudpd-x
 npm ci --prefix frontend && npm run build --prefix frontend   # 生成前端产物
