@@ -246,10 +246,10 @@ def test_layout_changed_cancels_plan(client, tmp_path):
     personal.mkdir()
     shared.mkdir()
 
-    # 先把目标布局存好（此刻还没有任务，无所谓清空）
+    # 先把目标布局存好（显式 flat，此刻还没有任务，无所谓清空）
     r = c.put(
         "/api/v1/storage-layout",
-        json={"personal_dir": str(personal), "shared_dir": str(shared)},
+        json={"personal_dir": str(personal), "shared_dir": str(shared), "dir_structure": "flat"},
         headers=headers,
     )
     assert r.status_code == 200
@@ -270,10 +270,10 @@ def test_layout_changed_cancels_plan(client, tmp_path):
             session.add(SyncTask(resource_id=rid, state=SyncTaskState.PENDING.value))
         session.commit()
 
-    # 无变化保存（同样的目录 + 默认结构）：计划不动
+    # 无变化保存（同样的目录 + flat 结构）：计划不动
     r = c.put(
         "/api/v1/storage-layout",
-        json={"personal_dir": str(personal), "shared_dir": str(shared)},
+        json={"personal_dir": str(personal), "shared_dir": str(shared), "dir_structure": "flat"},
         headers=headers,
     )
     assert r.status_code == 200
@@ -293,8 +293,8 @@ def test_layout_changed_cancels_plan(client, tmp_path):
         assert states == {"CANCELLED"}
 
 
-def test_flat_layout_default_no_subdirs(client, tmp_path):
-    """默认 flat：全部文件平铺在目录根部，无年/月、无图库名子目录。"""
+def test_flat_layout_no_subdirs(client, tmp_path):
+    """显式 flat：全部文件平铺在目录根部，无年/月、无图库名子目录。"""
     c, container, _adapter = client
     headers = login(c)
     _auth(c, headers)
@@ -305,7 +305,7 @@ def test_flat_layout_default_no_subdirs(client, tmp_path):
     shared.mkdir()
     r = c.put(
         "/api/v1/storage-layout",
-        json={"personal_dir": str(personal), "shared_dir": str(shared)},
+        json={"personal_dir": str(personal), "shared_dir": str(shared), "dir_structure": "flat"},
         headers=headers,
     )
     assert r.status_code == 200

@@ -19,7 +19,7 @@ interface LayoutConfig {
 const config = ref<LayoutConfig>({
   personal_dir: 'personal',
   shared_dir: 'shared',
-  dir_structure: 'flat',
+  dir_structure: 'year_month', // 产品默认：按拍摄时间（年/月）落盘
   dir_template: '',
 })
 const root = ref('')
@@ -45,9 +45,9 @@ async function load(accountId: number) {
     config.value = {
       personal_dir: r.personal_dir,
       shared_dir: r.shared_dir,
-      // 旧后端无该字段 → flat（诚实默认）
+      // 非法/缺失值 → year_month（与后端 DEFAULT_DIR_STRUCTURE 一致）
       dir_structure:
-        r.dir_structure === 'year_month' || r.dir_structure === 'custom' ? r.dir_structure : 'flat',
+        r.dir_structure === 'flat' || r.dir_structure === 'custom' ? r.dir_structure : 'year_month',
       dir_template: r.dir_template ?? '',
     }
     root.value = r.root_path

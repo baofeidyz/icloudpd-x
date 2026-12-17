@@ -228,7 +228,7 @@ def test_storage_layout_get_put(client):
     body = r.json()
     assert body["personal_dir"] == f"{root}/personal"
     assert body["shared_dir"] == f"{root}/shared"
-    assert body["dir_structure"] == "flat"
+    assert body["dir_structure"] == "year_month"
     headers = {"X-CSRF-Token": c.get("/api/v1/auth/csrf").json()["csrf_token"]}
     r = c.put(
         "/api/v1/storage-layout",
@@ -239,7 +239,7 @@ def test_storage_layout_get_put(client):
     assert r.json()["config"] == {
         "personal_dir": f"{root}/我的照片",
         "shared_dir": f"{root}/共享",
-        "dir_structure": "flat",
+        "dir_structure": "year_month",  # 不传 → 默认 year_month
         "dir_template": "",
     }
     r = c.put(
@@ -258,24 +258,24 @@ def test_storage_layout_get_put(client):
 
 
 def test_storage_layout_dir_structure(client):
-    """目录结构设置：year_month 可保存并可读回；非法值诚实回退 flat。"""
+    """目录结构设置：flat 可保存并可读回；非法值诚实回退默认 year_month。"""
     c, container, _adapter = client
     headers = login(c)
     r = c.put(
         "/api/v1/storage-layout",
-        json={"dir_structure": "year_month"},
+        json={"dir_structure": "flat"},
         headers=headers,
     )
     assert r.status_code == 200
-    assert r.json()["config"]["dir_structure"] == "year_month"
+    assert r.json()["config"]["dir_structure"] == "flat"
     r = c.get("/api/v1/storage-layout")
-    assert r.json()["dir_structure"] == "year_month"
-    # 非法值 → flat
+    assert r.json()["dir_structure"] == "flat"
+    # 非法值 → 默认 year_month
     r = c.put("/api/v1/storage-layout", json={"dir_structure": "bogus"}, headers=headers)
-    assert r.json()["config"]["dir_structure"] == "flat"
-    # 不传（旧客户端）→ 保持 flat 语义
+    assert r.json()["config"]["dir_structure"] == "year_month"
+    # 不传（旧客户端）→ 默认 year_month 语义
     r = c.put("/api/v1/storage-layout", json={}, headers=headers)
-    assert r.json()["config"]["dir_structure"] == "flat"
+    assert r.json()["config"]["dir_structure"] == "year_month"
 
 
 def _wait_scan_resources(container, deadline_s: float = 10) -> None:
