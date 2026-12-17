@@ -173,6 +173,35 @@ function labelClass(label: string): string {
   return ''
 }
 
+// ---------- 扫描完成 toast：与 Telegram 完成通知同一份结构化载荷 ----------
+const scanToast = ref('')
+let scanToastTimer: number | null = null
+
+function showScanToast(ev: any) {
+  if (!ev || ev.state == null) return
+  const failed = ev.state !== 'COMPLETE'
+  const lines: string[] = [t(failed ? 'dash.toast.failed' : 'dash.toast.done', { id: ev.scan_run_id })]
+  if (!failed) {
+    if (ev.observed_unique != null && ev.expected_total != null) {
+      lines.push(
+        t(
+          ev.observed_unique === ev.expected_total ? 'dash.toast.match' : 'dash.toast.mismatch',
+          { obs: ev.observed_unique, cloud: ev.expected_total },
+        ),
+      )
+    }
+    if ((ev.new_assets ?? 0) > 0) {
+      lines.push(t('dash.toast.new', { n: ev.new_assets, size: fmtBytes(ev.new_assets_bytes ?? 0) }))
+    }
+    if ((ev.problem_count ?? 0) > 0) {
+      lines.push(t('dash.toast.problems', { n: ev.problem_count }))
+    }
+  }
+  scanToast.value = lines.join('\n')
+  if (scanToastTimer !== null) clearTimeout(scanToastTimer)
+  scanToastTimer = window.setTimeout(() => (scanToast.value = ''), 8000)
+}
+
 // ---------- 进度卡（2026-12 重构：三卡，每卡百分比 + 进度条 + 分子/分母脚注） ----------
 // 同步运行/暂停状态不再单独成卡：操作按钮形态（开始/暂停/恢复）与失败横幅已完整表达
 
@@ -258,11 +287,17 @@ let fastTimer: number | null = null
 
 onMounted(() => {
   throttledRefresh.call()
-  // snapshot 覆盖建连与每次断线重连；task/scan/plan 覆盖任务终态、扫描终态与计划生成；
-  // scan_progress 覆盖扫描中的逐页进度
-  for (const type of ['snapshot', 'task', 'scan', 'plan', 'scan_progress']) {
+  // snapshot 覆盖建连与每次断线重连；task/plan 覆盖任务终态与计划生成；
+  // scan_progress 覆盖扫描中的逐页进度；scan 终态单独处理（toast 摘要 + 刷新）
+  for (const type of ['snapshot', 'task', 'plan', 'scan_progress']) {
     unsubscribers.push(subscribeEvents(type, throttledRefresh.call))
   }
+  unsubscribers.push(
+    subscribeEvents('scan', (data: any) => {
+      throttledRefresh.call()
+      showScanToast(data)
+    }),
+  )
   // 兜底：无事件覆盖的状态变化（如经 Telegram 暂停/恢复、会话过期）最迟 30 秒收敛
   timer.value = window.setInterval(throttledRefresh.call, SSE_FALLBACK_POLL_MS)
   // 下载/扫描进行中：SSE 无事件也 2s 一拉，实时进度条不卡顿
@@ -285,7 +320,17 @@ onUnmounted(() => {
 
 <template>
   <h1>{{ t('dash.title') }}</h1>
-  <div class="page-sub">{{ t('dash.updatedAt', { time: updatedAt ? formatClock(updatedAt) : '—' }) }}</div>
+  <div class="page-sub">
+    {{ t('dash.updatedAt', { time: updatedAt ? formatClock(updatedAt) : '—' }) }}
+    <!-- 备份结论：常驻大横幅取消（扫描完成有 toast），压成时间戳旁的小徽章；
+         未满足原因进悬浮提示，诚实语义不丢 -->
+    <span
+      v-if="status"
+      class="verdict-chip"
+      :class="status.completion.complete ? 'ok' : 'warn'"
+      :title="conclusionReasons.join(' · ') || t('dash.hint')"
+    >{{ tState(status.completion.state_label) }}</span>
+  </div>
   <div v-if="error" class="error-box" style="margin-top: 1rem">{{ error }}</div>
   <div v-if="lastScan" class="banner bad" style="margin-top: 1rem">
     <Icon name="verify" :size="20" />
@@ -296,25 +341,6 @@ onUnmounted(() => {
   </div>
 
   <template v-if="status">
-    <!-- 备份结论：压成一条细行——结论 + 未满足条件的动态原因徽章；
-         恒定的判定标准说明降级为 ⓘ 悬浮提示（不再整块常驻） -->
-    <div v-if="status.completion.complete" class="banner ok slim">
-      <div class="concl-line">
-        <b>{{ tState(status.completion.state_label) }}</b>
-        <span class="ops-help" :title="t('dash.hint')"><Icon name="info" :size="13" /></span>
-      </div>
-    </div>
-    <div v-else class="banner warn slim">
-      <div class="concl-line">
-        <b>{{ t('dash.conclusion') }}: {{ tState(status.completion.state_label) }}</b>
-        <span v-if="status.completion.empty_library" class="concl-reason">{{ t('dash.emptyLibrary') }}</span>
-        <template v-else>
-          <span v-for="r in conclusionReasons" :key="r" class="concl-reason">{{ r }}</span>
-        </template>
-        <span class="ops-help" :title="t('dash.hint')"><Icon name="info" :size="13" /></span>
-      </div>
-    </div>
-
     <div class="cards" style="margin-top: 0.4rem">
       <!-- 照片/视频完成度：一张照片（含 Live Photo 等）的全部必需组件都已下载且校验达标 -->
       <div class="tile">
@@ -489,4 +515,9 @@ onUnmounted(() => {
       </div>
     </template>
   </template>
+
+  <!-- 扫描完成 toast：固定右下，8s 自动消失；点击任意处不阻断（轻量只读） -->
+  <div v-if="scanToast" class="scan-toast" role="status">
+    <pre>{{ scanToast }}</pre>
+  </div>
 </template>

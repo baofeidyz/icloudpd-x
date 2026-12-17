@@ -472,3 +472,50 @@ select.input { appearance: none; padding-right: 2rem; cursor: pointer; }
   flex: none; display: inline-flex; align-items: center; gap: 0.3rem;
   color: var(--bad); font-size: 0.74rem;
 }
+
+/* 备份结论小徽章：常驻大横幅取消后，结论压成时间戳旁的轻量胶囊 */
+.verdict-chip {
+  display: inline-block;
+  margin-left: 0.6rem;
+  padding: 0.1rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  vertical-align: middle;
+  cursor: default;
+}
+.verdict-chip.ok {
+  background: color-mix(in srgb, var(--ok, #3ba55d) 18%, transparent);
+  color: var(--ok, #3ba55d);
+}
+.verdict-chip.warn {
+  background: color-mix(in srgb, var(--warn, #e0a94c) 18%, transparent);
+  color: var(--warn, #e0a94c);
+}
+
+/* 扫描完成 toast：固定右下角，多行摘要，8s 自动消失 */
+.scan-toast {
+  position: fixed;
+  right: 1.2rem;
+  bottom: 5.2rem;
+  z-index: 60;
+  max-width: min(360px, 86vw);
+  padding: 0.8rem 1rem;
+  border-radius: 14px;
+  background: var(--panel, rgba(30, 30, 40, 0.92));
+  border: 1px solid color-mix(in srgb, var(--ok, #3ba55d) 45%, transparent);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+  animation: scan-toast-in 0.25s ease-out;
+}
+.scan-toast pre {
+  margin: 0;
+  font-family: inherit;
+  font-size: 0.85rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+@keyframes scan-toast-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
