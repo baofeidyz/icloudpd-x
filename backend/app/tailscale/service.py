@@ -63,7 +63,7 @@ class TailscaleConfig:
             mode=e.get("TS_EFFECTIVE_MODE", e.get("TAILSCALE_MODE", "auto")).lower(),
             socket=e.get("TS_SOCKET", "/var/run/tailscale/tailscaled.sock"),
             extra_args=e.get("TAILSCALE_EXTRA_ARGS", ""),
-            serve_port=int(e.get("TAILSCALE_SERVE_PORT", e.get("PORT", "8080"))),
+            serve_port=int(e.get("TAILSCALE_SERVE_PORT", e.get("PORT", "7788"))),
             binary=e.get("TS_CLI_PATH", "tailscale"),
         )
 

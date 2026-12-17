@@ -54,7 +54,7 @@ def _service(fake_cli: dict, *, enabled=True, mode="builtin", extra_args="") -> 
             mode=mode,
             socket="/tmp/unused.sock",
             extra_args=extra_args,
-            serve_port=8080,
+            serve_port=7788,
             binary=fake_cli["binary"],
         )
     )

@@ -22,7 +22,7 @@
     <Publish>
       <Port>
         <HostPort>7788</HostPort>
-        <ContainerPort>8080</ContainerPort>
+        <ContainerPort>7788</ContainerPort>
         <Protocol>tcp</Protocol>
       </Port>
     </Publish>
@@ -61,7 +61,7 @@
       <Mode/>
     </Variable>
   </Environment>
-  <Config Name="WebUI 端口" Target="8080" Default="7788" Mode="tcp" Description="容器内 8080 固定，对外默认 7788（可改）" Type="Port" Display="always" Required="true" Mask="false">7788</Config>
+  <Config Name="WebUI 端口" Target="7788" Default="7788" Mode="tcp" Description="容器内外统一 7788（可改）" Type="Port" Display="always" Required="true" Mask="false">7788</Config>
   <Config Name="Config" Target="/config" Default="/mnt/user/appdata/icloudpd-x/config" Mode="rw" Description="配置与认证会话（含 Apple ID 凭据文件，权限受限）；建议放 appdata/缓存池" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/icloudpd-x/config</Config>
   <Config Name="Database" Target="/database" Default="/mnt/user/appdata/icloudpd-x/database" Mode="rw" Description="SQLite 数据库（WAL）——必须本地文件系统，勿放 SMB/NFS 挂载，否则有数据损坏风险" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/icloudpd-x/database</Config>
   <Config Name="Photos" Target="/photos" Default="/mnt/user/photos" Mode="rw" Description="照片备份目标目录（多账号时按 account-&lt;id&gt; 子目录存放）" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/photos</Config>

@@ -131,7 +131,7 @@ maybe_serve() {
         return 0
     fi
     if [ "${TAILSCALE_SERVE:-true}" != "false" ]; then
-        TS_SERVE_PORT="${TAILSCALE_SERVE_PORT:-${PORT:-8080}}"
+        TS_SERVE_PORT="${TAILSCALE_SERVE_PORT:-${PORT:-7788}}"
         if tailscale --socket="${TS_SOCKET}" serve --bg \
             "http://127.0.0.1:${TS_SERVE_PORT}"; then
             log "tailscale serve: WebUI 已通过 HTTPS 暴露到 tailnet（代理到 127.0.0.1:${TS_SERVE_PORT}）"
@@ -155,7 +155,7 @@ start_tailscale() {
         start_builtin_daemon
     fi
 
-    # 仅警告不退出：tailscale 状态不参与容器健康判定（HEALTHCHECK 仍打 127.0.0.1:8080）
+    # 仅警告不退出：tailscale 状态不参与容器健康判定（HEALTHCHECK 仍打 127.0.0.1:7788）
     if ! tailscale --socket="${TS_SOCKET}" status >/dev/null 2>&1; then
         log "tailscale: 警告：tailscale status 异常（可能未登录），不影响本地服务"
     fi

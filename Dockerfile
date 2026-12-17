@@ -69,9 +69,9 @@ RUN chmod +x /entrypoint.sh /run.sh \
     && mkdir -p /config /database /photos \
     && chown -R icloudx:icloudx /config /database /photos
 
-EXPOSE 8080
+EXPOSE 7788
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8080/health/live || exit 1
+    CMD curl -fsS http://127.0.0.1:7788/health/live || exit 1
 
 # tini：正确转发 SIGTERM（stop_grace_period 内安全收尾）
 ENTRYPOINT ["/usr/bin/tini", "--", "/entrypoint.sh"]

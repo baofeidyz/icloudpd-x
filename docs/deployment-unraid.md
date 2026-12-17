@@ -19,7 +19,7 @@
 
 | 配置项 | 值 |
 |---|---|
-| WebUI 端口 | 容器 8080 → 主机 7788（可自定） |
+| WebUI 端口 | 容器 7788 → 主机 7788（可自定） |
 | `/config` | Appdata 路径，如 `/mnt/user/appdata/icloudpd-x/config`（含认证会话，权限受限） |
 | `/database` | 本地文件系统路径，如 `/mnt/user/appdata/icloudpd-x/database`（SQLite WAL，勿放 SMB/NFS） |
 | `/photos` | 备份目标，如 `/mnt/user/photos`（Sharded 共享卷可写） |
@@ -43,7 +43,7 @@
 docker run -d \
   --name icloud-backup \
   --restart unless-stopped \
-  -p 7788:8080 \
+  -p 7788:7788 \
   -e TZ=Asia/Shanghai -e PUID=99 -e PGID=100 \
   -v /mnt/user/appdata/icloudpd-x/config:/config \
   -v /mnt/user/appdata/icloudpd-x/database:/database \
@@ -76,7 +76,7 @@ docker compose pull && docker compose up -d
 
 2. Unraid Compose Manager 也可直接指向仓库根目录的 `compose.yaml`。
 
-3. 首次启动后访问 `http://<unraid-ip>:7788`（compose 默认只绑定本机回环 —— 如需局域网访问，把 ports 改为 `'7788:8080'`，**并务必配置反向代理 + HTTPS 后再暴露公网**）。
+3. 首次启动后访问 `http://<unraid-ip>:7788`（compose 默认只绑定本机回环 —— 如需局域网访问，把 ports 改为 `'7788:7788'`，**并务必配置反向代理 + HTTPS 后再暴露公网**）。
 
 ## 首次使用流程（全程 WebUI）
 
@@ -124,7 +124,7 @@ docker compose pull && docker compose up -d
 
    - HTTPS（推荐，需管理台开启 MagicDNS 与 HTTPS 证书）：
      `https://<机器名>.<tailnet 名>.ts.net`（「远程访问」页可开关 serve，自动反代到 WebUI）
-   - tailnet IP 直连：`http://<远程访问页展示的 100.x 地址>:8080`
+   - tailnet IP 直连：`http://<远程访问页展示的 100.x 地址>:7788`
      （或 `docker exec icloud-backup tailscale ip -4` 查看）
 
 ### 方式二：适配 Unraid Tailscale 插件（宿主机 daemon）
@@ -144,7 +144,7 @@ Unraid 7 / 官方 Tailscale 插件的容器 **"Use Tailscale"** 开关会把宿�
    否则可能无权访问 socket（WebUI 会给出指引）。
 4. 认证：容器日志或 Unraid 插件的 "Tailscale Show" 会给出登录链接；也可在 WebUI
    「远程访问」页点击登录（外部模式同样走 WebUI URL 流程）。
-5. 访问：容器端口经节点 Tailnet IP 直达（`http://<节点 100.x>:8080`）。**external 模式下
+5. 访问：容器端口经节点 Tailnet IP 直达（`http://<节点 100.x>:7788`）。**external 模式下
    serve 由宿主机插件管理**，WebUI 中 serve 开关不可用（页面有说明）。
 
 也可以只装 Unraid 插件、不开 "Use Tailscale"：bridge 网络下容器服务本就经 Unraid 的
@@ -156,7 +156,7 @@ tailnet IP + 端口映射可达，此时无需任何容器内 Tailscale 配置�
 - 若想用内核 tun 模式（`TAILSCALE_USERSPACE=false`，支持容器出站访问 tailnet 其他设备），
   需额外 `cap_add: NET_ADMIN` 与 `/dev/net/tun` 设备映射（见 compose.yaml 注释）；
   仅需要远程访问 WebUI 时无需切换。
-- tailscale 登录状态不影响容器健康判定（HEALTHCHECK 仍打容器内 127.0.0.1:8080）。
+- tailscale 登录状态不影响容器健康判定（HEALTHCHECK 仍打容器内 127.0.0.1:7788）。
 - 停止容器时 tailscaled 随容器退出；下次启动凭持久化状态自动重连。
 - builtin 模式下容器内 socket 会调整组权限（chgrp PGID + chmod 660）使降权后的服务进程
   可经 CLI 操作；external 模式的 socket 属宿主机文件，权限不足时 WebUI 会显示修复指引。
@@ -166,7 +166,7 @@ tailnet IP + 端口映射可达，此时无需任何容器内 Tailscale 配置�
 - Nginx Proxy Manager / SWAG 均可：转发 7788，开启 HTTPS 与基础认证之外的额外保护。
 - 不要将 7788 直接端口转发到公网。
 - 启用内置 Tailscale 后，远程访问可以完全不走端口映射（甚至可把 ports 保持在
-  `127.0.0.1:7788:8080` 只在本机访问），Tailscale 即 VPN 路径。
+  `127.0.0.1:7788:7788` 只在本机访问），Tailscale 即 VPN 路径。
 
 ## 故障排查
 

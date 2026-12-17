@@ -104,7 +104,7 @@ def main() -> None:
         uvicorn.run(
             app,
             host=os.environ.get("BIND_HOST", "0.0.0.0"),
-            port=int(os.environ.get("PORT", "8080")),
+            port=int(os.environ.get("PORT", "7788")),
             log_config=None,  # 使用已配置的脱敏日志
             access_log=False,
         )
