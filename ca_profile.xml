@@ -1,7 +1,5 @@
 <CommunityApplications>
-  <Profile>icloudpd-x is an enhanced icloudpd (icloud-photos-downloader): everything runs from a built-in WebUI or a Telegram Bot — no terminal needed. Bundled Tailscale gives you one-click login from the browser with an automatic HTTPS certificate, no public ports or manual reverse proxy. The UI speaks English, 简体中文, 繁體中文, 日本語 and 한국어. Most importantly, it inventories your entire iCloud photo library, so real backup progress, five-level file verification and honest completion verdicts are always visible instead of a blind "done". One-way backup by default — it never deletes cloud or local originals.
-
-icloudpd-x 是基于 icloudpd（icloud-photos-downloader）的增强版：全部操作经内置 WebUI 或 Telegram Bot 完成，无需终端；集成 Tailscale，网页一键登录并自动获得 HTTPS 证书，无需公网端口和自建反代；界面支持简体中文、繁體中文、English、日本語、한국어 多国语言。最重要的是它对 iCloud 图库做了完整盘点——备份进度、五级文件校验、诚实的完成结论随时可见，而不是一个盲目的"已完成"。默认单向备份，绝不删除云端或本地原始文件。</Profile>
+  <Profile>icloudpd-x is a derivative of icloudpd (icloud-photos-downloader): the same proven download engine, wrapped in a fully managed experience. Everything — login, 2FA, scope, scheduling, verification — runs from the built-in WebUI or a Telegram Bot, no terminal needed; bundled Tailscale gives one-click browser login with an automatic HTTPS certificate; the UI speaks English, 简体中文, 繁體中文, 日本語 and 한국어. Most importantly, it inventories your entire iCloud photo library — live backup progress, five-level file verification and honest completion verdicts are always visible, never a blind "done". One-way backup by default; it never deletes cloud or local originals.</Profile>
   <Icon>https://raw.githubusercontent.com/baofeidyz/icloudpd-x/main/frontend/public/icon-512.png</Icon>
   <WebPage>https://github.com/baofeidyz/icloudpd-x</WebPage>
 </CommunityApplications>
