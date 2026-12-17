@@ -36,7 +36,9 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # v1.2.3 → 1.2.3 / 1.2 / 1 + latest，双仓库同 tag（metadata-action 自动小写化镜像名）
+      # v1.2.3 → 1.2.3 + latest，双仓库同 tag（metadata-action 自动小写化镜像名）
+      # 0.x 阶段不发 {{major}}/{{major}}.{{minor}} 滚动 tag（无意义且易误导）；
+      # 进入 1.x 后可按需加回 type=semver,pattern={{major}}.{{minor}}
       - name: Docker meta
         id: meta
         uses: docker/metadata-action@v5
@@ -46,8 +48,6 @@ jobs:
             docker.io/baofeidyz/icloudpd-x
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
             type=raw,value=latest
 
       - name: Build and push (amd64 + arm64)
