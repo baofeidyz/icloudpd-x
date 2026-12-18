@@ -16,6 +16,13 @@ managed experience.
 Core principle: **prevent download processes from exiting early while reporting success** —
 trustworthy scans, resumable tasks, honest verification.
 
+## ⚠️ Data Safety & Disclaimer
+
+- **Back up your important data yourself.** Photos and videos are irreplaceable: disk failure, filesystem corruption, software defects, or misoperation can all destroy data on the backup target. Always keep **multiple independent copies** of your important data (e.g. cloud originals plus another physical medium, beyond this service). **Never treat any single copy as your only backup.**
+- **Do not expose the service port directly to the public internet.** The WebUI is not hardened for public-internet exposure (plaintext HTTP, no network-layer protection). Direct exposure risks scanning, intrusion, and data leakage. For remote access use the **built-in Tailscale** (recommended, zero public exposure) or a **reverse proxy with HTTPS**.
+- This project is provided **"AS IS", without warranty of any kind** (express or implied, including merchantability and fitness for a particular purpose). By using it you understand and agree that **the authors and contributors are not liable for any data loss, damage, or consequential loss**.
+- Enable periodic scrub and Telegram completion notifications to catch backup anomalies early; run a full verification before replacing or migrating disks.
+
 ## Screenshots
 
 ![Dashboard — real progress with conditional backup verdicts](docs/screenshots/dashboard-en.jpg)

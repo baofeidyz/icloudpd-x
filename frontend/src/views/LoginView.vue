@@ -190,6 +190,8 @@ async function passkeyLogin() {
       </template>
       <p v-if="passwordDisabled && !passkeyReady && !setupRequired" class="login-warn">{{ t('login.passkeyUnavailable') }}</p>
     </div>
+    <!-- 数据安全与免责声明：登录页同样常驻（独立布局不经过 App.vue 页脚） -->
+    <p class="login-disclaimer">{{ t('app.disclaimer') }}</p>
   </div>
 </template>
 
@@ -216,6 +218,15 @@ async function passkeyLogin() {
   width: 350px;
   padding: 2.2rem 2rem;
   border-radius: 30px;
+}
+.login-disclaimer {
+  width: min(46rem, 100%);
+  margin: 1.6rem auto 0;
+  color: var(--text-dim);
+  font-size: 0.68rem;
+  line-height: 1.6;
+  text-align: center;
+  opacity: 0.75;
 }
 .login-logo {
   width: 52px; height: 52px; border-radius: 17px; margin: 0 auto 1.1rem;

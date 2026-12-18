@@ -158,6 +158,9 @@ function onAccountChange(e: Event): void {
       <router-view />
     </main>
 
+    <!-- 数据安全与免责声明：全站页脚常驻（数据无价，备份责任归属用户的诚实披露） -->
+    <p class="site-disclaimer">{{ t('app.disclaimer') }}</p>
+
     <!-- 底部悬浮 Dock -->
     <div class="dock-wrap">
       <nav class="dock">
@@ -185,5 +188,16 @@ function onAccountChange(e: Event): void {
   height: 18px;
   border-radius: 5px;
   display: block;
+}
+/* 免责声明页脚：低调常驻，不与 Dock 争夺注意力（Dock 是 fixed 悬浮） */
+.site-disclaimer {
+  max-width: 46rem;
+  margin: 0.6rem auto 6.2rem;
+  padding: 0 1.5rem;
+  color: var(--text-dim);
+  font-size: 0.68rem;
+  line-height: 1.6;
+  text-align: center;
+  opacity: 0.75;
 }
 </style>

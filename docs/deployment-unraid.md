@@ -1,5 +1,7 @@
 # Unraid 部署指南
 
+> **⚠️ 数据安全与免责声明**：磁盘故障、软件缺陷或误操作都可能造成备份目标数据丢失。**请务必自行保留独立的多份备份**，不要把本服务（或任何单一副本）当作唯一备份。**禁止把 7788 端口直接映射/转发到公网**——WebUI 未做公网加固，远程访问请使用内置 Tailscale 或反向代理 + HTTPS。本项目按「现状」提供，作者不对数据丢失或损坏承担责任。
+
 ## 前置要求
 
 - Unraid 6.10+（含 Docker 与 Compose Manager 插件）
@@ -77,7 +79,7 @@ docker compose pull && docker compose up -d
 
 2. Unraid Compose Manager 也可直接指向仓库根目录的 `compose.yaml`。
 
-3. 首次启动后访问 `http://<unraid-ip>:7788`（compose 默认只绑定本机回环 —— 如需局域网访问，把 ports 改为 `'7788:7788'`，**并务必配置反向代理 + HTTPS 后再暴露公网**）。
+3. 首次启动后访问 `http://<unraid-ip>:7788`（compose 默认只绑定本机回环 —— 如需局域网访问，把 ports 改为 `'7788:7788'`，**公网仍禁止直接暴露——务必经反向代理 + HTTPS**）。
 
 ## 首次使用流程（全程 WebUI）
 
@@ -165,7 +167,7 @@ tailnet IP + 端口映射可达，此时无需任何容器内 Tailscale 配置�
 ## 反向代理建议
 
 - Nginx Proxy Manager / SWAG 均可：转发 7788，开启 HTTPS 与基础认证之外的额外保护。
-- 不要将 7788 直接端口转发到公网。
+- **禁止将 7788 直接映射/端口转发到公网**（WebUI 未做公网加固）；远程访问用内置 Tailscale 或反向代理 + HTTPS。
 - 启用内置 Tailscale 后，远程访问可以完全不走端口映射（甚至可把 ports 保持在
   `127.0.0.1:7788:7788` 只在本机访问），Tailscale 即 VPN 路径。
 

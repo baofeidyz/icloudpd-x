@@ -7,7 +7,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/baofeidyz/icloudpd-x/issues</Support>
   <Project>https://github.com/baofeidyz/icloudpd-x</Project>
-  <Overview>基于 icloudpd 上游能力的 iCloud 照片备份服务（独立 Docker，WebUI 全程操作）。扫描可信、任务可恢复、五级校验 + 周期 scrub；默认单向备份，绝不删除云端或本地文件。诚实结论：仅在扫描与校验达标后显示"已验证备份"，无无条件"全部永久完整"。注意：需在 Apple 账户开启"在网络上访问 iCloud 数据"并关闭高级数据保护（ADP）；登录须使用 Apple ID 主密码 + 2FA，App 专用密码不可用。镜像内置 Tailscale（默认关闭）可免公网端口映射做远程访问。详细部署说明见 https://github.com/baofeidyz/icloudpd-x/blob/main/docs/deployment-unraid.md</Overview>
+  <Overview>基于 icloudpd 上游能力的 iCloud 照片备份服务（独立 Docker，WebUI 全程操作）。⚠️ 数据安全警告：请务必自行保留独立的多份备份，禁止把 7788 直接映射/转发到公网（远程访问请用内置 Tailscale 或反代 + HTTPS），本项目按「现状」提供、不对数据丢失担责（详见 Description）。扫描可信、任务可恢复、五级校验 + 周期 scrub；默认单向备份，绝不删除云端或本地文件。诚实结论：仅在扫描与校验达标后显示"已验证备份"，无无条件"全部永久完整"。注意：需在 Apple 账户开启"在网络上访问 iCloud 数据"并关闭高级数据保护（ADP）；登录须使用 Apple ID 主密码 + 2FA，App 专用密码不可用。镜像内置 Tailscale（默认关闭）可免公网端口映射做远程访问。详细部署说明见 https://github.com/baofeidyz/icloudpd-x/blob/main/docs/deployment-unraid.md</Overview>
   <Category>Backup: STATUS</Category>
   <WebUI>http://[IP]:[PORT:7788]</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/baofeidyz/icloudpd-x/main/unraid/icloudpd-x.xml</TemplateURL>
@@ -17,7 +17,7 @@
   <CPUset></CPUset>
   <DonateText></DonateText>
   <DonateLink></DonateLink>
-  <Description>SQLite 数据库卷（/database）必须放在本地文件系统（如 appdata 所在 XFS/缓存池），不可放在 SMB/NFS 挂载上，否则 SQLite 锁语义失效有数据损坏风险。建议公网访问经反向代理 + HTTPS，不要把 7788 直接端口转发到公网；或启用内置 Tailscale。</Description>
+  <Description>⚠️ 数据安全警告：磁盘故障、软件缺陷或误操作都可能造成备份目标数据丢失。请务必自行保留独立的多份备份，不要把本服务（或任何单一副本）当作唯一备份；本项目按「现状」提供，作者与贡献者不对任何数据丢失或损坏承担责任。另请务必：SQLite 数据库卷（/database）放在本地文件系统（如 appdata 所在 XFS/缓存池），不可放在 SMB/NFS 挂载上，否则 SQLite 锁语义失效有数据损坏风险。禁止把 7788 端口直接映射/端口转发到公网（WebUI 未做公网加固）；远程访问请启用内置 Tailscale 或经反向代理 + HTTPS。</Description>
   <Networking>
     <Publish>
       <Port>
