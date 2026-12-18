@@ -8,9 +8,12 @@ import { authenticatePasskey, webauthnAvailable } from '../webauthn'
 const router = useRouter()
 const { t, locale, setLocale } = useI18n()
 const password = ref('')
+const confirmPassword = ref('')
 const totpCode = ref('')
 const error = ref('')
 const loading = ref(false)
+// 首次初始化：管理员密码尚未设置，此页变为「创建密码」表单（需二次确认）
+const setupRequired = ref(false)
 // MFA 状态（2026-12）：通行密钥注册后密码登录整体禁用；TOTP 启用后需二次输入动态码
 const passwordDisabled = ref(false)
 const totpRequired = ref(false)
@@ -27,6 +30,7 @@ onMounted(async () => {
       '/api/v1/auth/setup-required',
     )
     passwordDisabled.value = s.password_login_disabled === true
+    setupRequired.value = s.setup_required === true
   } catch {
     /* 保持默认 */
   }
@@ -62,12 +66,19 @@ async function loadPasskeyOptions() {
 
 async function submit() {
   error.value = ''
+  // setup 模式：创建密码需两次输入一致（后端不再二次校验，确认在前端完成）
+  if (setupRequired.value && password.value !== confirmPassword.value) {
+    error.value = t('login.setupMismatch')
+    return
+  }
   loading.value = true
   try {
-    const setupRequired = await api.get<{ setup_required: boolean }>('/api/v1/auth/setup-required')
+    const status = await api.get<{ setup_required: boolean }>('/api/v1/auth/setup-required')
+    // 以后端实时状态为准：页面渲染与提交之间状态可能被其他会话改变
+    const isSetup = status.setup_required
     const body: Record<string, string> = { password: password.value }
     if (totpRequired.value && totpCode.value) body.code = totpCode.value
-    const resp = setupRequired.setup_required
+    const resp = isSetup
       ? await api.post<{ csrf_token: string }>('/api/v1/auth/setup', { password: password.value })
       : await api.post<{ csrf_token: string }>('/api/v1/auth/login', body)
     setCsrfToken(resp.csrf_token)
@@ -126,18 +137,28 @@ async function passkeyLogin() {
     </div>
     <div class="login-card">
       <div class="login-logo"><img src="/icon-512.png" alt="iCloudPD X" /></div>
-      <h2>{{ t('login.title') }}</h2>
+      <h2>{{ setupRequired ? t('login.setupTitle') : t('login.title') }}</h2>
+      <p v-if="setupRequired" class="login-warn" style="margin: -0.8rem 0 1.2rem">{{ t('login.setupNote') }}</p>
       <div v-if="error" class="error-box">{{ error }}</div>
 
-      <!-- 密码登录：通行密钥注册后整体禁用（服务端也拒绝），此处同步隐藏 -->
+      <!-- 密码登录：通行密钥注册后整体禁用（服务端也拒绝），此处同步隐藏。
+           setup 模式：创建管理员密码，需二次输入确认 -->
       <form v-if="!passwordDisabled" @submit.prevent="submit">
         <input
           v-model="password"
           class="input"
           type="password"
-          :placeholder="t('login.placeholder')"
+          :placeholder="setupRequired ? t('login.setupPlaceholder') : t('login.placeholder')"
           style="width: 100%; margin-bottom: 0.9rem"
           autofocus
+        />
+        <input
+          v-if="setupRequired"
+          v-model="confirmPassword"
+          class="input"
+          type="password"
+          :placeholder="t('login.setupConfirmPlaceholder')"
+          style="width: 100%; margin-bottom: 0.9rem"
         />
         <input
           v-if="totpRequired"
@@ -150,19 +171,24 @@ async function passkeyLogin() {
           style="width: 100%; margin-bottom: 0.9rem; letter-spacing: 0.3em; text-align: center"
           autofocus
         />
-        <button class="btn primary" type="submit" :disabled="loading || !password" style="width: 100%; justify-content: center">
-          {{ loading ? '…' : t('login.submit') }}
+        <button
+          class="btn primary"
+          type="submit"
+          :disabled="loading || !password || (setupRequired && !confirmPassword)"
+          style="width: 100%; justify-content: center"
+        >
+          {{ loading ? '…' : setupRequired ? t('login.setupSubmit') : t('login.submit') }}
         </button>
       </form>
 
-      <!-- 通行密钥登录（HTTPS / localhost 才可用） -->
-      <template v-if="passkeyReady">
+      <!-- 通行密钥登录（HTTPS / localhost 才可用）；setup 模式下尚无通行密钥可登录 -->
+      <template v-if="passkeyReady && !setupRequired">
         <div v-if="!passwordDisabled" class="login-divider">{{ t('login.or') }}</div>
         <button class="btn primary" :disabled="passkeyBusy" style="width: 100%; justify-content: center" @click="passkeyLogin">
           {{ passkeyBusy ? '…' : t('login.passkey') }}
         </button>
       </template>
-      <p v-if="passwordDisabled && !passkeyReady" class="login-warn">{{ t('login.passkeyUnavailable') }}</p>
+      <p v-if="passwordDisabled && !passkeyReady && !setupRequired" class="login-warn">{{ t('login.passkeyUnavailable') }}</p>
     </div>
   </div>
 </template>

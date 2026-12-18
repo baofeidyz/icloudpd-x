@@ -3,12 +3,14 @@
 // 策略：全部可选启用；注册 ≥1 把通行密钥后密码登录整体禁用（删最后一把自动恢复）；
 // 本页不提供任何「重置/恢复」入口——因素全丢 = 清空 config_dir 重建（诚实披露）。
 import { ref, computed, onMounted } from 'vue'
+import { useRouter } from 'vue-router'
 import QRCode from 'qrcode'
-import { api } from '../api'
+import { api, setCsrfToken } from '../api'
 import { useI18n } from '../i18n'
 import { registerPasskey, webauthnAvailable } from '../webauthn'
 
 const { t } = useI18n()
+const router = useRouter()
 
 const totpEnabled = ref(false)
 const passkeys = ref<Array<{ id: string; label: string; created_at?: string | null }>>([])
@@ -16,6 +18,12 @@ const passwordDisabled = ref(false)
 const loading = ref(true)
 const notice = ref('')
 const error = ref('')
+
+// 管理员密码修改（后端会作废全部会话，改后需用新密码重新登录）
+const pwOld = ref('')
+const pwNew = ref('')
+const pwConfirm = ref('')
+const pwChanging = ref(false)
 
 // TOTP 绑定流程状态
 const setupSecret = ref('')
@@ -95,6 +103,34 @@ async function totpDisable() {
   }
 }
 
+// ---------- 管理员密码 ----------
+
+async function changePassword() {
+  error.value = ''
+  if (pwNew.value !== pwConfirm.value) {
+    error.value = t('v.sec.pwMismatch')
+    return
+  }
+  pwChanging.value = true
+  try {
+    await api.post('/api/v1/auth/change-password', {
+      old_password: pwOld.value,
+      new_password: pwNew.value,
+    })
+    // 后端已作废全部会话：清本地 CSRF，稍候回登录页用新密码登录
+    setCsrfToken(null)
+    pwOld.value = ''
+    pwNew.value = ''
+    pwConfirm.value = ''
+    flash(t('v.sec.passwordChanged'))
+    window.setTimeout(() => router.push('/login'), 1200)
+  } catch (e: any) {
+    error.value = e.code === 'BAD_CREDENTIALS' ? t('v.sec.pwOldWrong') : e.message ?? String(e)
+  } finally {
+    pwChanging.value = false
+  }
+}
+
 // ---------- 通行密钥 ----------
 
 async function passkeyRegister() {
@@ -170,6 +206,24 @@ const hasPasskeys = computed(() => passkeys.value.length > 0)
       <b>{{ passwordDisabled ? t('v.sec.modePasskey') : t('v.sec.modePassword') }}</b>
       <span>{{ passwordDisabled ? t('v.sec.modePasskeyHint') : t('v.sec.modePasswordHint') }}</span>
     </div>
+
+    <!-- 管理员密码：密码登录被禁用（纯通行密钥模式）时密码不再是登录因素，隐藏本节 -->
+    <template v-if="!passwordDisabled">
+      <h2 class="section" style="margin-top: 1.2rem">{{ t('v.sec.pwTitle') }}</h2>
+      <p class="sec-note">{{ t('v.sec.pwIntro') }}</p>
+      <div style="display: flex; flex-direction: column; gap: 0.6rem; max-width: 22rem">
+        <input v-model="pwOld" class="input" type="password" :placeholder="t('v.sec.pwOld')" autocomplete="current-password" />
+        <input v-model="pwNew" class="input" type="password" :placeholder="t('v.sec.pwNew')" autocomplete="new-password" />
+        <input v-model="pwConfirm" class="input" type="password" :placeholder="t('v.sec.pwConfirm')" autocomplete="new-password" />
+        <button
+          class="btn primary"
+          :disabled="pwChanging || !pwOld || !pwNew || !pwConfirm"
+          @click="changePassword"
+        >
+          {{ pwChanging ? '…' : t('v.sec.pwChange') }}
+        </button>
+      </div>
+    </template>
 
     <!-- TOTP 2FA -->
     <h2 class="section" style="margin-top: 1.2rem">{{ t('v.sec.totpTitle') }}</h2>
