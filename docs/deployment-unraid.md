@@ -173,4 +173,4 @@ tailnet IP + 端口映射可达，此时无需任何容器内 Tailscale 配置�
 
 - 容器反复重启：`docker logs icloud-backup` 查看迁移错误；最常见是 /database 在网络挂载上。
 - 认证过期：仪表盘会显示"等待认证"，在认证设置页重新输入 2FA 即可，队列自动恢复。
-- 权限问题：确认 PUID/PGID 与 /photos 属主匹配；入口脚本仅在 root 启动时 chown。
+- 权限问题：确认 PUID/PGID 与 /photos 属主匹配；入口脚本仅在 root 启动时 chown（属主已匹配则零操作）。注意：/photos 只修正挂载点本身属主、不递归——存量文件属主不符时请手工 `chown -R`（`/mnt/user/photos` 在 shfs 上递归 chown 遍历数十万文件可能耗时小时级，启动期自动执行会表现为"容器就绪但网页迟迟不通"）。

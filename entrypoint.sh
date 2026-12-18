@@ -23,11 +23,31 @@ PGID="${PGID:-1000}"
 
 log() { printf '[entrypoint] %s\n' "$*"; }
 
+# 属主检查/修正原则：绝大多数重启场景挂载点已是 PUID:PGID（首次启动后即不再变动），
+# 直接跳过；/photos 严禁递归 chown（原因见函数内注释）。
+dir_owner() { stat -c '%u:%g' "$1" 2>/dev/null || true; }
+
 prepare_dirs() {
-    for d in /config /database /photos; do
+    # /config、/database 体量小（appdata），递归修正可接受；但属主已匹配时必须跳过：
+    # Unraid 数组挂载上即使 chown 是 no-op 也要 fts 遍历整棵树，代价不可控
+    for d in /config /database; do
         mkdir -p "$d"
+        if [ "$(dir_owner "$d")" = "$PUID:$PGID" ]; then
+            continue
+        fi
         chown -R "$PUID:$PGID" "$d" 2>/dev/null || true
     done
+
+    # /photos 可能是 Unraid 数组挂载（shfs，数十万文件）：递归 chown 要走遍全库、
+    # 耗时可达小时级，且历史上发生在任何日志输出之前——「容器就绪但网页很久才通、
+    # docker logs 一片空白」即此。这里只修挂载点本身属主：新文件由服务（以 PUID
+    # 运行）写入时自然落成 PUID 属主；存量文件属主不符时请手工对齐
+    # （docs/deployment-unraid.md「权限问题」一节）。
+    mkdir -p /photos
+    if [ "$(dir_owner /photos)" != "$PUID:$PGID" ]; then
+        chown "$PUID:$PGID" /photos 2>/dev/null || true
+        log "photos: 挂载点属主已修正为 ${PUID}:${PGID}（仅顶层，不递归）"
+    fi
 }
 
 # socket 路径可经环境变量覆盖（Unraid 插件可能挂载到非默认路径），默认与内置/插件一致
@@ -232,12 +252,18 @@ start_tailscale() {
 if [ -z "${ENTRYPOINT_SKIP_MAIN:-}" ]; then
 
 if [ "$(id -u)" = "0" ]; then
+    # 启动进度日志必须先于任何可能变慢的步骤（目录准备/迁移）：曾因 chown -R /photos
+    # 在 Unraid 数组挂载上遍历数十万文件而数小时无任何输出，无法用 docker logs 定位
+    log "starting (uid=0, PUID=${PUID} PGID=${PGID})"
     ensure_runtime_user
+    log "preparing dirs (config/database 递归、photos 仅挂载点)"
     prepare_dirs
+    log "dirs ready"
     grant_cli_sudo
     if [ "${TAILSCALE_ENABLED:-true}" = "true" ]; then
         start_tailscale
     fi
+    log "handing over to service (gosu ${PUID}:${PGID} /run.sh)"
     exec gosu "$PUID:$PGID" /run.sh
 fi
 
@@ -256,6 +282,7 @@ if [ "${TAILSCALE_ENABLED:-true}" = "true" ]; then
     esac
 fi
 
+log "starting (uid=$(id -u), PUID=${PUID} PGID=${PGID})"
 prepare_dirs
 exec /run.sh
 
