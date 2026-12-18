@@ -453,6 +453,18 @@ class MenuTransport(FakeTransport):
         return self.menu_ok
 
 
+def _wait_menu_calls(transport: MenuTransport, n: int = 1, timeout: float = 5.0) -> None:
+    """轮询等待后台轮询线程完成菜单注册。
+
+    start() 只拉起线程不等待（注册在 _poll_loop 首步执行，生产上刻意不阻塞
+    start），断言前必须等待，否则 CI 高负载下线程未跑即断言为竞态失败。
+    """
+    deadline = time.monotonic() + timeout
+    while len(transport.menu_calls) < n and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert len(transport.menu_calls) >= n, "setMyCommands 未在超时内被调用"
+
+
 def test_set_my_commands_registered_on_start():
     from backend.app.channel.telegram import BOT_COMMANDS
 
@@ -460,6 +472,7 @@ def test_set_my_commands_registered_on_start():
     channel = make_channel(transport=transport)
     channel.start()
     try:
+        _wait_menu_calls(transport)
         assert transport.menu_calls == [BOT_COMMANDS]
         commands = {c["command"] for c in transport.menu_calls[0]}
         assert commands == {
@@ -480,6 +493,7 @@ def test_command_menu_follows_ui_language(monkeypatch):
     channel = make_channel(transport=transport)
     channel.start()
     try:
+        _wait_menu_calls(transport)
         descs = {c["command"]: c["description"] for c in transport.menu_calls[0]}
         assert descs["status"] == "Backup status & completeness"
         assert descs["help"] == "Help (login is WebUI-only)"
