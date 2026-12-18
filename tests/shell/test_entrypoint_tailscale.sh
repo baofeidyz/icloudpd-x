@@ -165,6 +165,33 @@ check "F1 auth key 经 CLI 参数传递" grep -q "tskey-auth-SECRET123" "$FAKE_T
 check_not "F2 auth key 不出现在日志" grep -q "tskey-auth-SECRET123" "$TMP/last_log"
 check_not "F3 认证 URL 不出现在日志" grep -q "login.tailscale.com/a/" "$TMP/last_log"
 
+# F2. 登录成功后重设主机名：up 重置 prefs 会冲掉登录前的 set --hostname，
+#     节点回落到容器随机 ID（Unraid 模板不固定 hostname，必现）
+rm -f "$SOCK"; make_socket "$SOCK"; rm -f "$FAKE_TS_LOG"
+TAILSCALE_ENABLED=true \
+TAILSCALE_MODE=builtin \
+TAILSCALE_AUTH_KEY='tskey-auth-SECRET123' \
+  run_ts start_tailscale
+check "F4 登录成功后重设主机名" grep -q "节点主机名已重设为 icloudpd-x" "$TMP/last_log"
+UP_LINE=$(grep -n "登录成功" "$TMP/last_log" | head -1 | cut -d: -f1)
+HOST_LINE=$(grep -n "节点主机名已重设为" "$TMP/last_log" | head -1 | cut -d: -f1)
+check "F5 重设发生在登录成功之后" test -n "$UP_LINE" -a -n "$HOST_LINE" -a "$UP_LINE" -lt "$HOST_LINE"
+
+rm -f "$SOCK"; make_socket "$SOCK"; rm -f "$FAKE_TS_LOG"
+TAILSCALE_ENABLED=true \
+TAILSCALE_MODE=builtin \
+TAILSCALE_AUTH_KEY='tskey-auth-x' \
+TAILSCALE_HOSTNAME=mybox \
+  run_ts start_tailscale
+check "F6 TAILSCALE_HOSTNAME 覆盖生效（登录后）" grep -q "节点主机名已重设为 mybox" "$TMP/last_log"
+
+rm -f "$SOCK"; make_socket "$SOCK"; rm -f "$FAKE_TS_LOG"
+TAILSCALE_ENABLED=true \
+TAILSCALE_MODE=external \
+TAILSCALE_AUTH_KEY='tskey-auth-x' \
+  run_ts start_tailscale
+check_not "F7 external 模式不代管节点名（daemon 属宿主机）" grep -q "节点主机名已重设为" "$TMP/last_log"
+
 # G. operator 设置：builtin 下 root 阶段设置 operator；external 下不动宿主机 daemon
 rm -f "$SOCK"; rm -f "$FAKE_TS_LOG"
 TAILSCALE_MODE=builtin FAKE_TS_STATUS_RC=0 run_ts start_tailscale

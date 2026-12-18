@@ -56,6 +56,9 @@ class TailscaleConfig:
     binary: str = "tailscale"
     sudo: bool = False  # 经 sudo -n 以 root 执行 CLI（容器内降权部署；entrypoint 配好 sudoers）
     serve_auto: bool = True  # 登录成功后自动开启 serve（TAILSCALE_SERVE=false 关闭）
+    # 节点主机名（tailnet 内 MagicDNS 名）：登录会重置 prefs、冲掉登录前的设置，
+    # 回落到容器主机名（Docker 随机 ID，Unraid 默认不固定）——登录成功后须重设一次
+    hostname: str = "icloudpd-x"
 
     @classmethod
     def from_env(cls, env: dict | None = None) -> TailscaleConfig:
@@ -69,6 +72,7 @@ class TailscaleConfig:
             binary=e.get("TS_CLI_PATH", "tailscale"),
             sudo=e.get("TS_CLI_SUDO", "").lower() == "true",
             serve_auto=e.get("TAILSCALE_SERVE", "true").lower() != "false",
+            hostname=e.get("TAILSCALE_HOSTNAME", "icloudpd-x"),
         )
 
     def cmd_prefix(self) -> list[str]:
@@ -289,7 +293,7 @@ class TailscaleService:
                 pass
 
     def _finalize(self, session: dict, *, proc_rc: int | None = None, error: str | None = None) -> None:
-        auto_serve = False
+        logged_in = False
         with self._lock:
             if session["state"] in TERMINAL_STATES:
                 return
@@ -301,7 +305,7 @@ class TailscaleService:
                 session["state"] = "running"
                 self._stop_proc(session)
                 logger.info("tailscale login: success")
-                auto_serve = True  # 锁外执行：serve 配置含多次 CLI 调用
+                logged_in = True  # 锁外执行：后续 CLI 调用含多次交互
             else:
                 session["state"] = "failed"
                 if error is None and proc_rc is not None:
@@ -312,8 +316,37 @@ class TailscaleService:
                 session["error"] = error or "login failed"
                 self._stop_proc(session)
                 logger.info("tailscale login: failed (%s)", session["error"])
-        if auto_serve:
+        if logged_in:
+            self._reapply_hostname()
             self._auto_serve()
+
+    def _reapply_hostname(self) -> None:
+        """登录成功后重设节点主机名（TAILSCALE_HOSTNAME，默认 icloudpd-x）。
+
+        登录前 entrypoint 设置的 --hostname 会在 up 内部 Start 重置 prefs 时被冲掉，
+        节点回落到容器主机名（Docker 随机 ID；Unraid 模板不固定 hostname，必现）。
+        external 模式 daemon 属宿主机插件，节点名由宿主管理，此处不动。
+        失败仅记日志不影响登录结果。重设后短暂等待 MagicDNS 名生效，保证紧随的
+        serve 配置按新名（而非旧随机 ID）注册。
+        """
+        if self._cfg.mode == "external" or not self._cfg.hostname:
+            return
+        rc, _, err = self._cli(["set", f"--hostname={self._cfg.hostname}"])
+        if rc != 0:
+            logger.info(
+                "tailscale: 警告：重设节点主机名失败（%s）；tailnet 内可能显示为容器随机 ID",
+                self._err_tail(err) or f"rc={rc}",
+            )
+            return
+        logger.info("tailscale: 节点主机名已重设为 %s", self._cfg.hostname)
+        for _ in range(5):
+            try:
+                dns = self.status().get("dns_name") or ""
+                if dns.startswith(f"{self._cfg.hostname}."):
+                    break
+            except TailscaleError:
+                pass
+            time.sleep(0.3)
 
     def _auto_serve(self) -> None:
         """登录成功后自动开启 serve（entrypoint 只在启动时配置，网页登录路径靠这里补上）。
