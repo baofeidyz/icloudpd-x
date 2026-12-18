@@ -244,6 +244,48 @@ def test_auth_url_never_logged(
 
 # ---------- 登出 / serve ----------
 
+def test_login_success_reapplies_hostname(
+    fake_cli: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """登录 up 重置 prefs、冲掉登录前设置的主机名 → 成功后必须重设（默认 icloudpd-x）。
+
+    Unraid 容器主机名是随机 ID 且模板不固定 hostname，不重设则 MagicDNS 名不可读。
+    """
+    url_file = fake_cli["tmp"] / "url.txt"
+    url_file.write_text("https://login.tailscale.com/a/hostfix")
+    monkeypatch.setenv("TS_UP_URL_FILE", str(url_file))
+    monkeypatch.setenv("TS_UP_SLEEP", "30")
+
+    svc = _service(fake_cli)
+    svc.start_login()
+    assert _wait_state(svc, "url-ready")["state"] == "url-ready"
+    # dns_name 已是新名 → 等待循环立即退出，测试不拖慢
+    _set_status(
+        fake_cli, monkeypatch, _status_json(state="Running", dns="icloudpd-x.tailnet.ts.net")
+    )
+    assert _wait_state(svc, "running")["state"] == "running"
+    with open(fake_cli["log_file"]) as f:
+        assert "--hostname=icloudpd-x" in f.read()
+
+
+def test_login_hostname_not_touched_in_external_mode(
+    fake_cli: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """external 模式 daemon 属宿主机插件，节点名由宿主管理，登录后不得代管。"""
+    url_file = fake_cli["tmp"] / "url.txt"
+    url_file.write_text("https://login.tailscale.com/a/external")
+    monkeypatch.setenv("TS_UP_URL_FILE", str(url_file))
+    monkeypatch.setenv("TS_UP_SLEEP", "30")
+
+    svc = _service(fake_cli, mode="external")
+    svc.start_login()
+    assert _wait_state(svc, "url-ready")["state"] == "url-ready"
+    _set_status(fake_cli, monkeypatch, _status_json(state="Running"))
+    assert _wait_state(svc, "running")["state"] == "running"
+    with open(fake_cli["log_file"]) as f:
+        assert "--hostname=" not in f.read()
+
+
 def test_login_success_auto_serves(fake_cli: dict, monkeypatch: pytest.MonkeyPatch) -> None:
     """网页登录成功后自动开启 serve（entrypoint 只覆盖启动路径，未登录时必失败）。"""
     url_file = fake_cli["tmp"] / "url.txt"

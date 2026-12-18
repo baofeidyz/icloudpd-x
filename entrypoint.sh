@@ -54,6 +54,10 @@ prepare_dirs() {
 TS_SOCKET="${TS_SOCKET:-/var/run/tailscale/tailscaled.sock}"
 export TS_SOCKET
 
+# 节点主机名（tailnet 内 MagicDNS 名）：默认 icloudpd-x。容器主机名在 Unraid 上是
+# 随机 ID，且登录（up 内部 Start 重置 prefs）会冲掉登录前的设置，故登录后须重设
+TS_HOSTNAME="${TAILSCALE_HOSTNAME:-icloudpd-x}"
+
 resolve_tailscale_mode() {
     TS_MODE=$(printf '%s' "${TAILSCALE_MODE:-auto}" | tr '[:upper:]' '[:lower:]')
     case "$TS_MODE" in
@@ -107,9 +111,8 @@ start_builtin_daemon() {
     fi
 
     # 固定节点主机名：默认取容器主机名会是 Docker 随机 ID（如 609ae4dbbd75），
-    # tailnet 里的 MagicDNS 名随之不可读；显式指定为 icloudpd-x，可用 TAILSCALE_HOSTNAME 覆盖。
+    # tailnet 里的 MagicDNS 名随之不可读；显式指定（全局 TS_HOSTNAME）。
     # 注意 tailscaled 没有 --hostname flag（曾误加导致 daemon 起不来），须用 CLI set 设置
-    TS_HOSTNAME="${TAILSCALE_HOSTNAME:-icloudpd-x}"
 
     log "tailscale: 启动 tailscaled（状态目录 ${TS_STATE_DIR}）"
     # 必须用 --statedir（而非 --state=文件）：HTTPS 证书的存储根（varroot）由
@@ -141,6 +144,20 @@ start_builtin_daemon() {
     fi
 }
 
+# 登录（authkey up / WebUI up）内部会经 Start 重置 prefs，把登录前设置的主机名冲掉，
+# 节点回落到容器主机名（Docker 随机 ID；Unraid 模板不固定 hostname，必现）。
+# 登录成功后必须重设一次。external 模式 daemon 属宿主机插件，节点名由宿主管理，不代管。
+reapply_hostname() {
+    if [ "$TS_EFFECTIVE_MODE" = "external" ]; then
+        return 0
+    fi
+    if tailscale --socket="$TS_SOCKET" set --hostname="$TS_HOSTNAME" >/dev/null 2>&1; then
+        log "tailscale: 节点主机名已重设为 ${TS_HOSTNAME}（登录重置过 prefs）"
+    else
+        log "tailscale: 警告：重设节点主机名失败；tailnet 内可能显示为容器随机 ID"
+    fi
+}
+
 maybe_auto_login() {
     if [ -n "${TAILSCALE_AUTH_KEY:-}" ]; then
         # auth key 经环境变量直接传给 CLI，命令行不回显内容（不落日志）。
@@ -150,6 +167,7 @@ maybe_auto_login() {
         if tailscale --socket="${TS_SOCKET}" up \
             --authkey="${TAILSCALE_AUTH_KEY}" ${TAILSCALE_EXTRA_ARGS:-} >/dev/null; then
             log "tailscale: 登录成功"
+            reapply_hostname
         else
             # 失败不阻断服务启动；state 已持久化，修复 key 后重启或在 WebUI 重试登录
             log "tailscale: 警告：登录失败（auth key 无效/过期？）。服务继续启动，可在 WebUI 重新登录"
