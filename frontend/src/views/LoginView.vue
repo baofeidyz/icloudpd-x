@@ -144,10 +144,15 @@ async function passkeyLogin() {
       <!-- 密码登录：通行密钥注册后整体禁用（服务端也拒绝），此处同步隐藏。
            setup 模式：创建管理员密码，需二次输入确认 -->
       <form v-if="!passwordDisabled" @submit.prevent="submit">
+        <!-- autocomplete/id/name：密码管理器（Google/1Password 等）靠这些属性识别字段角色，
+             缺失会导致不弹出强密码建议/保存提示。setup 模式用 new-password，登录用 current-password -->
         <input
           v-model="password"
           class="input"
           type="password"
+          :id="setupRequired ? 'new-password' : 'password'"
+          :name="setupRequired ? 'new-password' : 'password'"
+          :autocomplete="setupRequired ? 'new-password' : 'current-password'"
           :placeholder="setupRequired ? t('login.setupPlaceholder') : t('login.placeholder')"
           style="width: 100%; margin-bottom: 0.9rem"
           autofocus
@@ -157,6 +162,9 @@ async function passkeyLogin() {
           v-model="confirmPassword"
           class="input"
           type="password"
+          id="confirm-password"
+          name="confirm-password"
+          autocomplete="new-password"
           :placeholder="t('login.setupConfirmPlaceholder')"
           style="width: 100%; margin-bottom: 0.9rem"
         />
@@ -167,6 +175,9 @@ async function passkeyLogin() {
           type="text"
           inputmode="numeric"
           maxlength="6"
+          id="totp-code"
+          name="totp-code"
+          autocomplete="one-time-code"
           :placeholder="t('login.totpPlaceholder')"
           style="width: 100%; margin-bottom: 0.9rem; letter-spacing: 0.3em; text-align: center"
           autofocus

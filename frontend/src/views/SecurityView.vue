@@ -211,18 +211,47 @@ const hasPasskeys = computed(() => passkeys.value.length > 0)
     <template v-if="!passwordDisabled">
       <h2 class="section" style="margin-top: 1.2rem">{{ t('v.sec.pwTitle') }}</h2>
       <p class="sec-note">{{ t('v.sec.pwIntro') }}</p>
-      <div style="display: flex; flex-direction: column; gap: 0.6rem; max-width: 22rem">
-        <input v-model="pwOld" class="input" type="password" :placeholder="t('v.sec.pwOld')" autocomplete="current-password" />
-        <input v-model="pwNew" class="input" type="password" :placeholder="t('v.sec.pwNew')" autocomplete="new-password" />
-        <input v-model="pwConfirm" class="input" type="password" :placeholder="t('v.sec.pwConfirm')" autocomplete="new-password" />
+      <!-- form + submit：密码管理器只有在真实 <form> 提交结构下才可靠弹出保存提示；
+           id/name 稳定且完整（LoginView 同款修复） -->
+      <form
+        style="display: flex; flex-direction: column; gap: 0.6rem; max-width: 22rem"
+        @submit.prevent="changePassword"
+      >
+        <input
+          v-model="pwOld"
+          class="input"
+          type="password"
+          id="pw-old"
+          name="pw-old"
+          autocomplete="current-password"
+          :placeholder="t('v.sec.pwOld')"
+        />
+        <input
+          v-model="pwNew"
+          class="input"
+          type="password"
+          id="pw-new"
+          name="pw-new"
+          autocomplete="new-password"
+          :placeholder="t('v.sec.pwNew')"
+        />
+        <input
+          v-model="pwConfirm"
+          class="input"
+          type="password"
+          id="pw-confirm"
+          name="pw-confirm"
+          autocomplete="new-password"
+          :placeholder="t('v.sec.pwConfirm')"
+        />
         <button
           class="btn primary"
+          type="submit"
           :disabled="pwChanging || !pwOld || !pwNew || !pwConfirm"
-          @click="changePassword"
         >
           {{ pwChanging ? '…' : t('v.sec.pwChange') }}
         </button>
-      </div>
+      </form>
     </template>
 
     <!-- TOTP 2FA -->
