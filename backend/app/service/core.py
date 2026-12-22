@@ -114,6 +114,7 @@ class ServiceContainer(AccountsMixin, ScanningMixin, SyncingMixin, PacingMixin):
         # （全量批哈希可能耗时数分钟，同步 HTTP 会长期挂起且切页即断）
         self._scrub_lock = threading.Lock()
         self._scrub_running = False
+        self._verify_loop_running = False  # 本地索引文件后台哈希核验循环在跑
         self.last_scrub_report: dict | None = None
         self.storage_root_path = storage_root_path
         self.storage_root_id = storage_root_id

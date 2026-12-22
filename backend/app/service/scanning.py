@@ -131,6 +131,8 @@ class ScanningMixin:
                     # 下载必须显式调用 start_sync（WebUI「开始同步」或 POST /api/v1/sync/start）。
                 # 范围外标记：不在最新目标集里的本地文件标记 OUT_OF_SCOPE（文件保留，绝不删除）
                 self._mark_out_of_scope(runtime)
+            # 本地索引命中的文件默认后台自动哈希核验（无需手动点「重新校验」）
+            self.start_background_verification()
                 # 主账号/主库读取方经派生 property 直取指针（单源，无镜像写）
             return results
         finally:

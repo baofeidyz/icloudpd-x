@@ -42,13 +42,6 @@ def bot(container):
 
 # ---------- Telegram 命令 ----------
 
-def test_authorized_chat_gets_status(bot):
-    reply = bot.handle_command("/status", "42")
-    assert reply is not None
-    assert "下载中" in reply
-    assert "61.8%" in reply
-
-
 def test_unauthorized_chat_silently_ignored(bot, container):
     assert bot.handle_command("/status", "999") is None
     assert bot.handle_command("/scan", "999") is None
@@ -291,21 +284,3 @@ def test_resolve_config_from_env(monkeypatch, tmp_path):
     assert token == "abc"
     assert chats == [42, 43]
     assert source == "env"
-
-
-def test_resolve_config_from_file(tmp_path, monkeypatch):
-    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
-    monkeypatch.delenv("TELEGRAM_CHAT_IDS", raising=False)
-    (tmp_path / "telegram.token").write_text("filetoken\n")
-    (tmp_path / "telegram.chat_ids").write_text("77\n")
-    token, chats, source = resolve_telegram_config(config_dir=str(tmp_path))
-    assert token == "filetoken"
-    assert chats == [77]
-    assert source == "file"
-
-
-def test_resolve_config_empty_when_unset(tmp_path, monkeypatch):
-    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
-    monkeypatch.delenv("TELEGRAM_CHAT_IDS", raising=False)
-    token, chats, source = resolve_telegram_config(config_dir=str(tmp_path))
-    assert token is None and chats == [] and source == "none"

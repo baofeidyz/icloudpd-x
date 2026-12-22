@@ -66,7 +66,7 @@ def test_intact_file_passes_fast(env):
     report = ScrubService(env["session_factory"], TaskQueue(env["session_factory"])).run()
     assert report.checked == 1
     assert report.corrupt == []
-    assert report.fast_screen_hit == 0  # mtime/size 未变 → 直接跳过
+    assert report.fast_screen_hit == 1  # mtime/size 未变 → 快速筛查命中，未重算哈希
 
 
 def test_corrupt_file_detected_and_repair_task_created(env):
@@ -240,6 +240,7 @@ def test_indexed_file_promoted_with_trusted_checksum_to_remote_hash(indexed_env)
     """云端可信 checksum 一致 → 升级到 REMOTE_HASH_VERIFIED。"""
     with Session(indexed_env["engine"]) as s, s.begin():
         res = s.get(CloudResource, 401)
+        res.checksum_algorithm = "sha256"
         res.checksum_value = hashlib.sha256(CONTENT).hexdigest()
         res.checksum_verified_semantics = True
     report = ScrubService(indexed_env["session_factory"], TaskQueue(indexed_env["session_factory"])).run()
@@ -252,6 +253,7 @@ def test_indexed_file_checksum_mismatch_quarantined(indexed_env):
     """可信 checksum 不一致（名+大小同、内容不同）→ CORRUPT + 隔离 + 修复任务。"""
     with Session(indexed_env["engine"]) as s, s.begin():
         res = s.get(CloudResource, 401)
+        res.checksum_algorithm = "sha256"
         res.checksum_value = hashlib.sha256(b"DIFFERENT").hexdigest()
         res.checksum_verified_semantics = True
     report = ScrubService(indexed_env["session_factory"], TaskQueue(indexed_env["session_factory"])).run()
@@ -286,3 +288,20 @@ def test_existing_baseline_behavior_unchanged(indexed_env):
     report = ScrubService(indexed_env["session_factory"], TaskQueue(indexed_env["session_factory"])).run()
     assert report.promoted == 0
     assert report.corrupt == []
+    assert report.fast_screen_hit == 1  # 走的是快速筛查，不是定基线路径
+
+
+def test_trusted_checksum_of_other_algorithm_is_not_compared(indexed_env):
+    """云端校验值「语义已验证」但算法不是 SHA-256（适配器记录的 Apple fileChecksum 即如此）：
+    绝不与本地 SHA-256 摘要逐字符比较——否则全部已有文件会被误判 CORRUPT 并隔离重下。
+    此时只按本地哈希定基线（TRANSFER_VERIFIED）。"""
+    with Session(indexed_env["engine"]) as s, s.begin():
+        res = s.get(CloudResource, 401)
+        res.checksum_algorithm = "fileChecksum(hex-of-base64)"
+        res.checksum_value = hashlib.sha256(b"some-other-digest-input").hexdigest()[:40]
+        res.checksum_verified_semantics = True
+    report = ScrubService(indexed_env["session_factory"], TaskQueue(indexed_env["session_factory"])).run()
+    assert report.corrupt == []
+    assert report.promoted == 1
+    with Session(indexed_env["engine"]) as s:
+        assert s.get(LocalFile, 1).verify_level == VerifyLevel.TRANSFER_VERIFIED.value

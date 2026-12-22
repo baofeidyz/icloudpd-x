@@ -50,7 +50,7 @@ def test_totp_setup_confirm_disable_flow():
     assert secret == store.d[AdminMfa.KEY_TOTP_PENDING]
     assert not mfa.totp_enabled()  # 未确认不启用
 
-    assert not mfa.totp_confirm("000000") or True  # 错误码不启用（结果可能碰巧相同）
+    mfa.totp_confirm("000000")  # 错误码：不启用（返回值可能碰巧相同，故不断言）
     assert not mfa.totp_enabled()
 
     code = totp_at(secret, time.time())

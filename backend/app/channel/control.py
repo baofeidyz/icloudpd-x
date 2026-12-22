@@ -181,6 +181,7 @@ class TelegramControl:
                 "allowed_chats": chats,
                 "last_poll_error": None,
                 "last_inbound_at": None,
+                "proxy_configured": None,
             }
         return {
             "configured": token is not None,
@@ -190,6 +191,8 @@ class TelegramControl:
             "allowed_chats": snap["allowed_chats"],
             "last_poll_error": snap["last_poll_error"],
             "last_inbound_at": snap["last_inbound_at"],
+            # None = 未知（渠道未运行 / 旧 transport）；bool = Telegram 流量是否经代理（HTTPS_PROXY 等）
+            "proxy_configured": snap.get("proxy_configured"),
         }
 
     # ---------- 测试消息 ----------

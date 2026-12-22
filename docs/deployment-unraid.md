@@ -29,6 +29,8 @@
 | 旧目录迁移 | 额外只读挂载到 `/legacy-photos`（可选，迁移用，见 README） |
 | `PUID` / `PGID` | 与目标目录属主一致（Unraid 默认 `99`/`100` 为 nobody/users，按需设置） |
 | `TZ` | 如 `Asia/Shanghai` |
+| `HTTPS_PROXY` / `HTTP_PROXY` | 留空 = 直连（默认）。所在网络无法直连 Telegram 时填代理地址（见「出站代理」一节） |
+| `NO_PROXY` | 留空 = 设了代理时自动使用默认排除表（回环 / Tailscale / 内网 / Apple·iCloud 直连） |
 
 ### A-1：Community Applications 模板（最省事）
 
@@ -168,6 +170,29 @@ tailnet IP + 端口映射可达，此时无需任何容器内 Tailscale 配置�
 - builtin 模式下容器内 socket 会调整组权限（chgrp PGID + chmod 660）使降权后的服务进程
   可经 CLI 操作；external 模式的 socket 属宿主机文件，权限不足时 WebUI 会显示修复指引。
 
+## 出站代理（可选，用于 Telegram）
+
+Telegram Bot API（`api.telegram.org`）在部分网络无法直连，表现为「Telegram 渠道」页显示
+轮询异常、无法连接。此时在容器上设置**标准代理环境变量**即可，WebUI 无需其他配置：
+
+```text
+HTTPS_PROXY   http://192.168.1.10:7890   （代理地址须从容器内可达：宿主机/局域网上的代理
+                                           写宿主机局域网 IP，勿写 127.0.0.1）
+NO_PROXY      留空即可
+```
+
+`NO_PROXY` 留空时，入口脚本会自动补一张默认排除表，保证代理**只承载 Telegram 流量**：
+
+- 本机回环与容器主机名（健康检查、`tailscale serve` 回源）；
+- Tailscale 自身：控制面 / 登录 / DERP（`*.tailscale.com`、`*.tailscale.io`）与 tailnet
+  （`*.ts.net`、`100.64.0.0/10`、MagicDNS `100.100.100.100`）——保持直连，不干扰内置 Tailscale；
+- 内网与链路本地网段、`.local`；
+- Apple / iCloud（含照片下载域 `*.icloud-content.com`）——备份主链路保持直连，不改道。
+
+自己填了 `NO_PROXY` 则原样生效、不做合并。如果你的 Tailscale 也需要经过代理，或代理同时
+能访问 Apple，可自行删减条目。启动日志出现 `proxy: 已设置出站代理…` 即表示已生效；日志不会
+回显代理地址（可能含账号密码）。
+
 ## 反向代理建议
 
 - Nginx Proxy Manager / SWAG 均可：转发 7788，开启 HTTPS 与基础认证之外的额外保护。
@@ -178,5 +203,8 @@ tailnet IP + 端口映射可达，此时无需任何容器内 Tailscale 配置�
 ## 故障排查
 
 - 容器反复重启：`docker logs icloud-backup` 查看迁移错误；最常见是 /database 在网络挂载上。
+- Telegram 渠道显示轮询异常 / 无法连接：多为所在网络无法直连 Telegram，按「出站代理」一节
+  设置 `HTTPS_PROXY`；设了代理后若 Tailscale 或 iCloud 同步反而异常，检查是否改写了 `NO_PROXY`
+  丢掉了 Tailscale / Apple 的排除条目。
 - 认证过期：仪表盘会显示"等待认证"，在认证设置页重新输入 2FA 即可，队列自动恢复。
 - 权限问题：确认 PUID/PGID 与 /photos 属主匹配；入口脚本仅在 root 启动时 chown（属主已匹配则零操作）。注意：/photos 只修正挂载点本身属主、不递归——存量文件属主不符时请手工 `chown -R`（`/mnt/user/photos` 在 shfs 上递归 chown 遍历数十万文件可能耗时小时级，启动期自动执行会表现为"容器就绪但网页迟迟不通"）。

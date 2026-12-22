@@ -50,6 +50,45 @@ prepare_dirs() {
     fi
 }
 
+# —— 出站代理（可选，默认直连，行为与不配置时完全一致）——
+# 设置标准代理变量（HTTP_PROXY / HTTPS_PROXY，大小写均可）后，容器内进程的出站 HTTP(S)
+# 请求走代理——典型用途：所在网络无法直连 Telegram（api.telegram.org）。代理地址须从
+# 容器内可达（宿主机上的代理写 http://<宿主机局域网IP>:端口，勿用 127.0.0.1）。
+#
+# 代理是进程级的：tailscaled 与 iCloud 客户端都会读到同一组变量（tailscaled 经 Go 的
+# httpproxy.FromEnvironment 读取）。为避免干扰 Tailscale、且不让 iCloud 同步/下载改道，
+# 设置了代理而 NO_PROXY 为空时补默认排除表：
+#   - 本机回环与容器主机名（健康检查、tailscale serve 回源 127.0.0.1:7788）
+#   - Tailscale：控制面/登录/DERP（*.tailscale.com、*.tailscale.io）、tailnet（*.ts.net、
+#     100.64.0.0/10、MagicDNS 100.100.100.100）——保持直连，与不配代理时一致
+#   - 内网/链路本地段、.local
+#   - Apple / iCloud（含内容下载域 *.icloud-content.com）——备份主链路保持直连
+# 网段条目（10/8、172.16/12、192.168/16、100.64/10、169.254/16）只有 Go 一侧（tailscaled）
+# 能识别；Python 标准库按域名后缀匹配，而备份进程只访问 Apple 与 Telegram，已全部覆盖。
+# 用户显式给了 NO_PROXY 则原样尊重（想让 Tailscale 也走代理就自行删掉对应条目）。
+DEFAULT_NO_PROXY="localhost,127.0.0.1,::1,icloudpd-x,.local,.ts.net,.tailscale.com,.tailscale.io,100.64.0.0/10,100.100.100.100,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,.icloud.com,.icloud.com.cn,.icloud-content.com,.apple.com,.apple.com.cn"
+
+apply_proxy_defaults() {
+    proxy_set=""
+    for v in HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy; do
+        eval "val=\${$v:-}"
+        if [ -n "$val" ]; then
+            proxy_set=1
+        fi
+    done
+    [ -n "$proxy_set" ] || return 0
+
+    if [ -z "${NO_PROXY:-}" ] && [ -z "${no_proxy:-}" ]; then
+        NO_PROXY="$DEFAULT_NO_PROXY"
+        if [ -n "${HOSTNAME:-}" ]; then
+            NO_PROXY="$NO_PROXY,$HOSTNAME"
+        fi
+        export NO_PROXY
+        # 不回显代理地址本身（可能含 user:pass@）
+        log "proxy: 已设置出站代理；NO_PROXY 为空 → 使用默认排除表（回环 / Tailscale / 内网 / Apple·iCloud 直连）"
+    fi
+}
+
 # socket 路径可经环境变量覆盖（Unraid 插件可能挂载到非默认路径），默认与内置/插件一致
 TS_SOCKET="${TS_SOCKET:-/var/run/tailscale/tailscaled.sock}"
 export TS_SOCKET
@@ -277,6 +316,8 @@ if [ "$(id -u)" = "0" ]; then
     log "preparing dirs (config/database 递归、photos 仅挂载点)"
     prepare_dirs
     log "dirs ready"
+    # 必须先于 tailscaled 启动：daemon 与服务进程继承同一组代理变量
+    apply_proxy_defaults
     grant_cli_sudo
     if [ "${TAILSCALE_ENABLED:-true}" = "true" ]; then
         start_tailscale
@@ -301,6 +342,7 @@ if [ "${TAILSCALE_ENABLED:-true}" = "true" ]; then
 fi
 
 log "starting (uid=$(id -u), PUID=${PUID} PGID=${PGID})"
+apply_proxy_defaults
 prepare_dirs
 exec /run.sh
 

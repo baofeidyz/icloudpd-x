@@ -353,16 +353,6 @@ def test_t12_large_file_streaming(env):
         assert lf[0].sha256 == fake_sha256("res-big", "v1", big_size)
 
 
-def test_filename_uses_original_name_without_prefix(env):
-    """2026-12：文件名按原始文件名落盘，不再拼 resource_key/version 前缀。"""
-    adapter, queue, downloader = make_pipeline(env)
-    queue.enqueue([301])
-    task_id, token = queue.claim_next()
-    result = downloader.execute(task_id, token)
-    assert result.final_state == "VERIFIED"
-    assert (env["storage"] / "photo.jpg").exists()
-
-
 def test_same_name_different_resource_gets_dedup_suffix(env):
     """跨资源同名（如两台设备的 IMG_1234.HEIC）：先到者保留原名，后到者确定性追加 -<hash8>。"""
     adapter, queue, downloader = make_pipeline(env)
@@ -402,7 +392,10 @@ def test_same_name_different_resource_gets_dedup_suffix(env):
 
 
 def test_same_resource_redownload_reuses_same_path(env):
-    """同资源重下：路径不变（原子 rename 覆盖既有语义），不产生去重后缀。"""
+    """同资源重下：路径不变（原子 rename 覆盖既有语义），不产生去重后缀。
+
+    文件名按原始文件名落盘（photo.jpg），不拼 resource_key/version 前缀（2026-12 行为）。
+    """
     adapter, queue, downloader = make_pipeline(env)
     queue.enqueue([301])
     task_id, token = queue.claim_next()

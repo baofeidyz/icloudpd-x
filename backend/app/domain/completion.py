@@ -80,6 +80,11 @@ class CompletionEvaluation:
     asset_denominator: int = 0
     resource_complete: int = 0
     resource_denominator: int = 0
+    # 「已在本机」分子（展示进度口径）：本地有未损坏且 ≥ SIZE_MATCH 的文件。
+    # 含扫描期本地索引命中、尚在后台哈希核验的文件；complete 判定不看这两个数，
+    # 仍只认 resource_complete / asset_complete（≥ 最低校验等级）。
+    asset_on_disk: int = 0
+    resource_on_disk: int = 0
     byte_progress_bytes: int = 0
     byte_expected_bytes: int = 0  # 已知大小资源的期望字节总和（分母，未知大小不计入）
     byte_known_resources: int = 0
@@ -121,6 +126,8 @@ class CompletionEvaluation:
             ),
             "asset_complete": self.asset_complete,
             "resource_complete": self.resource_complete,
+            "asset_on_disk": self.asset_on_disk,
+            "resource_on_disk": self.resource_on_disk,
             "denominators": {
                 "assets": self.asset_denominator,
                 "resources": self.resource_denominator,
@@ -295,6 +302,19 @@ def _evaluate_target_set(
         ) and not (req_ids & corrupt_ids):
             complete_assets += 1
     ev.asset_complete = complete_assets
+
+    # 已在本机（展示进度）：未损坏且至少 SIZE_MATCH。与 complete 判定分离——
+    # 本地索引命中但后台哈希核验未完成的文件算进度，不算已验证。
+    on_disk_strength = VerifyLevel.strength(VerifyLevel.SIZE_MATCH)
+    on_disk = {
+        rid for rid in required_resource_ids
+        if rid not in corrupt_ids and best.get(rid, -1) >= on_disk_strength
+    }
+    ev.resource_on_disk = len(on_disk)
+    ev.asset_on_disk = sum(
+        1 for req_ids in required_by_asset.values()
+        if req_ids and all(rid in on_disk for rid in req_ids)
+    )
 
 
 # ---------- 任务面（纯计算） ----------

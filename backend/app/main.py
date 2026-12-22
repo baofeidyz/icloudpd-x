@@ -96,6 +96,8 @@ def main() -> None:
     mount_frontend(app)
 
     scheduler.start()
+    # 上次未跑完的本地索引文件哈希核验：启动即续跑（无待核验文件时不起线程）
+    container.start_background_verification()
     logger.info("service starting")
 
     try:

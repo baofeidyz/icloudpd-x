@@ -88,6 +88,8 @@ def _merge_evaluations(evaluations: list, all_complete_label: str = "全部账�
         ),
         "asset_complete": _sum("asset_complete"),
         "resource_complete": _sum("resource_complete"),
+        "asset_on_disk": _sum("asset_on_disk"),
+        "resource_on_disk": _sum("resource_on_disk"),
         "denominators": {
             "assets": _sum("asset_denominator"),
             "resources": _sum("resource_denominator"),

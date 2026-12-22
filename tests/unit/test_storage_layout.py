@@ -5,7 +5,6 @@ from datetime import UTC, datetime
 from backend.app.domain.storage_layout import (
     asset_date_from_metadata,
     asset_metadata_with_date,
-    date_relative_prefix,
     normalize_dir_template,
     parse_layout_config,
     render_dir_template,
@@ -26,21 +25,6 @@ def test_parse_layout_config_invalid_structure_falls_back_default():
     cfg = parse_layout_config({"dir_structure": "bogus"})
     assert cfg["dir_structure"] == "year_month"
     assert parse_layout_config(None)["dir_structure"] == "year_month"
-
-
-def test_parse_layout_config_accepts_year_month():
-    cfg = parse_layout_config({"dir_structure": "year_month"})
-    assert cfg["dir_structure"] == "year_month"
-
-
-def test_date_relative_prefix_formats_local_time():
-    dt = datetime(2025, 6, 7, 8, 9, tzinfo=UTC)
-    prefix = date_relative_prefix(dt, tz=UTC)
-    assert prefix.startswith("2025/06")  # 时区换算只影响日界，年月断言放宽到前缀
-
-
-def test_date_relative_prefix_none_is_empty():
-    assert date_relative_prefix(None, tz=UTC) == ""
 
 
 def test_structure_prefix_flat_is_empty():

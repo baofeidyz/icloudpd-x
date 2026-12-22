@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import requests
+from requests.utils import select_proxy
 
 from backend.app.channel.base import InteractiveChannel
 from backend.app.observability.redaction import mask_username, redact_text
@@ -51,6 +52,13 @@ STORE_CHATS_KEY = "telegram.chat_ids"
 # pending chat 发现（design D3）：内存有界 + TTL
 PENDING_MAX_ENTRIES = 20
 PENDING_TTL_SECONDS = 24 * 3600
+
+# 轮询失败重试：指数退避（10s → 20s → 40s → 60s 封顶），成功即复位。
+# 过去是固定 10s 无退避：断网/需代理的网络里每 10s 刷一条告警且无节奏；
+# 有界退避既保留自动恢复（网络/代理恢复后下一次 getUpdates 即接续，offset 不丢），
+# 又不再刷屏。等待经 _stop_event.wait，stop() 仍即时响应。
+POLL_RETRY_BASE_S = 10.0
+POLL_RETRY_MAX_S = 60.0
 
 # 命令菜单全集（不含任何登录类命令：登录与凭证仅经 WebUI）
 BOT_COMMANDS: list[dict[str, str]] = [
@@ -832,6 +840,47 @@ def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=UTC).isoformat()
 
 
+class TelegramApiError(Exception):
+    """Telegram Bot API 明确返回 ``ok: false``（如 401 token 失效、409 并发 getUpdates）。
+
+    只携带数字 error_code：description 不进快照/日志/响应（D6 保守口径）。
+    """
+
+    def __init__(self, error_code: int) -> None:
+        super().__init__(f"telegram api error {error_code}")
+        self.error_code = error_code
+
+
+def classify_poll_error(exc: BaseException) -> str:
+    """把轮询异常归类为稳定的原因码（前端据此本地化；绝不暴露 str(exc)，D6）。
+
+    isinstance 顺序有意义：ConnectTimeout 同时继承 ConnectionError 与 Timeout，
+    ProxyError / SSLError 是 ConnectionError 子类——先判子类再判父类。
+    """
+    if isinstance(exc, TelegramApiError):
+        return "api"
+    if isinstance(exc, requests.exceptions.ProxyError):
+        return "proxy"
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return "connect_timeout"
+    if isinstance(exc, requests.exceptions.SSLError):
+        return "tls"
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return "connection"
+    if isinstance(exc, requests.exceptions.Timeout):
+        return "timeout"
+    if isinstance(exc, (requests.exceptions.InvalidURL, requests.exceptions.InvalidSchema)):
+        # 代理地址畸形 / 协议不支持（"Proxy URL had unsupported scheme foo"、"Missing dependencies
+        # for SOCKS support"、"Failed to parse"）。本 transport 的目标 URL 是常量，这两类只可能来自
+        # 代理设置；它们不是 ConnectionError 子类，必须单独归类，否则畸形代理会显示成"未知错误"。
+        return "proxy_config"
+    if isinstance(exc, requests.exceptions.HTTPError):
+        return "http"
+    if isinstance(exc, requests.exceptions.InvalidJSONError):
+        return "bad_response"
+    return "unknown"
+
+
 class HttpTransport:
     """生产 transport：requests 会话封装 Telegram Bot API 的两个网络调用。
 
@@ -881,6 +930,17 @@ class HttpTransport:
             timeout=15,
         )
         return resp.ok
+
+    def proxy_configured(self) -> bool:
+        """当前 API URL 是否会经代理发出。
+
+        requests 默认 trust_env：标准环境变量 HTTPS_PROXY / https_proxy / ALL_PROXY
+        原生生效（尊重 NO_PROXY），本类从不关闭它——容器里只要把这些变量传进
+        environment 即可，无需其他配置。只返回布尔：代理 URL 可能含凭证，绝不进响应/日志。
+        """
+        url = f"{self._api}/getUpdates"
+        proxies = self._session.merge_environment_settings(url, {}, None, None, None)["proxies"]
+        return bool(select_proxy(url, proxies))
 
 
 class Transport(Protocol):
@@ -1037,6 +1097,8 @@ class TelegramChannel(InteractiveChannel):
         transport: Transport | None = None,
         config_source: str = "env",
         clock: Any = time.time,
+        retry_base: float = POLL_RETRY_BASE_S,
+        retry_max: float = POLL_RETRY_MAX_S,
     ) -> None:
         self.container = container
         self.token = token
@@ -1056,7 +1118,12 @@ class TelegramChannel(InteractiveChannel):
                 {"kind": "pending_chat_removed", "chat_id": chat_id}
             ),
         )
-        self.last_poll_error: dict[str, str] | None = None  # {"type", "at"}
+        # {"type", "kind", "at", "failures", "retry_in", ["error_code"]}；kind 为稳定原因码（见 classify_poll_error）
+        self.last_poll_error: dict[str, Any] | None = None
+        self._poll_failures = 0
+        self._retry_base = retry_base
+        self._retry_max = retry_max
+        self._menu_registered = False
         self.last_inbound_at: str | None = None
         # ---------- 过程信息流式推送（扫描/同步） ----------
         # Telegram 无原生流式消息：与各家 LLM bot 一致，用同一条消息反复
@@ -1099,7 +1166,13 @@ class TelegramChannel(InteractiveChannel):
             "allowed_chats": sorted(self.allowed),
             "last_poll_error": dict(self.last_poll_error) if self.last_poll_error else None,
             "last_inbound_at": self.last_inbound_at,
+            "proxy_configured": self._proxy_configured(),
         }
+
+    def _proxy_configured(self) -> bool | None:
+        """transport 是否经代理访问 Telegram；fake / 旧 transport 无此探测 → None（未知）。"""
+        probe = getattr(self._transport, "proxy_configured", None)
+        return None if probe is None else bool(probe())
 
     # ---------- pending chat 发现 ----------
 
@@ -1448,11 +1521,20 @@ class TelegramChannel(InteractiveChannel):
     # ---------- 命令轮询 ----------
 
     def _poll_loop(self) -> None:
-        self._register_commands()
+        # 菜单注册可能因启动时断网/需代理而失败：记下结果，轮询首次成功后补注册。
+        self._menu_registered = self._register_commands()
         while not self._stop_event.is_set():
             try:
                 data = self._transport.get_updates(self._offset, self.poll_timeout)
+                if data.get("ok") is False:
+                    # Telegram 明确拒绝（401 token 失效 / 409 并发 getUpdates 等）：过去被当作
+                    # "成功但无更新"而显示运行中，这里按失败进入退避重试并在状态里给出原因。
+                    code = data.get("error_code")
+                    raise TelegramApiError(code if isinstance(code, int) else 0)
                 self.last_poll_error = None
+                self._poll_failures = 0
+                if not self._menu_registered:
+                    self._menu_registered = self._register_commands()
                 for update in data.get("result", []):
                     self._offset = update["update_id"] + 1
                     msg = update.get("message")
@@ -1460,26 +1542,57 @@ class TelegramChannel(InteractiveChannel):
                         self._handle_message(msg)
             except Exception as exc:  # noqa: BLE001 —— 只记异常类型（D6），消息体含 /bot<token>/ 不落日志
                 self._record_poll_error(exc)
-                self._stop_event.wait(10)
+                self._stop_event.wait(self._next_retry_delay())
+
+    def _next_retry_delay(self) -> float:
+        """第 n 次连续失败后的等待：base·2^(n-1)，封顶 max；成功后计数复位。"""
+        return min(self._retry_max, self._retry_base * (2 ** max(self._poll_failures - 1, 0)))
 
     def _record_poll_error(self, exc: Exception) -> None:
-        self.last_poll_error = {"type": type(exc).__name__, "at": _iso(self._clock())}
-        logger.warning("telegram poll error #%d: %s", self._offset, type(exc).__name__)
+        kind = classify_poll_error(exc)
+        prev_kind = self.last_poll_error.get("kind") if self.last_poll_error else None
+        self._poll_failures += 1
+        record: dict[str, Any] = {
+            "type": type(exc).__name__,
+            "kind": kind,
+            "at": _iso(self._clock()),
+            "failures": self._poll_failures,
+            "retry_in": self._next_retry_delay(),  # 秒（浮点，前端取整展示）
+        }
+        if isinstance(exc, TelegramApiError):
+            record["error_code"] = exc.error_code
+        self.last_poll_error = record
+        # 首次失败或原因变化告警；重复失败降为 info（配合有界退避不再刷屏）
+        log = logger.warning if prev_kind != kind else logger.info
+        log(
+            "telegram poll error #%d: %s (%s, consecutive failures: %d)",
+            self._offset,
+            type(exc).__name__,
+            kind,
+            self._poll_failures,
+        )
 
-    def _register_commands(self) -> None:
+    def _register_commands(self) -> bool:
         """启动时注册命令菜单（2.9）：说明文字跟随 WebUI 语种；失败仅警告。"""
-        self.register_commands()
+        return self.register_commands()
 
-    def register_commands(self) -> None:
-        """按当前 ui_language（重）注册命令菜单；WebUI 语种变更后可再次调用。"""
+    def register_commands(self) -> bool:
+        """按当前 ui_language（重）注册命令菜单；WebUI 语种变更后可再次调用。
+
+        返回是否已注册：transport 无 set_my_commands 视为成功（无可注册之物，轮询线程
+        不再重试）；被拒/异常仅警告并返回 False，轮询线程在网络恢复后补注册。
+        """
         register = getattr(self._transport, "set_my_commands", None)
         if register is None:  # fake/旧 transport 无此方法 → 跳过
-            return
+            return True
         try:
             if not register(bot_commands_for(resolve_ui_language(self.container))):
                 logger.warning("telegram setMyCommands rejected by telegram api")
+                return False
         except Exception as exc:  # noqa: BLE001 —— 只记类型名（D6）
             logger.warning("telegram setMyCommands failed: %s", type(exc).__name__)
+            return False
+        return True
 
     def _handle_message(self, msg: dict[str, Any]) -> None:
         chat = msg.get("chat", {})

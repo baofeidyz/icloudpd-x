@@ -4,7 +4,8 @@
 - 响应必须是媒体而非 HTML/JSON 错误页。
 - 有可信预期大小时严格验证（SIZE 不符 → 失败）。
 - 可信完整传输（状态 200/206 + 完整读取）→ TRANSFER_VERIFIED。
-- 云端 checksum 仅在语义已验证时参与比对 → REMOTE_HASH_VERIFIED；不符 → CORRUPT。
+- 云端 checksum 仅在语义已验证、且算法明确为 SHA-256 时参与比对 → REMOTE_HASH_VERIFIED；
+  不符 → CORRUPT。算法不是 SHA-256（或未标明）的云端校验值绝不与本地 SHA-256 逐字符比较。
 - 证据不足 → UNVERIFIED，绝不冒充已验证。
 """
 
@@ -30,6 +31,26 @@ class VerifyVerdict:
     level: VerifyLevel
     error_code: ErrorCode | None
     detail: str
+
+
+_SHA256_ALGORITHMS = {"sha256", "sha-256"}
+
+
+def trusted_sha256_checksum(cloud_checksum: CloudChecksum | None) -> str | None:
+    """云端校验值可否直接与本地 SHA-256 摘要比较；可以则返回规范化的小写十六进制值。
+
+    必须同时满足：语义已验证（verified_semantics）、算法明确为 SHA-256、值是 64 位十六进制。
+    适配器记录的 Apple fileChecksum 算法语义未确认（标为 fileChecksum(hex-of-base64)），
+    若只凭 verified_semantics 就与 SHA-256 摘要比较，会把全部文件误判为 CORRUPT 并触发重下。
+    """
+    if cloud_checksum is None or not cloud_checksum.verified_semantics:
+        return None
+    if (cloud_checksum.algorithm or "").strip().lower() not in _SHA256_ALGORITHMS:
+        return None
+    value = (cloud_checksum.value or "").strip().lower()
+    if len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+        return None
+    return value
 
 
 def verify_transfer(
@@ -63,9 +84,10 @@ def verify_transfer(
             "no trusted complete-transfer evidence",
         )
 
-    # 云端 checksum：只在语义已验证时可用（spec §9，T16）
-    if cloud_checksum is not None and cloud_checksum.verified_semantics:
-        if evidence.sha256_hex == cloud_checksum.value:
+    # 云端 checksum：语义已验证且算法为 SHA-256 才可比（spec §9，T16）
+    trusted = trusted_sha256_checksum(cloud_checksum)
+    if trusted is not None:
+        if evidence.sha256_hex.lower() == trusted:
             return VerifyVerdict(
                 VerifyLevel.REMOTE_HASH_VERIFIED, None,
                 f"cloud {cloud_checksum.algorithm} matched",

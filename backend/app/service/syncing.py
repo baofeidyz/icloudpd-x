@@ -7,11 +7,13 @@ import os
 import random
 import threading
 import time
+from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
+from backend.app.domain.enums import LocalFileState
 from backend.app.downloads.downloader import recover_orphans
-from backend.app.persistence.models import ScanRun, Setting, StorageRoot
+from backend.app.persistence.models import LocalFile, ScanRun, Setting, StorageRoot
 from backend.app.service.runtime import SYNC_EVER_STARTED_KEY, AccountRuntime
 
 logger = logging.getLogger(__name__)
@@ -212,3 +214,85 @@ class SyncingMixin:
             "promoted": report.promoted,
             "repair_tasks": len(report.repair_task_ids),
         }
+
+    # ---------- 本地索引文件的后台哈希核验（默认开启） ----------
+
+    def pending_verification_count(self) -> int:
+        """等待哈希核验的文件数：ACTIVE 且尚无 SHA-256 基线（本地索引的 SIZE_MATCH 行）。"""
+        with self.session_factory() as session:
+            return int(session.scalar(
+                select(func.count()).select_from(LocalFile).where(
+                    LocalFile.state == LocalFileState.ACTIVE.value,
+                    LocalFile.sha256.is_(None),
+                )
+            ) or 0)
+
+    def verification_running(self) -> bool:
+        with self._scrub_lock:
+            return self._verify_loop_running
+
+    def start_background_verification(self) -> dict:
+        """后台自动核验本地索引文件：逐批哈希定基线，直到没有待核验文件。
+
+        扫描结束（有本地索引命中）与服务启动时调用；无待核验文件时不起线程。
+        每批经 scrub 的 _scrub_running 标志与手动「重新校验」互斥（绝不并发两个
+        scrub 共用同一游标）。批间小憩，下载/扫描优先。
+        """
+        with self._scrub_lock:
+            if self._verify_loop_running:
+                return {"status": "running"}
+        pending = self.pending_verification_count()
+        if pending == 0:
+            return {"status": "idle", "pending": 0}
+        with self._scrub_lock:
+            if self._verify_loop_running:
+                return {"status": "running"}
+            self._verify_loop_running = True
+
+        pause_s = max(0.0, float(os.environ.get("VERIFY_BATCH_PAUSE_S", "5")))
+
+        def _loop() -> None:
+            logger.info("background verification started: %d files pending", pending)
+            try:
+                while True:
+                    if not self._acquire_scrub_flag():
+                        logger.warning("background verification gave up: manual scrub busy")
+                        return
+                    try:
+                        report = self._run_scrub_once()
+                    finally:
+                        with self._scrub_lock:
+                            self.last_scrub_report = {
+                                **report,
+                                "finished_at": datetime.now(UTC).isoformat(),
+                            }
+                            self._scrub_running = False
+                    remaining = self.pending_verification_count()
+                    logger.info(
+                        "background verification batch: checked=%d promoted=%d corrupt=%d remaining=%d",
+                        report["checked"], report["promoted"], report["corrupt"], remaining,
+                    )
+                    made_progress = report["promoted"] + report["corrupt"] + report["missing"] > 0
+                    if remaining == 0 or not made_progress:
+                        return
+                    time.sleep(pause_s)
+            except Exception:  # noqa: BLE001 —— 后台核验失败不拖垮容器
+                logger.exception("background verification failed")
+            finally:
+                with self._scrub_lock:
+                    self._verify_loop_running = False
+                logger.info("background verification stopped")
+
+        threading.Thread(target=_loop, daemon=True, name="verify-local").start()
+        return {"status": "scheduled", "pending": pending}
+
+    def _acquire_scrub_flag(self, timeout_s: float = 600.0) -> bool:
+        """取 scrub 运行标志（与 trigger_scrub / trigger_scrub_background 互斥）。"""
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            with self._scrub_lock:
+                if not self._scrub_running:
+                    self._scrub_running = True
+                    return True
+            time.sleep(1.0)
+        return False

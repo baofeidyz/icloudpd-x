@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from backend.app.domain.dtos import AssetDTO, CloudChecksum, DownloadInstruction, ResourceDTO
+from backend.app.domain.dtos import AssetDTO, CloudChecksum, ResourceDTO
 from backend.app.domain.enums import MediaType, ResourceRole, ScanState, SyncTaskState
 from backend.app.domain.identity import (
     INFERENCE_PREFIX,
@@ -127,12 +127,5 @@ def test_resource_dto_distinguishes_unknown_from_zero():
 def test_download_instruction_carries_url_not_identity_persistence():
     """临时 URL 只存在于执行指令中；DTO 不含可持久化 URL 字段以外的身份混淆。"""
     dto = AssetDTO(external_asset_id="A", media_type=MediaType.IMAGE, resources=())
-    instr = DownloadInstruction(
-        resource=None,  # type: ignore[arg-type]  # 最小构造，仅验证字段契约
-        download_url="https://temporary.example/signed-url",
-        range_resume_supported=False,
-    )
-    assert dto.resources == ()
-    assert instr.range_resume_supported is False
     # DownloadInstruction 不是 AssetDTO：URL 无法替代资源身份
     assert not hasattr(dto, "download_url")

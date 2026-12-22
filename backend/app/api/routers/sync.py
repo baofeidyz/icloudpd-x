@@ -77,6 +77,9 @@ def register(app, ctx: ApiContext):
             "sync_paused": container.sync_control.is_paused(),
             # 同步是否至少成功启动过一次（前端区分「暂停中→恢复同步」与「从未启动→开始同步」）
             "sync_ever_started": container.sync_control.ever_started,
+            # 本地索引文件的默认后台哈希核验：是否在跑 + 剩余待核验数
+            "verify_running": container.verification_running(),
+            "verify_pending": container.pending_verification_count(),
             "scan_in_progress": container.scan_in_progress(),
             "active_tasks": active_tasks,
             "queue": {

@@ -60,6 +60,21 @@
       <Value>Asia/Shanghai</Value>
       <Mode/>
     </Variable>
+    <Variable>
+      <Name>HTTPS_PROXY</Name>
+      <Value/>
+      <Mode/>
+    </Variable>
+    <Variable>
+      <Name>HTTP_PROXY</Name>
+      <Value/>
+      <Mode/>
+    </Variable>
+    <Variable>
+      <Name>NO_PROXY</Name>
+      <Value/>
+      <Mode/>
+    </Variable>
   </Environment>
   <Config Name="WebUI 端口" Target="7788" Default="7788" Mode="tcp" Description="容器内外统一 7788（可改）" Type="Port" Display="always" Required="true" Mask="false">7788</Config>
   <Config Name="Config" Target="/config" Default="/mnt/user/appdata/icloudpd-x/config" Mode="rw" Description="配置与认证会话（含 Apple ID 凭据文件，权限受限）；建议放 appdata/缓存池" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/icloudpd-x/config</Config>
@@ -68,4 +83,7 @@
   <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="运行用户 UID（Unraid 默认 99 = nobody，需与 /photos 属主一致）" Type="Variable" Display="always" Required="false" Mask="false">99</Config>
   <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="运行组 GID（Unraid 默认 100 = users）" Type="Variable" Display="always" Required="false" Mask="false">100</Config>
   <Config Name="TZ" Target="TZ" Default="Asia/Shanghai" Mode="" Description="时区" Type="Variable" Display="always" Required="false" Mask="false">Asia/Shanghai</Config>
+  <Config Name="HTTPS_PROXY" Target="HTTPS_PROXY" Default="" Mode="" Description="出站代理（可选）：所在网络无法直连 Telegram 时填写，如 http://192.168.1.10:7890（须从容器内可达，勿用 127.0.0.1）。留空 = 直连。设置后 Telegram 渠道自动经代理连接。" Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="HTTP_PROXY" Target="HTTP_PROXY" Default="" Mode="" Description="HTTP 出站代理（可选）：一般只需填 HTTPS_PROXY；留空 = 直连。" Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="NO_PROXY" Target="NO_PROXY" Default="localhost,127.0.0.1,::1,icloudpd-x,.local,.ts.net,.tailscale.com,.tailscale.io,100.64.0.0/10,100.100.100.100,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,.icloud.com,.icloud.com.cn,.icloud-content.com,.apple.com,.apple.com.cn" Mode="" Description="不经代理的地址（逗号分隔）。留空 = 自动使用默认排除表（点 Default 可查看）：本机回环 / 内置 Tailscale 与 tailnet / 内网段 / Apple·iCloud 直连——即代理只承载 Telegram 流量，不干扰 Tailscale，iCloud 同步不改道。自行填写则原样生效。" Type="Variable" Display="advanced" Required="false" Mask="false"/>
 </Container>

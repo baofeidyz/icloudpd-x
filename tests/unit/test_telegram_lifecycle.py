@@ -712,3 +712,254 @@ def test_out_of_whitelist_command_no_state_change():
     assert reply is not None and "未知命令" in reply
     container.start_scan.assert_not_called()
     assert container.sync_control.is_paused() is False
+
+
+# ---------- 轮询失败处理：原因分类 / 有界退避 / 自动恢复 / ok:false ----------
+
+
+class ScriptedTransport(FakeTransport):
+    """按脚本依次抛异常 / 返回数据，并记录每次 get_updates 调用时刻（验证退避节奏）。"""
+
+    def __init__(self, token: str, script: list, error_after: Exception | None = None) -> None:
+        super().__init__(token)
+        self.script = list(script)
+        self.error_after = error_after
+        self.call_times: list[float] = []
+
+    def get_updates(self, offset: int, timeout: int) -> dict:
+        self.call_times.append(time.monotonic())
+        self.calls += 1
+        if self.script:
+            step = self.script.pop(0)
+            if isinstance(step, Exception):
+                raise step
+            return step
+        if self.error_after is not None:
+            raise self.error_after
+        return {"result": []}
+
+
+def _make_retry_channel(transport, base: float = 0.02, cap: float = 0.08) -> TelegramChannel:
+    return TelegramChannel(
+        make_container(),
+        TOKEN,
+        [42],
+        poll_timeout=1,
+        transport=transport,
+        clock=lambda: 1_000_000.0,
+        retry_base=base,
+        retry_max=cap,
+    )
+
+
+def test_classify_poll_error_orders_subclasses_before_parents():
+    """原因码按 isinstance 顺序归类：ConnectTimeout 同时是 ConnectionError/Timeout，须先判。"""
+    from backend.app.channel.telegram import TelegramApiError, classify_poll_error
+
+    E = requests.exceptions
+    assert classify_poll_error(TelegramApiError(401)) == "api"
+    assert classify_poll_error(E.ProxyError("x")) == "proxy"
+    assert classify_poll_error(E.ConnectTimeout("x")) == "connect_timeout"
+    assert classify_poll_error(E.SSLError("x")) == "tls"
+    assert classify_poll_error(E.ConnectionError("x")) == "connection"
+    assert classify_poll_error(E.ReadTimeout("x")) == "timeout"
+    # 畸形 / 协议不支持的代理地址：InvalidURL（含子类 InvalidProxyURL）与 InvalidSchema 不是
+    # ConnectionError 子类，须单独归为 proxy_config（否则畸形代理显示成"未知错误"）
+    assert classify_poll_error(E.InvalidURL("Proxy URL had unsupported scheme foo")) == "proxy_config"
+    assert classify_poll_error(E.InvalidProxyURL("Please check proxy URL.")) == "proxy_config"
+    assert classify_poll_error(E.InvalidSchema("Missing dependencies for SOCKS support.")) == "proxy_config"
+    assert classify_poll_error(E.HTTPError("x")) == "http"
+    assert classify_poll_error(E.JSONDecodeError("x", "{}", 0)) == "bad_response"
+    assert classify_poll_error(RuntimeError("x")) == "unknown"
+
+
+def test_poll_error_snapshot_exposes_readable_kind_not_message():
+    """快照含稳定原因码 kind（供前端本地化）；异常消息体（含 /bot<token>/ 路径）绝不进入。"""
+    import json
+
+    err = requests.exceptions.ConnectTimeout(
+        f"HTTPSConnectionPool(host='api.telegram.org', port=443): url: /bot{TOKEN}/getUpdates"
+    )
+    channel = make_channel(transport=FakeTransport(TOKEN, error=err))
+    channel.start()
+    try:
+        assert wait_until(lambda: channel.last_poll_error is not None)
+    finally:
+        channel.stop()  # 默认退避 10s：stop 经 _stop_event.wait 立即返回，不受退避影响
+    rec = channel.status_snapshot()["last_poll_error"]
+    assert rec["kind"] == "connect_timeout"
+    assert rec["type"] == "ConnectTimeout"  # 类名仍保留作技术细节（title 提示），不再是主文案
+    assert rec["failures"] >= 1
+    assert 10 <= rec["retry_in"] <= 60  # 默认退避表 10s→60s
+    dumped = json.dumps(rec)
+    assert TOKEN not in dumped and "api.telegram.org" not in dumped
+    assert channel.status_snapshot()["proxy_configured"] is None  # fake transport 无探测 → 未知
+
+
+def test_status_snapshot_reports_proxy_configured_from_transport():
+    transport = FakeTransport(TOKEN)
+    transport.proxy_configured = lambda: True
+    assert make_channel(transport=transport).status_snapshot()["proxy_configured"] is True
+
+
+def test_poll_loop_backs_off_and_recovers():
+    """连续连接失败：退避 base→2×→4×（封顶），线程不退出；成功后计数复位、再失败回到 base。"""
+    E = requests.exceptions
+    transport = ScriptedTransport(
+        TOKEN,
+        script=[
+            E.ConnectTimeout("t1"),
+            E.ConnectTimeout("t2"),
+            E.ConnectTimeout("t3"),
+            {"result": []},  # 网络/代理恢复
+            E.ConnectTimeout("t4"),
+            {"result": []},
+        ],
+    )
+    channel = _make_retry_channel(transport, base=0.05, cap=0.2)
+    channel.start()
+    try:
+        assert wait_until(lambda: len(transport.call_times) >= 6, timeout=8.0)
+        assert channel.is_running()
+        assert channel.last_poll_error is None  # 最终成功 → 错误清空
+    finally:
+        channel.stop()
+    t = transport.call_times
+    d1, d2, d3, d5 = t[1] - t[0], t[2] - t[1], t[3] - t[2], t[5] - t[4]
+    assert d1 >= 0.045 and d2 >= 0.095 and d3 >= 0.195  # 10→20→40 的指数节奏（这里 0.05/0.1/0.2）
+    assert d3 < 0.6  # 封顶在 cap：第 3 次本应 4×base=0.2，即 cap，不再翻倍
+    assert d5 < 0.19  # 成功后计数复位：再次失败回到 base（未复位则会等 cap=0.2）
+
+
+def test_poll_failure_counter_caps_and_log_level_drops(caplog):
+    """重复失败：failures 累加、retry_in 封顶；日志首次 WARNING、其后降 INFO（不刷屏）、无 token。"""
+    transport = ScriptedTransport(TOKEN, script=[], error_after=requests.exceptions.ConnectTimeout("x"))
+    channel = _make_retry_channel(transport, base=0.01, cap=0.02)
+    with caplog.at_level(logging.INFO, logger="backend.app.channel.telegram"):
+        channel.start()
+        try:
+            assert wait_until(
+                lambda: channel.last_poll_error is not None and channel.last_poll_error["failures"] >= 3
+            )
+            rec = dict(channel.last_poll_error)
+        finally:
+            channel.stop()
+    assert rec["kind"] == "connect_timeout"
+    assert rec["retry_in"] == pytest.approx(0.02)
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1  # 同一原因只告警一次
+    assert sum(1 for r in caplog.records if "consecutive failures" in r.getMessage()) >= 3
+    assert TOKEN not in caplog.text
+
+
+def test_stop_is_responsive_during_backoff():
+    """退避等待经 _stop_event.wait：默认 10s→60s 的长退避期间 stop 仍即时返回。"""
+    transport = ScriptedTransport(TOKEN, script=[], error_after=requests.exceptions.ConnectTimeout("x"))
+    channel = make_channel(transport=transport)
+    channel.start()
+    assert wait_until(lambda: channel.last_poll_error is not None)
+    started = time.monotonic()
+    assert channel.stop(timeout=3) is True
+    assert time.monotonic() - started < 3
+
+
+def test_command_menu_registered_after_network_recovers():
+    """启动时断网 → setMyCommands 失败；轮询首次成功后自动补注册，成功后不再重复。"""
+    import time as _time
+
+    class FlakyMenuTransport(MenuTransport):
+        def __init__(self) -> None:
+            super().__init__(TOKEN)
+            self.online = False
+
+        def set_my_commands(self, commands: list[dict[str, str]]) -> bool:
+            super().set_my_commands(commands)
+            if not self.online:
+                raise requests.exceptions.ConnectTimeout("offline")
+            return True
+
+    transport = FlakyMenuTransport()
+    channel = make_channel(transport=transport)
+    channel.start()
+    try:
+        assert wait_until(lambda: transport.menu_calls)  # 启动时已尝试（当时离线 → 失败）
+        transport.online = True
+        assert wait_until(lambda: len(transport.menu_calls) >= 2)  # 轮询成功后补注册
+        n = len(transport.menu_calls)
+        _time.sleep(0.3)
+        assert len(transport.menu_calls) == n  # 注册成功后不再重复
+    finally:
+        channel.stop()
+
+
+def test_telegram_ok_false_is_poll_error_not_silent_success():
+    """getUpdates 返回 ok:false（如 401 token 失效）→ 记为 api 原因并退避重试，而非显示运行中。"""
+    import json
+
+    calls = {"n": 0}
+
+    def get_updates(offset: int, timeout: int) -> dict:
+        calls["n"] += 1
+        return {"ok": False, "error_code": 401, "description": "Unauthorized"}
+
+    transport = FakeTransport(TOKEN)
+    transport.get_updates = get_updates
+    channel = _make_retry_channel(transport, base=0.01, cap=0.02)
+    channel.start()
+    try:
+        assert wait_until(lambda: channel.last_poll_error is not None and calls["n"] >= 3)
+        rec = dict(channel.last_poll_error)
+        assert channel.is_running()
+    finally:
+        channel.stop()
+    assert (rec["kind"], rec["error_code"], rec["type"]) == ("api", 401, "TelegramApiError")
+    assert "Unauthorized" not in json.dumps(rec)  # description 不进快照（D6 保守口径）
+
+
+# ---------- 代理设置相关失败：畸形代理可读且不停止；代理凭证绝不落日志/快照 ----------
+
+def test_malformed_proxy_url_is_readable_and_loop_keeps_retrying():
+    """代理地址协议不支持（requests InvalidURL）→ 原因码 proxy_config，线程存活并继续退避重试。"""
+    err = requests.exceptions.InvalidURL(
+        "Proxy URL had unsupported scheme foo, should use http:// or https://"
+    )
+    transport = ScriptedTransport(TOKEN, script=[], error_after=err)
+    channel = _make_retry_channel(transport, base=0.01, cap=0.02)
+    channel.start()
+    try:
+        assert wait_until(
+            lambda: channel.last_poll_error is not None and channel.last_poll_error["failures"] >= 3
+        )
+        rec = dict(channel.last_poll_error)
+        assert channel.is_running()  # 既不崩溃也不永久停止
+    finally:
+        channel.stop()
+    assert (rec["kind"], rec["type"]) == ("proxy_config", "InvalidURL")
+    assert rec["retry_in"] == pytest.approx(0.02)
+
+
+def test_proxy_credentials_and_token_never_logged_or_exposed(caplog):
+    """requests 异常消息体可能同时含 /bot<token>/ 路径与代理凭证：日志与快照都只含类名/原因码。"""
+    import json
+
+    secret = "S3cretPass"
+    err = requests.exceptions.ProxyError(
+        f"HTTPSConnectionPool(host='api.telegram.org', port=443): Max retries exceeded with url: "
+        f"/bot{TOKEN}/getUpdates (Caused by ProxyError('Cannot connect to proxy.')); "
+        f"proxy_url: http://alice:{secret}@10.0.0.1:8080"
+    )
+    transport = ScriptedTransport(TOKEN, script=[], error_after=err)
+    channel = _make_retry_channel(transport, base=0.01, cap=0.02)
+    with caplog.at_level(logging.DEBUG, logger="backend.app.channel.telegram"):
+        channel.start()
+        try:
+            assert wait_until(
+                lambda: channel.last_poll_error is not None and channel.last_poll_error["failures"] >= 2
+            )
+            snap = json.dumps(channel.status_snapshot())
+        finally:
+            channel.stop()
+    assert channel.last_poll_error["kind"] == "proxy"
+    for leaked in (secret, "alice", TOKEN, TOKEN_SUFFIX):
+        assert leaked not in caplog.text
+        assert leaked not in snap

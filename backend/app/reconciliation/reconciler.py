@@ -216,6 +216,17 @@ class Reconciler:
                 task_id=resource.id,
             )
 
+        # 本地索引命中、等待后台哈希核验的文件：文件在盘上且大小与云端一致（上方已核对），
+        # 不排队下载（否则历史文件被整批重下）。核验失败由 scrub 隔离并生成修复任务。
+        if all(
+            f.verify_level == VerifyLevel.SIZE_MATCH.value and f.sha256 is None
+            for f in active_files
+        ):
+            return ReconcileResult(
+                **base, result=DiffResultType.UNVERIFIED,
+                detail="name+size matched local file pending background verification",
+            )
+
         return ReconcileResult(
             **base, result=DiffResultType.UNVERIFIED,
             detail=f"verify level {[f.verify_level for f in active_files]} below {self.min_level.value}",

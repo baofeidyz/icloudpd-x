@@ -455,3 +455,24 @@ def test_transfer_verified_resource_not_counted_as_size_match_only(env):
 
     ev = evaluator(env).evaluate(1)
     assert ev.size_match_only_resources == 0
+
+
+def test_on_disk_progress_counts_size_match_but_complete_stays_strict(env):
+    """展示进度口径：SIZE_MATCH（本地索引、待后台核验）计入 on_disk 分子；
+    complete 判定仍只认已核验分子。"""
+    env["add_run"](1, observed=2, digest="D1")
+    env["add_asset"](1, "a1")
+    env["add_asset"](2, "a2")
+    env["add_resource"](11, "r1")
+    env["add_resource"](12, "r2")
+    env["link"](1, 11)
+    env["link"](2, 12)
+    env["add_local"](11, 100)  # 已核验
+    env["add_local"](12, 100, level=VerifyLevel.SIZE_MATCH, sha=None)  # 待核验
+
+    ev = evaluator(env).evaluate(1)
+    assert (ev.asset_complete, ev.resource_complete) == (1, 1)
+    assert (ev.asset_on_disk, ev.resource_on_disk) == (2, 2)
+    assert ev.complete is False
+    s = ev.summary()
+    assert (s["asset_on_disk"], s["resource_on_disk"]) == (2, 2)

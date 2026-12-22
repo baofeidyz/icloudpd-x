@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.domain.enums import LocalFileState, VerifyLevel
 from backend.app.domain.path_policy import validate_relative_path
+from backend.app.downloads.verifier import trusted_sha256_checksum
 from backend.app.jobs.queue import TaskQueue
 from backend.app.persistence.models import LocalFile, StorageRoot
 
@@ -98,6 +99,8 @@ class ScrubService:
                 outcome = self._check_file(session, lf)
                 if outcome == "corrupt":
                     report.corrupt.append(lf.id)
+                elif outcome == "fast":
+                    report.fast_screen_hit += 1
                 elif outcome == "promoted":
                     report.promoted += 1
                 elif outcome == "missing":
@@ -113,7 +116,7 @@ class ScrubService:
         return report
 
     def _check_file(self, session: Session, lf: LocalFile) -> str:
-        """返回 ok / corrupt / missing / promoted。"""
+        """返回 ok / fast（快速筛查命中）/ corrupt / missing / promoted。"""
         root = session.get(StorageRoot, lf.storage_root_id)
         if root is None:
             return "missing"
@@ -134,7 +137,7 @@ class ScrubService:
         if lf.mtime_ns is not None and stat.st_mtime_ns == lf.mtime_ns and (
             lf.size_bytes is None or stat.st_size == lf.size_bytes
         ):
-            return "ok"
+            return "fast"
 
         actual = _sha256_of_file(path)
 
@@ -158,6 +161,7 @@ class ScrubService:
         - 磁盘大小与云端期望不符（索引后被改动）→ 内容不可信，CORRUPT + 隔离。
         - 已有基线的行走上方原路径，行为不变。
         """
+        from backend.app.domain.dtos import CloudChecksum
         from backend.app.persistence.models import CloudResource
 
         resource = session.get(CloudResource, lf.resource_id)
@@ -171,11 +175,13 @@ class ScrubService:
             return "ok"
 
         digest = _sha256_of_file(path)
-        cloud = (
-            resource.checksum_value
-            if resource.checksum_value and resource.checksum_verified_semantics
-            else None
-        )
+        # 只有「语义已验证且算法为 SHA-256」的云端校验值才可与本地摘要比较（同 verify_transfer）：
+        # 算法不符时硬比会把全部已有文件误判为 CORRUPT 并隔离重下
+        cloud = trusted_sha256_checksum(CloudChecksum(
+            algorithm=resource.checksum_algorithm or "",
+            value=resource.checksum_value or "",
+            verified_semantics=bool(resource.checksum_verified_semantics),
+        ))
         if cloud is not None and digest != cloud:
             self._quarantine(session, lf, path)
             return "corrupt"

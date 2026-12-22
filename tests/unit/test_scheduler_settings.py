@@ -18,11 +18,6 @@ def settings_store() -> dict:
     return {}
 
 
-def _fake_container(settings_store: dict) -> MagicMock:
-    container = MagicMock()
-    return container
-
-
 def _source(settings_store: dict):
     def _read(_container) -> dict:
         return {

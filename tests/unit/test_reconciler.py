@@ -281,3 +281,39 @@ def test_remote_removed_same_account_still_marked(env):
 
     plan = Reconciler(env["session_factory"], TaskQueue(env["session_factory"])).build_plan(1)
     assert plan.remote_removed_resource_ids == [209]  # 库 1 历史资源，不含库 2 的 302
+
+
+def test_indexed_file_awaiting_verification_not_requeued(env):
+    """本地索引命中（SIZE_MATCH、无哈希基线、文件在盘且大小一致）→ 不排队下载：
+    由后台哈希核验定基线；核验通过后按 VERIFIED 跳过。"""
+    from backend.app.reconciliation.reconciler import Reconciler
+
+    rec = Reconciler(env["session_factory"], TaskQueue(env["session_factory"]))
+    plan = rec.build_plan(1)
+    r = result_of(plan, 205)
+    assert r.result == DiffResultType.UNVERIFIED
+    assert r.task_id is None
+    assert 205 not in plan.task_resource_ids
+
+    # 后台核验完成（有基线、升级 TRANSFER_VERIFIED）→ VERIFIED
+    import hashlib
+
+    from sqlalchemy import select
+
+    with Session(env["engine"]) as s, s.begin():
+        lf = s.scalars(select(LocalFile).where(LocalFile.resource_id == 205)).one()
+        lf.sha256 = hashlib.sha256(b"x" * 100).hexdigest()
+        lf.verify_level = VerifyLevel.TRANSFER_VERIFIED.value
+    plan = rec.build_plan(1)
+    assert result_of(plan, 205).result == DiffResultType.VERIFIED
+
+
+def test_indexed_file_gone_from_disk_still_requeued(env):
+    """索引记录在、文件已不在盘上 → 仍按 MISSING 下载（跳过只对盘上真实存在的文件）。"""
+    (env["storage"] / "unv.jpg").unlink()
+    from backend.app.reconciliation.reconciler import Reconciler
+
+    rec = Reconciler(env["session_factory"], TaskQueue(env["session_factory"]))
+    plan = rec.build_plan(1)
+    assert result_of(plan, 205).result == DiffResultType.MISSING
+    assert 205 in plan.task_resource_ids

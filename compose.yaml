@@ -19,6 +19,16 @@ services:
       TZ: Asia/Shanghai
       PUID: '1000'
       PGID: '1000'
+      # —— 出站代理（可选，默认直连，行为与不配置时完全一致）——
+      # 所在网络无法直连 Telegram（api.telegram.org）时设置标准代理变量；Telegram Bot API 请求
+      # 走它，WebUI 无需其他配置。代理地址须从容器内可达：宿主机上的代理写
+      # http://<宿主机局域网IP>:端口，勿用 127.0.0.1。
+      # NO_PROXY 留空即可：入口脚本会补默认排除表（本机回环 / Tailscale 与 tailnet / 内网 /
+      # Apple·iCloud），使代理只承载 Telegram 流量——不干扰内置 Tailscale，iCloud 同步保持直连。
+      # 自己填写则原样生效（想让 Tailscale 也走代理就删掉对应条目）。
+      # HTTPS_PROXY: 'http://192.168.1.10:7890'
+      # HTTP_PROXY: 'http://192.168.1.10:7890'
+      # NO_PROXY: ''
       # —— 机密加密主密钥（可选，推荐）——
       # 设置后 Apple ID 密码等机密以 AES-256-GCM 加密落盘，且密钥不进挂载目录，
       # 可防「整个 /config 目录被拖走」；不设置则自动生成 /config/master.key（0600），

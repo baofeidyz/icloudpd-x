@@ -23,7 +23,7 @@ frontend/tsconfig.tsbuildinfo
 # Local dev runtime state（含真实凭据密文/主密钥/数据库，绝不入库）
 .dev/
 
-# 本地工作流（Claude Code / OpenSpec）与内部规格文档，不公开
+# 本地工作流（OpenSpec）与内部规格文档，不公开
 .claude/
 icloud-backup-spec.md
 

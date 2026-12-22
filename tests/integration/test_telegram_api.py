@@ -149,7 +149,7 @@ def test_status_shape_and_mask(env):
     status = env.client.get("/api/v1/telegram/status").json()
     assert set(status) == {
         "configured", "token_masked", "config_source", "running",
-        "allowed_chats", "last_poll_error", "last_inbound_at",
+        "allowed_chats", "last_poll_error", "last_inbound_at", "proxy_configured",
     }
     assert status["configured"] is False
     assert status["token_masked"] is None
