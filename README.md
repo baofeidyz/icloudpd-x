@@ -111,8 +111,10 @@ Open `http://127.0.0.1:7788`. **For Unraid deployment see [docs/deployment-unrai
      them either, see [issue #948](https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues/948))
 3. Dashboard → Scan now → download tasks are generated automatically and syncing starts.
    Scanning also indexes **files already on disk** in the backup directory: matches (by
-   filename + size) appear on the "On disk (unverified)" card; run "Re-verify" to hash
-   them into the completion rate — pre-existing files are not re-downloaded.
+   filename + size) count toward the completion rates and are hash-verified automatically
+   in the background — pre-existing files are not re-downloaded; ones that fail verification
+   are quarantined and downloaded again. The "Verified backup" status still requires
+   verification to pass.
 4. When all tasks finish, a confirmation scan is triggered automatically. Only after two
    consecutive identical scans and all verifications passing does the system show
    **"Verified backup (scope / point-in-time / verification level)"** — the only "done" wording this system ever uses
@@ -219,6 +221,8 @@ environment:
 | `TAILSCALE_USERSPACE` | `true` | Userspace-networking by default: **no `/dev/net/tun` or NET_ADMIN needed** (works on Unraid). Set `false` for kernel tun (requires `cap_add: NET_ADMIN` + `/dev/net/tun` mapping, see compose.yaml comments) |
 | `TAILSCALE_SERVE` | `true` | After login, automatically `tailscale serve` so the WebUI is exposed to the tailnet over HTTPS; failure warns but doesn't block. **builtin mode only** (in external mode, serve is managed by the host plugin; the container port is reachable via the node's Tailnet IP) |
 | `TAILSCALE_SERVE_PORT` | same as `PORT` (7788) | Target port that serve proxies to |
+| `HTTPS_PROXY` / `HTTP_PROXY` | empty (direct) | Outbound proxy (optional): set when Telegram (`api.telegram.org`) is unreachable from your network; the Telegram channel then connects through it. The address must be reachable from inside the container (not `127.0.0.1`) |
+| `NO_PROXY` | empty = default bypass list | Hosts that bypass the proxy. When left empty the entrypoint applies a default list: loopback / built-in Tailscale and the tailnet / private ranges / Apple·iCloud — so the proxy only carries Telegram traffic and **does not interfere with Tailscale** or iCloud syncing. A value you set is used verbatim (see `docs/deployment-unraid.md`) |
 
 **Unraid Tailscale plugin**: Unraid 7 / the official plugin's "Use Tailscale" toggle mounts
 the host plugin's `tailscaled.sock` into the container (same path as this container);

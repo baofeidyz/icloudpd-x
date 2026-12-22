@@ -98,9 +98,9 @@ docker compose up -d --build
    - 账户需开启「设置 > Apple ID > iCloud > **在网络上访问 iCloud 数据**」并**关闭高级数据保护（ADP）**，否则 Apple 返回 ACCESS_DENIED（上游要求）
    - 登录须使用 **Apple ID 主密码**，且账户已开启双重认证（2FA）；**App 专用密码不适用于 iCloud 照片，无法登录**（上游 icloudpd 同样不支持，见 [issue #948](https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues/948)）
 3. 仪表盘 → 立即扫描 → 自动生成下载计划并开始同步
-   （扫描同时会索引备份目录中**已有的文件**：按文件名+大小匹配后显示在
-   「本地已有（未核验）」卡片；点「重新校验」逐个哈希核验后计入完成度，
-   已有的历史文件不会被重新下载）
+   （扫描同时会索引备份目录中**已有的文件**：按文件名+大小匹配到的即计入完成度，
+   并由后台自动逐批做哈希核验，已有的历史文件不会被重新下载；核验不通过的
+   会被隔离并重新下载。顶部「已验证备份」仍以核验结果为准）
 4. 全部任务完成后系统自动触发确认扫描；两次扫描一致且全部校验达标后才显示
    **"已验证备份（范围 / 时间点 / 校验等级）"**——这是本系统唯一的"完成"表述
 
@@ -193,6 +193,8 @@ environment:
 | `TAILSCALE_USERSPACE` | `true` | 默认 userspace-networking 模式，**无需 `/dev/net/tun` 与 NET_ADMIN**（Unraid 可用）。设 `false` 切换内核 tun（需 `cap_add: NET_ADMIN` + `/dev/net/tun` 设备映射，见 compose.yaml 注释） |
 | `TAILSCALE_SERVE` | `true` | 登录成功后自动 `tailscale serve`，WebUI 以 HTTPS 暴露到 tailnet；失败仅警告不阻断。**仅 builtin 模式**（external 模式下 serve 由宿主机插件管理，容器端口可经节点 Tailnet IP 直达） |
 | `TAILSCALE_SERVE_PORT` | 与 `PORT` 一致（7788） | serve 代理的目标端口 |
+| `HTTPS_PROXY` / `HTTP_PROXY` | 空（直连） | 出站代理（可选）：所在网络无法直连 Telegram（api.telegram.org）时设置，Telegram 渠道自动经代理连接。地址须从容器内可达（勿用 `127.0.0.1`） |
+| `NO_PROXY` | 空 = 默认排除表 | 不经代理的地址。留空时入口脚本自动排除：本机回环 / 内置 Tailscale 与 tailnet / 内网段 / Apple·iCloud——代理只承载 Telegram 流量，**不干扰 Tailscale**，iCloud 同步保持直连。自行填写则原样生效（详见 `docs/deployment-unraid.md`） |
 
 **Unraid Tailscale 插件适配**：Unraid 7 / 官方插件的容器 "Use Tailscale" 开关会把宿主机
 插件的 `tailscaled.sock` 挂载进容器（路径与本容器一致），`TAILSCALE_MODE=auto` 会自动检测
