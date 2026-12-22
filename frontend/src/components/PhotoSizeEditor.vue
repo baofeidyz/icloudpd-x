@@ -18,8 +18,9 @@ const sizes = ref<Record<string, boolean>>({
   live_photo: true,
 })
 const busy = ref(false)
-const saved = ref(false)
 const error = ref('')
+// 最近一次从后端加载/保存成功的集合，用于 changed() 判断是否有未保存修改
+const loadedKeys = ref<Set<string>>(new Set())
 
 const KEYS = ['original', 'adjusted', 'alternative', 'medium', 'thumb', 'live_photo'] as const
 
@@ -32,6 +33,15 @@ function applySet(set: Set<string>) {
     thumb: set.has('thumb'),
     live_photo: set.has('live_photo'),
   }
+  loadedKeys.value = new Set(KEYS.filter((k) => sizes.value[k]))
+}
+
+// 是否有未保存的修改（供父级合并保存后的提示语区分「需重扫 / 仅布局」）
+function changed(): boolean {
+  const now = new Set(KEYS.filter((k) => sizes.value[k]))
+  if (now.size !== loadedKeys.value.size) return true
+  for (const k of now) if (!loadedKeys.value.has(k)) return true
+  return false
 }
 
 // GET /api/v1/photo-size 返回该账号生效集合；未配置 → 后端回默认
@@ -45,9 +55,9 @@ async function load() {
   }
 }
 
+// 保存由父级（CloudAuthView 的合并保存 saveAll）触发，本组件不再提供独立保存按钮
 async function save() {
   busy.value = true
-  saved.value = false
   error.value = ''
   try {
     const value = KEYS.filter((k) => sizes.value[k])
@@ -56,7 +66,6 @@ async function save() {
       sizes: value,
     })
     applySet(new Set(r.sizes ?? value))
-    saved.value = true
   } catch (e: any) {
     error.value = e.message || t('photoSize.saveFailed')
   } finally {
@@ -64,7 +73,7 @@ async function save() {
   }
 }
 
-defineExpose({ load })
+defineExpose({ load, save, changed, error })
 
 onMounted(load)
 </script>
@@ -100,8 +109,6 @@ onMounted(load)
     </div>
     <div class="ps-foot">
       <span class="ps-hint">{{ t('photoSize.hint') }}</span>
-      <span v-if="saved" class="ps-saved">{{ t('photoSize.saved') }}</span>
-      <button class="btn" :disabled="busy" @click="save">{{ busy ? '…' : t('scope.save') }}</button>
     </div>
     <div v-if="error" class="error-box" style="margin-top: 0.4rem">{{ error }}</div>
   </div>
@@ -130,5 +137,4 @@ onMounted(load)
   flex: 1; min-width: 12rem;
   font-size: 0.74rem; color: var(--text-dim); line-height: 1.5;
 }
-.ps-saved { font-size: 0.78rem; color: var(--ok); }
 </style>

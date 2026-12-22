@@ -244,6 +244,7 @@ const scopeFor = ref<number | null>(null)  // 正在编辑的账号
 const editorLoading = ref(false)           // 范围加载中（期间隐藏布局区 + 操作条，行为与拆分前一致）
 const scopeEd = ref<InstanceType<typeof ScopeEditor> | null>(null)
 const layoutEd = ref<InstanceType<typeof LayoutEditor> | null>(null)
+const photoSizeEd = ref<InstanceType<typeof PhotoSizeEditor> | null>(null)
 
 function toggleScopeEditor(accountId: number) {
   if (scopeFor.value === accountId) {
@@ -255,7 +256,7 @@ function toggleScopeEditor(accountId: number) {
   scopeFor.value = accountId
 }
 
-// 合并保存：范围（PUT /scope）+ 目录（PUT /storage-layout）一次提交。
+// 合并保存：范围（PUT /scope）+ 目录（PUT /storage-layout）+ 照片版本（PUT /photo-size）一次提交。
 // 范围校验失败（emptyScope）时跳过目录保存；任一失败都展示各自错误框，均成功才亮「已保存」。
 // 配置真实变更时后端会自动暂停同步（sync_paused），保存后提示用户显式恢复。
 const saveAllBusy = ref(false)
@@ -268,8 +269,10 @@ async function saveAll(accountId: number) {
   const r1 = await scopeEd.value?.save()
   let r2: { sync_paused?: boolean } | undefined
   if (!scopeEd.value?.error) r2 = await layoutEd.value?.save()
+  // 照片版本保存独立于范围/目录校验结果（互不依赖），失败由组件内错误框展示
+  await photoSizeEd.value?.save()
   saveAllBusy.value = false
-  if (!scopeEd.value?.error && !layoutEd.value?.error) {
+  if (!scopeEd.value?.error && !layoutEd.value?.error && !photoSizeEd.value?.error) {
     allSaved.value = true
     syncAutoPaused.value = !!(r1?.sync_paused || r2?.sync_paused)
   }
@@ -370,12 +373,16 @@ async function saveAll(accountId: number) {
       />
       <template v-if="!editorLoading">
         <LayoutEditor :ref="(el) => (layoutEd = el as any)" :account-id="acc.account_id" />
-        <!-- 备份照片版本（photo_size，按账号）：变更后需重新扫描 -->
-        <PhotoSizeEditor :account-id="acc.account_id" style="margin-top: 0.7rem" />
+        <!-- 备份照片版本（photo_size，按账号）：变更后需重新扫描；保存走底部合并保存 -->
+        <PhotoSizeEditor
+          :ref="(el) => (photoSizeEd = el as any)"
+          :account-id="acc.account_id"
+          style="margin-top: 0.7rem"
+        />
 
         <div class="scope-actions">
-          <span v-if="allSaved" class="saved-tip">{{ scopeEd?.changed() ? t('scope.savedAllRescan') : t('scope.savedAllLayoutOnly') }}</span>
-          <span v-else class="hint">{{ scopeEd?.changed() ? t('scope.saveAllHintRescan') : t('scope.saveAllHintLayoutOnly') }}</span>
+          <span v-if="allSaved" class="saved-tip">{{ (scopeEd?.changed() || photoSizeEd?.changed()) ? t('scope.savedAllRescan') : t('scope.savedAllLayoutOnly') }}</span>
+          <span v-else class="hint">{{ (scopeEd?.changed() || photoSizeEd?.changed()) ? t('scope.saveAllHintRescan') : t('scope.saveAllHintLayoutOnly') }}</span>
           <span v-if="allSaved && syncAutoPaused" class="paused-tip">{{ t('scope.savedPaused') }}</span>
           <button class="btn primary" :disabled="saveAllBusy" @click="saveAll(acc.account_id)">
             {{ t('scope.save') }}
