@@ -2,6 +2,9 @@
 #    勿将本服务（或任何单一副本）当作唯一备份。WebUI 未做公网加固，禁止将端口直接映射/
 #    转发到公网，远程访问请用内置 Tailscale 或反向代理 + HTTPS。按「现状」提供，不对数据丢失担责。
 # spec §13 建议基线：默认仅绑定本机回环；远程访问请走 HTTPS 反代或受信 VPN。
+# 提示：`docker compose up -d` 在容器创建后立即返回，不代表服务已可用（迁移/初始化
+# 仍在进行）。需要等 WebUI 真正就绪再返回，请用 `docker compose up -d --wait`——
+# 它会阻塞到容器 HEALTHCHECK（/health/ready）翻转为 healthy。
 services:
   icloud-backup:
     build: .

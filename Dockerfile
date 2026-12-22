@@ -70,8 +70,13 @@ RUN chmod +x /entrypoint.sh /run.sh \
     && chown -R icloudx:icloudx /config /database /photos
 
 EXPOSE 7788
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:7788/health/live || exit 1
+# 探针打 /health/ready（含 DB SELECT 1）：healthy = 进程活着且数据库可用，
+# 即「服务真正可用」；/health/live 只证明进程存活，uvicorn 一监听就 200，
+# 不足以判定服务可用。interval 收紧到 10s：uvicorn 监听后尽快翻转 healthy。
+# 注意 HEALTHCHECK 只影响 docker ps 的 (healthy) 标记与 `docker compose up --wait`，
+# 不影响 `docker compose up -d` 的返回时机（后者本就不等健康检查）。
+HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:7788/health/ready || exit 1
 
 # tini：正确转发 SIGTERM（stop_grace_period 内安全收尾）
 ENTRYPOINT ["/usr/bin/tini", "--", "/entrypoint.sh"]

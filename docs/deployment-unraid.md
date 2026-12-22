@@ -61,8 +61,11 @@ docker run -d \
 
 ```bash
 cd /mnt/user/apps/icloudpd-x
-docker compose pull && docker compose up -d
+docker compose pull && docker compose up -d --wait
 ```
+
+`--wait` 会阻塞到容器 HEALTHCHECK（`/health/ready`，含数据库探测）翻转为 healthy，
+即 WebUI 真正可用；不带它时命令立即返回，此时迁移/初始化可能仍在进行，稍等片刻再访问。
 
 首次启动后访问 `http://<unraid-ip>:7788`。
 
@@ -159,7 +162,8 @@ tailnet IP + 端口映射可达，此时无需任何容器内 Tailscale 配置�
 - 若想用内核 tun 模式（`TAILSCALE_USERSPACE=false`，支持容器出站访问 tailnet 其他设备），
   需额外 `cap_add: NET_ADMIN` 与 `/dev/net/tun` 设备映射（见 compose.yaml 注释）；
   仅需要远程访问 WebUI 时无需切换。
-- tailscale 登录状态不影响容器健康判定（HEALTHCHECK 仍打容器内 127.0.0.1:7788）。
+- tailscale 登录状态不影响容器健康判定（HEALTHCHECK 打容器内 `127.0.0.1:7788/health/ready`，
+  健康判定含数据库探测；docker ps 显示 `(healthy)` 即服务真正可用）。
 - 停止容器时 tailscaled 随容器退出；下次启动凭持久化状态自动重连。
 - builtin 模式下容器内 socket 会调整组权限（chgrp PGID + chmod 660）使降权后的服务进程
   可经 CLI 操作；external 模式的 socket 属宿主机文件，权限不足时 WebUI 会显示修复指引。
