@@ -35,7 +35,7 @@ from backend.app.persistence.repos import resource_metadata_json
 from backend.app.reconciliation.reconciler import Reconciler
 from backend.app.service.accounts import AccountsMixin
 from backend.app.service.pacing import PacingMixin
-from backend.app.service.runtime import AccountRuntime, SyncControl
+from backend.app.service.runtime import SCAN_LOG_SEQ_KEY, AccountRuntime, SyncControl
 from backend.app.service.scanning import ScanningMixin
 from backend.app.service.syncing import SyncingMixin
 
@@ -144,8 +144,34 @@ class ServiceContainer(AccountsMixin, ScanningMixin, SyncingMixin, PacingMixin):
         # account_id → 最近一次扫描的实时进度（含终态，直到下次扫描覆盖）
         self._scan_progress: dict[int, dict] = {}
         self._scan_logs: deque[dict] = deque(maxlen=500)  # 环形日志，seq 单调递增
-        self._scan_log_seq = 0
+        # seq 跨重启单调递增（KV 持久化）：前端按 seq 去重，重启归零会让开着
+        # 的页面把新日志全部判为"旧序号"丢弃（部署后日志只剩刷新可见）
+        self._scan_log_seq = self._restore_scan_log_seq()
         self._scan_progress_lock = threading.Lock()
+
+    def _restore_scan_log_seq(self) -> int:
+        from backend.app.persistence.models import Setting
+
+        try:
+            with self.session_factory() as session:
+                row = session.get(Setting, SCAN_LOG_SEQ_KEY)
+            return int(row.value) if row is not None and str(row.value).isdigit() else 0
+        except Exception:  # noqa: BLE001 —— 启动期读失败按 0 起（宁可重复不可丢序号）
+            return 0
+
+    def _persist_scan_log_seq(self) -> None:
+        """环形日志 seq 落 KV（扫描热路径调用，失败绝不影响扫描）。"""
+        from backend.app.persistence.models import Setting
+
+        try:
+            with self.session_factory() as session, session.begin():
+                row = session.get(Setting, SCAN_LOG_SEQ_KEY)
+                if row is None:
+                    session.add(Setting(key=SCAN_LOG_SEQ_KEY, value=str(self._scan_log_seq)))
+                else:
+                    row.value = str(self._scan_log_seq)
+        except Exception:  # noqa: BLE001
+            logger.debug("persist scan_log_seq failed", exc_info=True)
 
     def _photo_sizes_ui(self, account_id: int) -> list[str]:
         """photo_size 设置的 UI 口径（候选值列表）；回退链 legacy 全局键 → 默认。"""

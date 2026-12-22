@@ -30,6 +30,8 @@ class SyncControl:
 
 # Setting 表 KV 键（SyncingMixin.mark_sync_started 持久化 / ServiceContainer 启动时恢复）
 SYNC_EVER_STARTED_KEY = "sync.ever_started"
+# 环形扫描日志 seq（ServiceContainer 启动恢复 / 每条日志追加后持久化）
+SCAN_LOG_SEQ_KEY = "scan.log_seq"
 
 
 @dataclass

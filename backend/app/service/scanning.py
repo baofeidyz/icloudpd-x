@@ -521,6 +521,9 @@ class ScanningMixin:
                     **info,
                 }
                 self._scan_logs.append(log_entry)
+            # seq 落 KV（跨重启单调，锁外执行）：前端按 seq 去重，重启归零会让
+            # 开着页面的用户把重启后的新日志全部判为旧序号丢弃
+            self._persist_scan_log_seq()
             # 发布带 seq/time 的完整日志条目：SSE 客户端按 seq 去重并与环形回放同构
             self.hub.publish("scan_progress", log_entry)
 
