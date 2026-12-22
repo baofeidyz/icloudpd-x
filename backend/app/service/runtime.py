@@ -9,6 +9,10 @@ from dataclasses import dataclass, field
 @dataclass
 class SyncControl:
     paused: bool = False
+    # 显式同步是否至少成功启动过一次（KV 持久化，见 SyncingMixin.mark_sync_started）。
+    # 语义区分「暂停中」与「从未启动」：保存备份设置会自动暂停，但从未启动过的
+    # 部署不应显示「恢复同步」。
+    ever_started: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def set_paused(self, value: bool) -> None:
@@ -18,6 +22,14 @@ class SyncControl:
     def is_paused(self) -> bool:
         with self._lock:
             return self.paused
+
+    def mark_started(self) -> None:
+        with self._lock:
+            self.ever_started = True
+
+
+# Setting 表 KV 键（SyncingMixin.mark_sync_started 持久化 / ServiceContainer 启动时恢复）
+SYNC_EVER_STARTED_KEY = "sync.ever_started"
 
 
 @dataclass

@@ -171,7 +171,7 @@ def test_trigger_scrub_reentry_guard(tmp_path):
         entries.append(1)
         started.set()
         release.wait(5)
-        return SimpleNamespace(checked=3, corrupt=[], missing_on_disk=[], repair_task_ids=[])
+        return SimpleNamespace(checked=3, promoted=0, corrupt=[], missing_on_disk=[], repair_task_ids=[])
 
     container.scrub = SimpleNamespace(run=_slow_run)
 
@@ -200,3 +200,89 @@ def test_trigger_scrub_reentry_guard(tmp_path):
     # 运行结束后同步入口恢复正常执行
     assert container.trigger_scrub()["checked"] == 3
     assert len(entries) == 2
+
+
+# ---------- 本地索引行的基线建立（SIZE_MATCH → TRANSFER_VERIFIED 升级） ----------
+
+
+@pytest.fixture()
+def indexed_env(env):
+    """模拟本地索引产物：无基线（sha256=None / mtime_ns=None）的 SIZE_MATCH 行。"""
+    with Session(env["engine"]) as s, s.begin():
+        s.add(
+            LocalFile(
+                resource_id=401, storage_root_id=1, relative_path="indexed.jpg",
+                size_bytes=len(CONTENT), sha256=None,
+                verify_level=VerifyLevel.SIZE_MATCH.value, state="ACTIVE",
+                mtime_ns=None, verified_at=None,
+            )
+        )
+    (env["storage"] / "indexed.jpg").write_bytes(CONTENT)
+    return env
+
+
+def test_indexed_file_promoted_to_transfer_verified(indexed_env):
+    """无基线 SIZE_MATCH 行首次 scrub → 流式哈希定基线，升级 TRANSFER_VERIFIED。"""
+    report = ScrubService(indexed_env["session_factory"], TaskQueue(indexed_env["session_factory"])).run()
+    assert report.promoted == 1
+    assert report.corrupt == []
+    assert report.repair_task_ids == []
+    with Session(indexed_env["engine"]) as s:
+        lf = s.get(LocalFile, 1)
+        assert lf.verify_level == VerifyLevel.TRANSFER_VERIFIED.value
+        assert lf.sha256 == hashlib.sha256(CONTENT).hexdigest()
+        assert lf.mtime_ns is not None
+        assert lf.verified_at is not None
+        assert lf.state == LocalFileState.ACTIVE.value
+
+
+def test_indexed_file_promoted_with_trusted_checksum_to_remote_hash(indexed_env):
+    """云端可信 checksum 一致 → 升级到 REMOTE_HASH_VERIFIED。"""
+    with Session(indexed_env["engine"]) as s, s.begin():
+        res = s.get(CloudResource, 401)
+        res.checksum_value = hashlib.sha256(CONTENT).hexdigest()
+        res.checksum_verified_semantics = True
+    report = ScrubService(indexed_env["session_factory"], TaskQueue(indexed_env["session_factory"])).run()
+    assert report.promoted == 1
+    with Session(indexed_env["engine"]) as s:
+        assert s.get(LocalFile, 1).verify_level == VerifyLevel.REMOTE_HASH_VERIFIED.value
+
+
+def test_indexed_file_checksum_mismatch_quarantined(indexed_env):
+    """可信 checksum 不一致（名+大小同、内容不同）→ CORRUPT + 隔离 + 修复任务。"""
+    with Session(indexed_env["engine"]) as s, s.begin():
+        res = s.get(CloudResource, 401)
+        res.checksum_value = hashlib.sha256(b"DIFFERENT").hexdigest()
+        res.checksum_verified_semantics = True
+    report = ScrubService(indexed_env["session_factory"], TaskQueue(indexed_env["session_factory"])).run()
+    assert report.corrupt == [1]
+    assert report.promoted == 0
+    assert report.repair_task_ids
+    with Session(indexed_env["engine"]) as s:
+        lf = s.get(LocalFile, 1)
+        assert lf.state == LocalFileState.QUARANTINED.value
+        assert lf.verify_level == VerifyLevel.CORRUPT.value
+
+
+def test_indexed_file_size_changed_since_index_quarantined(indexed_env):
+    """索引后磁盘大小变了（与云端 expected_size 不符）→ 内容不可信 → CORRUPT。"""
+    (indexed_env["storage"] / "indexed.jpg").write_bytes(b"X" * (len(CONTENT) + 1))
+    report = ScrubService(indexed_env["session_factory"], TaskQueue(indexed_env["session_factory"])).run()
+    assert report.corrupt == [1]
+    assert report.promoted == 0
+
+
+def test_existing_baseline_behavior_unchanged(indexed_env):
+    """已有基线的行：快筛命中 → 不重算不升级（promoted==0，行为回归）。"""
+    import os
+
+    disk_mtime = (indexed_env["storage"] / "indexed.jpg").stat().st_mtime_ns
+    with Session(indexed_env["engine"]) as s, s.begin():
+        lf = s.get(LocalFile, 1)
+        lf.sha256 = hashlib.sha256(CONTENT).hexdigest()
+        lf.verify_level = VerifyLevel.TRANSFER_VERIFIED.value
+        lf.mtime_ns = disk_mtime
+    os.utime(indexed_env["storage"] / "indexed.jpg", ns=(disk_mtime, disk_mtime))
+    report = ScrubService(indexed_env["session_factory"], TaskQueue(indexed_env["session_factory"])).run()
+    assert report.promoted == 0
+    assert report.corrupt == []

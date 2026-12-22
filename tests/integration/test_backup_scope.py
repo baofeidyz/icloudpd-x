@@ -477,3 +477,36 @@ def test_out_of_scope_marking_keeps_files(client):
     # 完成判定按新范围：分母只有旅行的 2 个资源
     status = c.get("/api/v1/status", headers=headers).json()
     assert status["completion"]["denominators"]["resources"] == 2
+
+
+def test_ever_started_persistence_and_label_semantics(client):
+    """ever_started：从未启动同步时 status 报 sync_ever_started=false ——
+    前端据此显示「开始同步」而非「恢复同步」（即使自动暂停已置位）；
+    sync/start 成功（计划非空）才置位并跨重启持久；409 路径不置位。"""
+    c, container, _adapter = client
+    headers = login(c)
+
+    # 从未启动：pause 置位但 ever_started 仍 false（自动暂停 ≠ 曾启动）
+    r = c.post("/api/v1/sync/pause", headers=headers)
+    assert r.status_code == 200
+    st = c.get("/api/v1/status", headers=headers).json()
+    assert st["sync_paused"] is True
+    assert st["sync_ever_started"] is False
+
+    # 无成功扫描的 sync/start → 409，不置位
+    r = c.post("/api/v1/sync/start", json={}, headers=headers)
+    assert r.status_code == 409
+    st = c.get("/api/v1/status", headers=headers).json()
+    assert st["sync_ever_started"] is False
+
+    # 直接在容器层模拟一次成功启动（真实 start 需 COMPLETE 扫描装配，
+    # 已由其他用例覆盖；此处聚焦持久化语义）后置位 + 落库
+    container.mark_sync_started()
+    st = c.get("/api/v1/status", headers=headers).json()
+    assert st["sync_ever_started"] is True
+
+    # 跨重启持久：新容器（同 DB）读回 KV
+    from backend.app.service.core import ServiceContainer
+    url = str(container.session_factory.kw["bind"].url)
+    container2 = ServiceContainer(db_url=url)
+    assert container2.sync_control.ever_started is True

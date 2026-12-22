@@ -109,7 +109,10 @@ Open `http://127.0.0.1:7788`. **For Unraid deployment see [docs/deployment-unrai
    - Login requires the **primary Apple ID password** with two-factor authentication (2FA) enabled;
      **app-specific passwords do not work for iCloud Photos** (upstream icloudpd doesn't support
      them either, see [issue #948](https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues/948))
-3. Dashboard → Scan now → download tasks are generated automatically and syncing starts
+3. Dashboard → Scan now → download tasks are generated automatically and syncing starts.
+   Scanning also indexes **files already on disk** in the backup directory: matches (by
+   filename + size) appear on the "On disk (unverified)" card; run "Re-verify" to hash
+   them into the completion rate — pre-existing files are not re-downloaded.
 4. When all tasks finish, a confirmation scan is triggered automatically. Only after two
    consecutive identical scans and all verifications passing does the system show
    **"Verified backup (scope / point-in-time / verification level)"** — the only "done" wording this system ever uses

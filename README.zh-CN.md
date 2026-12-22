@@ -98,6 +98,9 @@ docker compose up -d --build
    - 账户需开启「设置 > Apple ID > iCloud > **在网络上访问 iCloud 数据**」并**关闭高级数据保护（ADP）**，否则 Apple 返回 ACCESS_DENIED（上游要求）
    - 登录须使用 **Apple ID 主密码**，且账户已开启双重认证（2FA）；**App 专用密码不适用于 iCloud 照片，无法登录**（上游 icloudpd 同样不支持，见 [issue #948](https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues/948)）
 3. 仪表盘 → 立即扫描 → 自动生成下载计划并开始同步
+   （扫描同时会索引备份目录中**已有的文件**：按文件名+大小匹配后显示在
+   「本地已有（未核验）」卡片；点「重新校验」逐个哈希核验后计入完成度，
+   已有的历史文件不会被重新下载）
 4. 全部任务完成后系统自动触发确认扫描；两次扫描一致且全部校验达标后才显示
    **"已验证备份（范围 / 时间点 / 校验等级）"**——这是本系统唯一的"完成"表述
 

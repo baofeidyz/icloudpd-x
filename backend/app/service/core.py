@@ -65,6 +65,14 @@ class ServiceContainer(AccountsMixin, ScanningMixin, SyncingMixin, PacingMixin):
         )
         self.hub = EventHub()
         self.sync_control = SyncControl()
+        # ever_started 跨重启恢复（KV）：从未显式启动过同步的部署不显示「恢复同步」
+        from backend.app.persistence.models import Setting
+        from backend.app.service.runtime import SYNC_EVER_STARTED_KEY
+
+        with self.session_factory() as session:
+            row = session.get(Setting, SYNC_EVER_STARTED_KEY)
+        if row is not None and row.value == "true":
+            self.sync_control.ever_started = True
         from backend.app.service.adapters import _default_fake_adapter
 
         self.adapter = adapter or _default_fake_adapter()

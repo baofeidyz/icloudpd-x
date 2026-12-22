@@ -23,12 +23,23 @@ from backend.app.persistence.models import LocalFile, StorageRoot
 
 logger = logging.getLogger(__name__)
 
+_HASH_BLOCK = 1 << 20  # 1 MiB：流式哈希块大小（绝不整读大文件）
+
+
+def _sha256_of_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(_HASH_BLOCK), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
 
 @dataclass
 class ScrubReport:
     checked: int = 0
     fast_screen_hit: int = 0
     confirmed_ok: int = 0
+    promoted: int = 0  # 无基线行首次哈希定基线升级（SIZE_MATCH → TRANSFER_VERIFIED）
     corrupt: list[int] = field(default_factory=list)  # local_file ids
     repair_task_ids: list[int] = field(default_factory=list)
     missing_on_disk: list[int] = field(default_factory=list)
@@ -87,6 +98,8 @@ class ScrubService:
                 outcome = self._check_file(session, lf)
                 if outcome == "corrupt":
                     report.corrupt.append(lf.id)
+                elif outcome == "promoted":
+                    report.promoted += 1
                 elif outcome == "missing":
                     report.missing_on_disk.append(lf.id)
 
@@ -100,7 +113,7 @@ class ScrubService:
         return report
 
     def _check_file(self, session: Session, lf: LocalFile) -> str:
-        """返回 ok / corrupt / missing。"""
+        """返回 ok / corrupt / missing / promoted。"""
         root = session.get(StorageRoot, lf.storage_root_id)
         if root is None:
             return "missing"
@@ -112,17 +125,18 @@ class ScrubService:
             session.commit()
             return "missing"
 
+        # 无基线行（本地索引的 SIZE_MATCH 等）→ 首次哈希定基线（见 _establish_baseline）
+        if lf.sha256 is None:
+            return self._establish_baseline(session, lf, path, stat)
+
         # 快速筛查：mtime/size 未变 → 跳过（优化，不作结论）
+        # 门槛 sha256 非空由上方分支保证：无基线行永不允许被 mtime 快筛放行
         if lf.mtime_ns is not None and stat.st_mtime_ns == lf.mtime_ns and (
             lf.size_bytes is None or stat.st_size == lf.size_bytes
         ):
             return "ok"
 
-        digest = hashlib.sha256()
-        with open(path, "rb") as f:
-            for block in iter(lambda: f.read(1 << 20), b""):
-                digest.update(block)
-        actual = digest.hexdigest()
+        actual = _sha256_of_file(path)
 
         if lf.sha256 is not None and actual != lf.sha256:
             # 字节校验失败 → CORRUPT：隔离异常原件（不删除），标记修复
@@ -133,6 +147,53 @@ class ScrubService:
         lf.verified_at = datetime.now(UTC)
         session.commit()
         return "ok"
+
+    def _establish_baseline(self, session: Session, lf: LocalFile, path: Path, stat) -> str:
+        """无基线行（本地索引 SIZE_MATCH 等）首次哈希定基线。返回 ok / promoted / corrupt。
+
+        - 云端可信 checksum（checksum_verified_semantics=True）存在 → 硬校验：
+          一致 → REMOTE_HASH_VERIFIED；不一致 → CORRUPT + 隔离（T10）。
+        - 无可信 checksum → 首次哈希即基线：TRANSFER_VERIFIED（spec §9）。
+          名+大小的启发式匹配由此升级为字节级核验，但绝不冒充 REMOTE_HASH_VERIFIED。
+        - 磁盘大小与云端期望不符（索引后被改动）→ 内容不可信，CORRUPT + 隔离。
+        - 已有基线的行走上方原路径，行为不变。
+        """
+        from backend.app.persistence.models import CloudResource
+
+        resource = session.get(CloudResource, lf.resource_id)
+        if resource is None:
+            # 资源不存在（异常数据）：仅按现有行为补 mtime/verified_at，不升级
+            digest = _sha256_of_file(path)
+            lf.sha256 = digest
+            lf.mtime_ns = stat.st_mtime_ns
+            lf.verified_at = datetime.now(UTC)
+            session.commit()
+            return "ok"
+
+        digest = _sha256_of_file(path)
+        cloud = (
+            resource.checksum_value
+            if resource.checksum_value and resource.checksum_verified_semantics
+            else None
+        )
+        if cloud is not None and digest != cloud:
+            self._quarantine(session, lf, path)
+            return "corrupt"
+        if resource.expected_size is not None and stat.st_size != resource.expected_size:
+            # 名+大小匹配是索引时刻的快照；哈希时刻大小已变 → 内容不可信
+            self._quarantine(session, lf, path)
+            return "corrupt"
+
+        lf.sha256 = digest
+        lf.verify_level = (
+            VerifyLevel.REMOTE_HASH_VERIFIED.value
+            if cloud is not None
+            else VerifyLevel.TRANSFER_VERIFIED.value
+        )
+        lf.mtime_ns = stat.st_mtime_ns
+        lf.verified_at = datetime.now(UTC)
+        session.commit()
+        return "promoted"
 
     def _quarantine(self, session: Session, lf: LocalFile, path: Path) -> None:
         root = session.get(StorageRoot, lf.storage_root_id)

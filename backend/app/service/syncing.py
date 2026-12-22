@@ -11,8 +11,8 @@ import time
 from sqlalchemy import select
 
 from backend.app.downloads.downloader import recover_orphans
-from backend.app.persistence.models import ScanRun, StorageRoot
-from backend.app.service.runtime import AccountRuntime
+from backend.app.persistence.models import ScanRun, Setting, StorageRoot
+from backend.app.service.runtime import SYNC_EVER_STARTED_KEY, AccountRuntime
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +59,20 @@ class SyncingMixin:
                 results[key] = run_id
         return results
 
+
+    def mark_sync_started(self) -> None:
+        """显式同步成功启动后调用：持久化 ever_started（幂等，跨重启诚实）。
+
+        仅在 sync/start 的计划非空检查通过后调用 —— 409 NO_SUCCESSFUL_SCAN
+        不置位（从未成功同步过的部署保持「开始同步」语义）。
+        """
+        self.sync_control.mark_started()
+        with self.session_factory() as session, session.begin():
+            row = session.get(Setting, SYNC_EVER_STARTED_KEY)
+            if row is None:
+                session.add(Setting(key=SYNC_EVER_STARTED_KEY, value="true"))
+            else:
+                row.value = "true"
 
     # ---------- 同步编排 ----------
 
@@ -195,5 +209,6 @@ class SyncingMixin:
             "checked": report.checked,
             "corrupt": len(report.corrupt),
             "missing": len(report.missing_on_disk),
+            "promoted": report.promoted,
             "repair_tasks": len(report.repair_task_ids),
         }

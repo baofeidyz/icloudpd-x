@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select, update
@@ -87,6 +88,10 @@ class ScanningMixin:
                     else:
                         pointers["last_scan_run_id"] = run_id
                     results[f"{runtime.account_id}:{target.external_library_id}"] = run_id
+                    # 本地索引：把备份目录中已有的文件按（名+大小）匹配本 run 资源集，
+                    # 写 SIZE_MATCH 行（不计完成度，由「重新校验」升级）。范围限定本
+                    # run 资源集合，不会被随后的 _mark_out_of_scope 标记。
+                    local_counts = self._index_local_files(runtime, target, run_id)
                     # 发布扫描终态事件（SSE + Telegram 共享）：结构化字段供双端
                     # 各自做本地化摘要（新增项数/预计占用由成员表对历史成功扫描求差）
                     with self.session_factory() as session:
@@ -118,6 +123,8 @@ class ScanningMixin:
                                 "duration_seconds": duration,
                                 "manifest_digest": run.manifest_digest,
                                 "error_code": run.error_code,
+                                "local_indexed": local_counts.indexed if local_counts else 0,
+                                "local_unmatched": local_counts.unmatched if local_counts else 0,
                             })
 
                     # 注意：扫描到此为止——只产出不可变清单，绝不自动生成同步计划/入队。
@@ -409,6 +416,43 @@ class ScanningMixin:
         except (TypeError, ValueError):
             return None
 
+    def _index_local_files(self, runtime: AccountRuntime, target, run_id: int):
+        """扫描后本地索引：备份目录已有文件 → SIZE_MATCH 行（返回 None = 不可索引）。
+
+        布局根解析与 _library_storage_root 同模式（shared-lib:/SharedSync- 前缀
+        → shared_root_id，否则 personal_root_id）；目录不存在或本 run 无可匹配
+        资源时静默跳过（零计数），不阻塞扫描主流程。
+        """
+        from backend.app.inventory.local_indexer import (
+            LocalIndexCounts,
+            build_resource_index,
+            index_storage_root,
+        )
+
+        external = target.external_library_id
+        if external.startswith("shared-lib:") or external.startswith(SHARED_ZONE_PREFIX):
+            key = "shared_root_id"
+        else:
+            key = "personal_root_id"
+        try:
+            root_id = int(self.get_layout_config(runtime.account_id).get(key))
+        except (TypeError, ValueError):
+            return None
+        with self.session_factory() as session:
+            root = session.get(StorageRoot, root_id)
+            if root is None or not Path(root.root_path).is_dir():
+                return None
+        with self.session_factory() as session:
+            resource_index = build_resource_index(session, run_id)
+        if not resource_index:
+            return LocalIndexCounts()
+        return index_storage_root(
+            self.session_factory,
+            storage_root_id=root_id,
+            resource_index=resource_index,
+            on_progress=self._scan_progress_callback(runtime, external),
+        )
+
     def _mark_out_of_scope(self, runtime: AccountRuntime) -> None:
         """范围外标记：不在最新目标集里的本地文件标记 OUT_OF_SCOPE。
 
@@ -511,6 +555,8 @@ def _scan_log_message(info: dict) -> str:
         )
     if phase == "validating":
         return f"枚举完成（{info.get('pages_done', 0)} 页，累计 {observed} 项），正在校验清单…"
+    if phase == "local_indexing":
+        return f"本地索引：已扫描 {info.get('scanned', 0)} 个文件，匹配 {info.get('indexed', 0)} 个"
     if phase == "done":
         state = info.get("state") or "UNKNOWN"
         error = info.get("error_code")

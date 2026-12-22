@@ -59,6 +59,7 @@ def _merge_evaluations(evaluations: list, all_complete_label: str = "全部账�
         "missing_components", "missing_assets", "missing_resources",
         "unresolved_tasks", "failed_tasks", "waiting_retry",
         "corrupted_resources", "insufficiently_verified_resources",
+        "size_match_only_resources",
     ):
         factors[key] = _sum(key)
     factors["coverage_ok"] = all(e.coverage_ok for e in evaluations)

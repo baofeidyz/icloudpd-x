@@ -35,8 +35,12 @@ interface Status {
     }
     empty_library: boolean
     problems: string[]
+    // 判定因子明细（后端 summary().factors；前端目前只消费本地索引计数）
+    factors?: { size_match_only_resources?: number }
   }
   sync_paused: boolean
+  // 同步是否至少成功启动过一次：区分「暂停中→恢复同步」与「从未启动→开始同步」
+  sync_ever_started?: boolean
   queue?: { pending: number; retry_wait: number }
   failed_tasks?: number
   recent_failures?: Array<{ task_id: number; file_name: string; state: string; error_code: string | null; error_message: string }>
@@ -65,7 +69,7 @@ interface ScanProgressEntry {
   account_id: number
   display_name: string | null
   scan_run_id: number
-  phase: 'started' | 'scanning' | 'validating' | 'done'
+  phase: 'started' | 'scanning' | 'validating' | 'local_indexing' | 'done'
   state: string | null
   pages_done: number
   observed_unique: number
@@ -194,6 +198,9 @@ function showScanToast(ev: any) {
     if ((ev.new_assets ?? 0) > 0) {
       lines.push(t('dash.toast.new', { n: ev.new_assets, size: fmtBytes(ev.new_assets_bytes ?? 0) }))
     }
+    if ((ev.local_indexed ?? 0) > 0 || (ev.local_unmatched ?? 0) > 0) {
+      lines.push(t('dash.toast.localIndexed', { n: ev.local_indexed ?? 0, u: ev.local_unmatched ?? 0 }))
+    }
     if ((ev.problem_count ?? 0) > 0) {
       lines.push(t('dash.toast.problems', { n: ev.problem_count }))
     }
@@ -245,6 +252,11 @@ const byteFoot = computed(() => {
   if (b.unknown_resources > 0) return t('dash.unknownNotCounted', { n: b.unknown_resources })
   return t('dash.allSizesKnown')
 })
+
+// 本地已有（未核验）：仅 SIZE_MATCH 的必需资源数（扫描期本地索引命中）
+const sizeMatchOnly = computed(
+  () => completion.value?.factors?.size_match_only_resources ?? 0,
+)
 
 // 下载行百分比：总大小未知时返回空串（由流动条表达）
 function dlPercent(d: { bytes_written: number; total_bytes: number | null }): string {
@@ -367,6 +379,13 @@ onUnmounted(() => {
         <div class="tile-bar"><div class="tile-fill" :style="byteBarStyle" /></div>
         <div class="foot">{{ byteFoot }}</div>
       </div>
+      <!-- 本地已有（未核验）：扫描期按文件名+大小匹配到的磁盘已有文件。
+           不计入完成度；点「重新校验」哈希定基线升级后才计入。 -->
+      <div class="tile" v-if="sizeMatchOnly > 0">
+        <div class="label">{{ t('dash.localIndexed') }}</div>
+        <div class="value">{{ sizeMatchOnly }}</div>
+        <div class="foot">{{ t('dash.localIndexedFoot') }}</div>
+      </div>
     </div>
 
     <h2 class="section">{{ t('dash.actions') }}</h2>
@@ -380,9 +399,10 @@ onUnmounted(() => {
         <Icon name="scan" :size="15" /> {{ status.scan_in_progress ? t('dash.scanningNow') : t('dash.scanNow') }}
       </button>
       <!-- 同步组：单按钮多状态（2026-12）。同一时刻只出现一个同步操作：
-           暂停中 → 恢复同步；队列有活动（执行中/待执行/重试等待）→ 暂停同步；
-           空闲 → 开始同步（生成差异计划）。开始后下一次轮询自动切为「暂停」。 -->
-      <button v-if="status.sync_paused" class="btn primary" @click="action('/api/v1/sync/resume')">
+           暂停中且曾成功启动过 → 恢复同步；队列有活动（执行中/待执行/重试等待）→ 暂停同步；
+           空闲 → 开始同步（生成差异计划）。开始后下一次轮询自动切为「暂停」。
+           ever_started 缺省（旧后端）时保持旧行为（仅按 paused 判断）。 -->
+      <button v-if="status.sync_paused && status.sync_ever_started !== false" class="btn primary" @click="action('/api/v1/sync/resume')">
         <Icon name="play" :size="15" /> {{ t('dash.resumeSync') }}
       </button>
       <button v-else-if="syncRunning" class="btn" @click="action('/api/v1/sync/pause')">

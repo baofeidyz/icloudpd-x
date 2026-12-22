@@ -427,3 +427,31 @@ def test_large_target_set_no_bind_param_overflow(env):
     assert ev.resource_complete == N
     assert ev.unresolved_tasks == 0
     assert ev.state_label == "待确认扫描"
+
+
+def test_size_match_only_resource_counted_and_incomplete(env):
+    """本地索引仅 SIZE_MATCH（无基线）：计入 size_match_only_resources，
+    不计入 resource_complete，complete 仍 False（诚实原则）。"""
+    env["add_run"](1, observed=1, digest="D1")
+    env["add_asset"](1, "a1")
+    env["add_resource"](11, "r1")
+    env["link"](1, 11)
+    env["add_local"](11, 100, level=VerifyLevel.SIZE_MATCH, sha=None)
+
+    ev = evaluator(env).evaluate(1)
+    assert ev.complete is False
+    assert ev.resource_complete == 0
+    assert ev.insufficiently_verified_resources == 1
+    assert ev.size_match_only_resources == 1
+    assert ev.summary()["factors"]["size_match_only_resources"] == 1
+
+
+def test_transfer_verified_resource_not_counted_as_size_match_only(env):
+    env["add_run"](1, observed=1, digest="D1")
+    env["add_asset"](1, "a1")
+    env["add_resource"](11, "r1")
+    env["link"](1, 11)
+    env["add_local"](11, 100)
+
+    ev = evaluator(env).evaluate(1)
+    assert ev.size_match_only_resources == 0

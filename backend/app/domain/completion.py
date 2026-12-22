@@ -98,6 +98,9 @@ class CompletionEvaluation:
     waiting_auth: bool = False
     corrupted_resources: int = 0
     insufficiently_verified_resources: int = 0
+    # 本地已有但仅 SIZE_MATCH（扫描期本地索引命中，未哈希核验）的必需资源数。
+    # 展示口径：仪表盘「本地已有（未核验）」；不计入 complete 判定。
+    size_match_only_resources: int = 0
     empty_library: bool = False
     # 观察到资产但零必需资源（适配器未解析出组件/角色全部未知）：
     # 分母为 0 不等于备份完成，绝不许宣称"已验证备份"（诚实原则）
@@ -141,6 +144,7 @@ class CompletionEvaluation:
                 "waiting_auth": self.waiting_auth,
                 "corrupted_resources": self.corrupted_resources,
                 "insufficiently_verified_resources": self.insufficiently_verified_resources,
+                "size_match_only_resources": self.size_match_only_resources,
             },
             "empty_library": self.empty_library,
             "zero_required_tracked": self.zero_required_tracked,
@@ -278,6 +282,8 @@ def _evaluate_target_set(
         elif rid in has_active_file:
             # 有文件但校验不足（如仅 SIZE_MATCH）→ 不得视为已验证
             ev.insufficiently_verified_resources += 1
+            if strength == VerifyLevel.strength(VerifyLevel.SIZE_MATCH):
+                ev.size_match_only_resources += 1
         else:
             ev.missing_resources += 1
 

@@ -75,6 +75,8 @@ def register(app, ctx: ApiContext):
             "completion": completion,
             "adapter": container.adapter_kind,
             "sync_paused": container.sync_control.is_paused(),
+            # 同步是否至少成功启动过一次（前端区分「暂停中→恢复同步」与「从未启动→开始同步」）
+            "sync_ever_started": container.sync_control.ever_started,
             "scan_in_progress": container.scan_in_progress(),
             "active_tasks": active_tasks,
             "queue": {
@@ -263,6 +265,8 @@ def register(app, ctx: ApiContext):
         skipped = {k: v for k, v in results.items() if v < 0}
         if not planned:
             raise ApiError(409, "NO_SUCCESSFUL_SCAN", "no successful scan to sync; run a scan first")
+        # 计划生成成功 = 同步真正启动过一次：持久化 ever_started（409 路径不置位）
+        container.mark_sync_started()
         return {"planned": planned, "skipped": skipped}
 
     @router.post("/api/v1/sync/pause")
