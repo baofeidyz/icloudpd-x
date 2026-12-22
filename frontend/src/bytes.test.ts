@@ -28,6 +28,11 @@ describe('fmtBytePair', () => {
     expect(fmtBytePair(120 * (1 << 20), 900 * GIB)).toEqual(['0.1 GiB', '900.0 GiB'])
     expect(fmtBytePair(3.5 * GIB, 3.5 * GIB)).toEqual(['3.5 GiB', '3.5 GiB'])
   })
+  it('小的一端不足单位 1/10 时保留两位小数，不显示成 0.0', () => {
+    expect(fmtBytePair(26.4 * GIB, 1.6 * TIB)).toEqual(['0.03 TiB', '1.6 TiB'])
+    expect(fmtBytePair(1.5 * GIB, 2 * TIB)).toEqual(['<0.01 TiB', '2.0 TiB'])
+    expect(fmtBytePair(0, 900 * GIB)).toEqual(['0.0 GiB', '900.0 GiB'])
+  })
   it('小量级：同用 MiB / KiB / B', () => {
     expect(fmtBytePair(5 * (1 << 20), 80 * (1 << 20))).toEqual(['5.0 MiB', '80.0 MiB'])
     expect(fmtBytePair(300, 900)).toEqual(['300 B', '900 B'])

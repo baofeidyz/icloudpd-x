@@ -31,10 +31,18 @@ export function fmtBytes(n: number): string {
 /**
  * 「已下载 / 总量」成对展示：两端统一用同一个单位，单位按较大的那个选。
  * 否则总量过 TiB 后会出现「851.4 GiB / 1.6 TiB」这种前后不一致的写法。
+ * 小的一端不足单位的 1/10 时保留两位小数（26.4 GiB / 1.6 TiB → 0.03 TiB / 1.6 TiB），
+ * 否则会显示成「0.0 TiB」，进度信息全丢。
  */
 export function fmtBytePair(done: number, total: number): [string, string] {
   const [, unit] = split(Math.max(done, total))
   const size = UNITS.find((u) => u[0] === unit)?.[1]
   if (!size) return [render(done, 'B'), render(total, 'B')]
-  return [render(done / size, unit), render(total / size, unit)]
+  return [renderPairValue(done / size, unit), renderPairValue(total / size, unit)]
+
+function renderPairValue(value: number, unit: string): string {
+  if (value !== 0 && value < 0.005) return `<0.01 ${unit}`
+  if (value !== 0 && value < 0.1) return `${value.toFixed(2)} ${unit}`
+  return render(value, unit)
+}
 }
