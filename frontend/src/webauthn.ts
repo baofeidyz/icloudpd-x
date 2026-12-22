@@ -2,6 +2,8 @@
 // 后端按 WebAuthn JSON 表示法下发 options（bytes → base64url），
 // 此处转 ArrayBuffer 调 navigator.credentials，再把响应字段转回 base64url。
 // 注意：仅在安全上下文（HTTPS 或 localhost）可用，调用方需先判 isSecureContext。
+// 响应结构：凭据字段必须嵌套在 response 下（WebAuthn JSON 表示法 / PublicKeyCredential.toJSON()），
+// 与平铺的字典表示（{clientDataJSON, attestationObject} 直接在顶层）不同——后端 fido2 按前者解析。
 
 function b64uToBytes(s: string): Uint8Array {
   const pad = '='.repeat((4 - (s.length % 4)) % 4)
@@ -43,9 +45,13 @@ export async function registerPasskey(options: any): Promise<Record<string, unkn
     id: cred.id,
     rawId: bytesToB64u(cred.rawId),
     type: cred.type,
-    clientDataJSON: bytesToB64u(r.clientDataJSON),
-    attestationObject: bytesToB64u(r.attestationObject),
-    transports: r.getTransports?.() ?? [],
+    response: {
+      clientDataJSON: bytesToB64u(r.clientDataJSON),
+      attestationObject: bytesToB64u(r.attestationObject),
+      transports: r.getTransports?.() ?? [],
+    },
+    clientExtensionResults: cred.getClientExtensionResults(),
+    authenticatorAttachment: cred.authenticatorAttachment,
   }
 }
 
@@ -69,9 +75,13 @@ export async function authenticatePasskey(options: any): Promise<Record<string, 
     id: cred.id,
     rawId: bytesToB64u(cred.rawId),
     type: cred.type,
-    clientDataJSON: bytesToB64u(r.clientDataJSON),
-    authenticatorData: bytesToB64u(r.authenticatorData),
-    signature: bytesToB64u(r.signature),
-    userHandle: r.userHandle ? bytesToB64u(r.userHandle) : null,
+    response: {
+      clientDataJSON: bytesToB64u(r.clientDataJSON),
+      authenticatorData: bytesToB64u(r.authenticatorData),
+      signature: bytesToB64u(r.signature),
+      userHandle: r.userHandle ? bytesToB64u(r.userHandle) : null,
+    },
+    clientExtensionResults: cred.getClientExtensionResults(),
+    authenticatorAttachment: cred.authenticatorAttachment,
   }
 }

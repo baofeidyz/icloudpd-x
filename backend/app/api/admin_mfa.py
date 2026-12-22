@@ -27,6 +27,7 @@ from typing import Any
 from fido2.server import Fido2Server
 from fido2.webauthn import (
     AttestedCredentialData,
+    AuthenticationResponse,
     PublicKeyCredentialRpEntity,
     PublicKeyCredentialUserEntity,
     ResidentKeyRequirement,
@@ -289,11 +290,13 @@ class AdminMfa:
         creds = self._cred_descriptors(items)
         server = self._server(rp_id, origin)
         matched = server.authenticate_complete(entry[0], creds, response)
-        # 更新签名计数（克隆检测的最低保障）
+        # 更新签名计数（克隆检测的最低保障）：计数在本次断言的 authenticatorData 里，
+        # authenticate_complete 只返回凭据记录（AttestedCredentialData，fido2 2.x 不带计数）
+        sign_count = AuthenticationResponse.from_dict(response).response.authenticator_data.counter
         cid = b64url_encode(matched.credential_id)
         for p in items:
             if p["id"] == cid:
-                p["sign_count"] = matched.sign_count
+                p["sign_count"] = sign_count
         self._passkeys_save(items)
         return True
 

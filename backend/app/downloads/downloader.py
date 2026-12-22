@@ -84,7 +84,7 @@ class ResourceDownloader:
         self._layout_prefix_resolver = layout_prefix_resolver
         # 暂停检查（由容器注入 sync_control.is_paused）：中断进行中的流式下载
         self._pause_check: Callable[[], bool] | None = None
-        # 实时下载画像（仅内存）：task_id → {file_name, bytes_written, total_bytes}；
+        # 实时下载画像（仅内存）：task_id → {file_name, file_path, bytes_written, total_bytes}；
         # 经 /api/v1/status 暴露给 WebUI 进度面板，重启即清空（不影响正确性）
         import threading as _threading
 
@@ -117,6 +117,9 @@ class ResourceDownloader:
                 entry = self._active_downloads.pop(task_id, None)
             # 最近完成列表（WebUI 进度面板「已完成」区，最多 8 条）
             if entry is not None and result is not None and result.final_state == "VERIFIED":
+                # 补上 task_id：活动快照是在拷贝时附加的，弹出的原始条目没有它
+                # （WebUI 以 task_id 作列表 key，缺失会导致 key 重复）
+                entry["task_id"] = task_id
                 self._recent_completed.appendleft(entry)
 
     def _execute(self, task_id: int, lease_token: str) -> ExecutionResult:
@@ -144,9 +147,13 @@ class ResourceDownloader:
             # 子目录布局：.part 与最终文件同目录，确保原子 rename 跨同一文件系统
             final_path.parent.mkdir(parents=True, exist_ok=True)
         # 上报实时进度（WebUI 进度面板数据源）：已知云端大小时可算百分比
+        file_name = resource.original_filename or final_path.name
         with self._active_lock:
             self._active_downloads[task_id] = {
-                "file_name": resource.original_filename or final_path.name,
+                "file_name": file_name,
+                # 布局目录下的相对路径（目录层级 + 文件名，如 2026/12/IMG_1783.MOV）：
+                # 与落盘路径一致，供 WebUI 展示；平铺布局/无拍摄时间时退化为文件名
+                "file_path": f"{prefix}/{file_name}" if prefix else file_name,
                 "bytes_written": 0,
                 "total_bytes": resource.expected_size,
             }

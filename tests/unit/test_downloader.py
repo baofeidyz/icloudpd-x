@@ -92,6 +92,40 @@ def test_layout_prefix_routes_personal_and_shared(env):
     assert any(x.startswith("shared/SharedSync-DA4CA56F/") for x in rel), rel
 
 
+def test_download_profile_carries_dir_structure(env):
+    """进度画像带目录层级：设置了 year_month 等布局时，展示路径 = <前缀>/<文件名>（与落盘一致）。"""
+    adapter, queue, downloader = make_pipeline(env)
+    downloader._layout_prefix_resolver = lambda r: "2026/12"
+    # 下载进行中抓一次快照（此时任务尚未完成）
+    in_flight = {}
+    original = adapter.stream_download
+
+    def spy(instruction, write_chunk):
+        in_flight["rows"] = downloader.snapshot_active_downloads()
+        return original(instruction, write_chunk)
+
+    adapter.stream_download = spy
+    queue.enqueue([301])
+    task_id, token = queue.claim_next()
+    assert downloader.execute(task_id, token).final_state == "VERIFIED"
+
+    assert [r["file_path"] for r in in_flight["rows"]] == ["2026/12/photo.jpg"]
+    assert [r["file_name"] for r in in_flight["rows"]] == ["photo.jpg"]
+    done = downloader.snapshot_recent_completed()
+    assert [(r["task_id"], r["file_path"]) for r in done] == [(task_id, "2026/12/photo.jpg")]
+    assert downloader.snapshot_active_downloads() == []
+
+
+def test_download_profile_flat_without_prefix(env):
+    """平铺布局/无前缀：展示路径退化为文件名本身。"""
+    adapter, queue, downloader = make_pipeline(env)
+    downloader._layout_prefix_resolver = lambda r: ""
+    queue.enqueue([301])
+    task_id, token = queue.claim_next()
+    assert downloader.execute(task_id, token).final_state == "VERIFIED"
+    assert downloader.snapshot_recent_completed()[0]["file_path"] == "photo.jpg"
+
+
 def test_happy_path_verifies_and_commits(env):
     """完整链路：下载 → 校验 → 原子提交 → DB，内容与 SHA 一致。"""
     adapter, queue, downloader = make_pipeline(env)

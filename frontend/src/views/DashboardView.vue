@@ -5,6 +5,7 @@ import Icon from '../components/Icon.vue'
 import ScanDetailsPanel from '../components/ScanDetailsPanel.vue'
 import { SSE_FALLBACK_POLL_MS, createThrottled, subscribeEvents } from '../events'
 import { formatClock } from '../format'
+import { fmtBytePair, fmtBytes } from '../bytes'
 import { tState, useI18n } from '../i18n'
 import { accountLabel, selectedAccountId } from '../accountStore'
 import { canRetryFailed, hasVerifiableFiles, nothingTracked } from '../statusRules'
@@ -52,8 +53,8 @@ interface Status {
   failed_tasks?: number
   recent_failures?: Array<{ task_id: number; file_name: string; state: string; error_code: string | null; error_message: string }>
   download_pacing?: { workers: number; processed: number; limit: number; pause_remaining: number | null } | null
-  active_downloads?: Array<{ task_id: number; file_name: string; bytes_written: number; total_bytes: number | null }>
-  recent_downloads?: Array<{ task_id: number; file_name: string; bytes_written: number }>
+  active_downloads?: Array<{ task_id: number; file_name: string; file_path?: string; bytes_written: number; total_bytes: number | null }>
+  recent_downloads?: Array<{ task_id: number; file_name: string; file_path?: string; bytes_written: number }>
   scan_in_progress: boolean
   active_tasks: number
   last_scan_run_id: number | null
@@ -171,12 +172,6 @@ const firstProblemDetail = computed(() => {
   }
 })
 
-function fmtBytes(n: number): string {
-  if (n > 1 << 30) return (n / (1 << 30)).toFixed(1) + ' GiB'
-  if (n > 1 << 20) return (n / (1 << 20)).toFixed(1) + ' MiB'
-  if (n > 1 << 10) return (n / (1 << 10)).toFixed(1) + ' KiB'
-  return n + ' B'
-}
 
 function labelClass(label: string): string {
   if (label.startsWith('已验证备份')) return 'ok'
@@ -271,6 +266,10 @@ const resourcePct = computed(() => {
 
 // 字节进度分母：已知大小资源的期望字节总和（后端新字段；旧响应缺失时回退为 0）
 const expectedBytes = computed(() => completion.value?.byte_progress?.expected_bytes ?? 0)
+// 已下载 / 总量：两端统一单位（按总量选，过 TiB 后整体切到 TiB）
+const bytePair = computed(() =>
+  fmtBytePair(completion.value?.byte_progress?.bytes ?? 0, expectedBytes.value),
+)
 
 const byteBarStyle = computed(() => {
   const b = completion.value?.byte_progress
@@ -299,7 +298,7 @@ function dlPercent(d: { bytes_written: number; total_bytes: number | null }): st
   return Math.min(100, (d.bytes_written / d.total_bytes) * 100).toFixed(0) + '%'
 }
 
-// 批次节流行：下载进行中才展示（本批 X/Y 条 · 批间休息 Zs / 全速下载中）
+// 批次节流行：下载进行中才展示（本批 X/Y 条 · 批次结束后将短暂休息 / 短暂休息 Z 秒）
 const pacingLine = computed(() => {
   const s = status.value
   const p = s?.download_pacing
@@ -412,8 +411,8 @@ onUnmounted(() => {
       <div class="tile">
         <div class="label">{{ t('dash.byteTitle') }}</div>
         <div class="value">
-          {{ fmtBytes(status.completion.byte_progress.bytes) }}
-          <small v-if="expectedBytes > 0">/ {{ fmtBytes(expectedBytes) }}</small>
+          {{ bytePair[0] }}
+          <small v-if="expectedBytes > 0">/ {{ bytePair[1] }}</small>
         </div>
         <div class="tile-bar"><div class="tile-fill" :style="byteBarStyle" /></div>
         <div class="foot">{{ byteFoot }}</div>
@@ -509,7 +508,7 @@ onUnmounted(() => {
       <h2 class="section">{{ t('dash.activeDownloads') }}</h2>
       <div class="glass panel">
         <div v-for="d in status.active_downloads" :key="d.task_id" class="dl-row">
-          <span class="dl-name" :title="d.file_name">{{ d.file_name }}</span>
+          <span class="dl-name" :title="d.file_path || d.file_name">{{ d.file_path || d.file_name }}</span>
           <div class="dl-bar" :class="{ indeterminate: !d.total_bytes }">
             <div
               class="dl-fill"
@@ -521,7 +520,7 @@ onUnmounted(() => {
           </span>
         </div>
         <div v-for="r in status.recent_downloads ?? []" :key="'r' + r.task_id" class="dl-row done">
-          <span class="dl-name" :title="r.file_name">{{ r.file_name }}</span>
+          <span class="dl-name" :title="r.file_path || r.file_name">{{ r.file_path || r.file_name }}</span>
           <span class="dl-done-mark"><Icon name="check" :size="12" /> {{ t('dash.done') }}</span>
           <span class="dl-bytes">{{ fmtBytes(r.bytes_written) }}</span>
         </div>

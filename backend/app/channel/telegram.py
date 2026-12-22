@@ -921,7 +921,14 @@ class HttpTransport:
             json={"chat_id": chat_id, "message_id": message_id, "text": text},
             timeout=15,
         )
-        return resp.ok
+        if resp.ok:
+            return True
+        # 文本没有变化（Telegram 报 400 "message is not modified"）：消息已是目标内容，视为成功。
+        # 否则调用方会误判成「消息已删除」而重发一条重复消息。
+        try:
+            return "message is not modified" in str(resp.json().get("description", ""))
+        except ValueError:
+            return False
 
     def set_my_commands(self, commands: list[dict[str, str]]) -> bool:
         resp = self._session.post(
@@ -1130,7 +1137,14 @@ class TelegramChannel(InteractiveChannel):
         # editMessageText 实现「流式」；编辑间隔节流（PROCESS_EDIT_INTERVAL_S），
         # 避免触发 Bot API 限频（~30 msg/min/chat 量级）。
         self._streams: dict[str, list[tuple[int, int]]] = {}  # 流名 → [(chat_id, message_id)]
+        self._stream_text: dict[str, str] = {}  # 流名 → 最近一次推送的文案（重发用）
         self._last_process_push = 0.0
+        # 进度始终在最新消息里：按会话记「已知最新一条消息」的 message_id。用户发言、
+        # bot 回复命令/推送通知都会把流式消息顶到上面——此后不再编辑旧消息，而是重发
+        # 一条新的进度消息并改为编辑它（仅靠 editMessageText 的旧消息不会浮回底部）。
+        self._chat_tail: dict[int, int] = {}  # chat_id → 最新 message_id（未知 = 不在表里）
+        # 流状态（_streams/_stream_text/_chat_tail）跨线程访问：事件线程推送、轮询线程收消息
+        self._stream_lock = threading.RLock()
         # 同步进度统计基线（plan 事件时快照 counts，完成汇总按本次增量）
         self._sync_active = False
         self._sync_start_counts: dict[str, int] | None = None
@@ -1336,54 +1350,87 @@ class TelegramChannel(InteractiveChannel):
     def _t(self, key: str, **params: Any) -> str:
         return tg_text(self._lang(), key, **params)
 
-    def _stream_send(self, stream: str, text: str) -> None:
-        """流式过程消息：流已存在则编辑原消息，否则新建一条并记录 message_id。"""
-        targets = self._streams.get(stream)
-        if targets:
-            remaining: list[tuple[int, int]] = []
-            for chat, mid in targets:
-                if self._edit(chat, mid, text):
+    def _stream_send(self, stream: str, text: str, *, only_chats: set[int] | None = None) -> None:
+        """流式过程消息：流已存在且仍是会话最新一条则编辑原消息，否则（重）发一条新消息。
+
+        only_chats：只处理这些会话（其余会话的目标原样保留）；None = 全部 allowed。
+        """
+        with self._stream_lock:
+            self._stream_text[stream] = text
+            wanted = set(self.allowed) if only_chats is None else (only_chats & self.allowed)
+            targets = self._streams.get(stream) or []
+            remaining = [(chat, mid) for chat, mid in targets if chat not in wanted]
+            for chat in wanted:
+                mid = next((m for c, m in targets if c == chat), None)
+                if (
+                    mid is not None
+                    and self._stream_is_latest(chat, mid)
+                    and self._edit(chat, mid, text)
+                ):
                     remaining.append((chat, mid))
-                else:
-                    # 原消息可能已被删除：降级重发，保持流可用
-                    new_mid = self._send(chat, text)
-                    if new_mid is not None:
-                        remaining.append((chat, new_mid))
+                    continue
+                # 以下三种情况都重发一条，保持流可用且进度在最下面：该会话尚无流消息 /
+                # 流消息已被新消息顶上去 / 原消息可能已被删除（编辑失败）
+                new_mid = self._send(chat, text)
+                if new_mid is not None:
+                    remaining.append((chat, new_mid))
             self._streams[stream] = remaining
-            if remaining:
-                return
-            # 全部编辑+重发失败 → 落到下面按新建处理
-        mids = []
-        for chat in self.allowed:
-            mid = self._send(chat, text)
-            if mid is not None:
-                mids.append((chat, mid))
-        self._streams[stream] = mids
+
+    def _stream_is_latest(self, chat_id: int, message_id: int) -> bool:
+        """流消息是否仍是该会话已知最新的一条（会话尾部未知时视为是）。"""
+        tail = self._chat_tail.get(chat_id)
+        return tail is None or tail == message_id
+
+    def _stream_buried_chats(self, stream: str) -> set[int]:
+        """流消息已被新消息顶上去（不再是会话最新一条）的会话集合。"""
+        with self._stream_lock:
+            return {chat for chat, mid in self._streams.get(stream) or [] if not self._stream_is_latest(chat, mid)}
+
+    def _stream_restow(self, chat_id: int) -> None:
+        """会话里出现了新消息：把该会话被顶上去的流式进度立即重发为最新一条。"""
+        with self._stream_lock:
+            for stream in list(self._streams):
+                text = self._stream_text.get(stream)
+                if text is not None and chat_id in self._stream_buried_chats(stream):
+                    self._stream_send(stream, text, only_chats={chat_id})
 
     def _stream_finish(self, stream: str, final_text: str | None) -> None:
-        """结束流：有终稿则原位编辑为终稿（结果即最后一条流消息），并清除记录。"""
-        targets = self._streams.pop(stream, None)
-        if final_text and targets:
-            for chat, mid in targets:
-                self._edit(chat, mid, final_text)
+        """结束流：有终稿则原位编辑为终稿（结果即最后一条流消息），并清除记录。
+
+        终稿同样遵循「进度在最新消息里」：流消息已被顶上去时改为新发一条终稿。
+        """
+        with self._stream_lock:
+            targets = self._streams.pop(stream, None)
+            self._stream_text.pop(stream, None)
+            if final_text and targets:
+                for chat, mid in targets:
+                    if self._stream_is_latest(chat, mid) and self._edit(chat, mid, final_text):
+                        continue
+                    self._send(chat, final_text)
 
     def _on_scan_progress(self, event: dict[str, Any]) -> None:
         phase = event.get("phase")
         if phase == "started":
             # 新扫描开始：弃用旧流，立即新建一条流式消息
-            self._streams.pop("scan", None)
+            self._stream_drop("scan")
             self._last_process_push = self._now()
             self._stream_send("scan", self._scan_progress_text(event))
             return
         if phase == "done":
             # 结果由 scan 终态事件单独推送；此处只关流，不追加终态编辑（避免重复）
-            self._streams.pop("scan", None)
+            self._stream_drop("scan")
             return
-        # scanning / validating：节流编辑同一条消息
-        if self._now() - self._last_process_push < PROCESS_EDIT_INTERVAL_S:
+        # scanning / validating：节流编辑同一条消息；被新消息顶上去时不等节流
+        if not self._stream_buried_chats("scan") and self._now() - self._last_process_push < PROCESS_EDIT_INTERVAL_S:
             return
         self._last_process_push = self._now()
         self._stream_send("scan", self._scan_progress_text(event))
+
+    def _stream_drop(self, stream: str) -> None:
+        """丢弃流（不发终稿）：清目标与文案缓存。"""
+        with self._stream_lock:
+            self._streams.pop(stream, None)
+            self._stream_text.pop(stream, None)
 
     def _scan_progress_text(self, event: dict[str, Any]) -> str:
         # 前缀与 WebUI 日志行同构：本地时间 + 脱敏账号（Apple ID 绝不明文出 Telegram）
@@ -1441,7 +1488,7 @@ class TelegramChannel(InteractiveChannel):
         self._sync_start_counts = counts
         pending = sum(v for k, v in counts.items() if k in _ACTIVE_TASK_STATES)
         lib = event.get("library") or ""
-        self._streams.pop("sync", None)
+        self._stream_drop("sync")
         self._last_process_push = self._now()
         text = self._t("tg_sync_start") + (f" · {lib}" if lib else "") + (
             f" · {self._t('tg_sync_pending', n=pending)}" if pending else ""
@@ -1490,7 +1537,8 @@ class TelegramChannel(InteractiveChannel):
                 final += self._t("tg_sync_auth", n=auth)
             self._stream_finish("sync", final)
             return
-        if self._now() - self._last_process_push < PROCESS_EDIT_INTERVAL_S:
+        # 被新消息顶上去时（用户发言 / bot 刚推了失败通知等）不等节流，立即重发到最下面
+        if not self._stream_buried_chats("sync") and self._now() - self._last_process_push < PROCESS_EDIT_INTERVAL_S:
             return
         self._last_process_push = self._now()
         parts = [self._t("tg_sync_progress", n=delta("VERIFIED"))]
@@ -1614,10 +1662,18 @@ class TelegramChannel(InteractiveChannel):
                     }
                 )
             return
+        # 用户发言让本会话的流式进度被顶上去：记下新的会话尾部
+        inbound_id = msg.get("message_id")
+        if not isinstance(inbound_id, int):
+            inbound_id = self._chat_tail.get(chat_id, 0) + 1
+        with self._stream_lock:
+            self._chat_tail[chat_id] = max(self._chat_tail.get(chat_id, 0), inbound_id)
         text = (msg.get("text") or "").strip()
         reply = self.handle_command(text, str(chat_id))
         if reply is not None:
             self._send(chat_id, reply)
+        # 回复（若有）已在最下面：把进度重发为最新一条，后续继续编辑这条新消息
+        self._stream_restow(chat_id)
 
     def handle_command(self, text: str, sender_id: str) -> str | None:
         """命令入口。未授权 sender 返回 None（静默忽略）。
@@ -1933,6 +1989,9 @@ class TelegramChannel(InteractiveChannel):
         except Exception as exc:  # noqa: BLE001 —— 只记异常类型（D6）：requests 异常消息含 /bot<token>/
             logger.warning("telegram sendMessage failed: %s", type(exc).__name__)
             return None
+        if isinstance(result, int):
+            with self._stream_lock:
+                self._chat_tail[chat_id] = result
         return result if isinstance(result, int) else None
 
     def send_test_message(self, chat_id: int, text: str) -> bool:

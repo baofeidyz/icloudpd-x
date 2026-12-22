@@ -179,3 +179,38 @@ def test_proxy_credentials_are_not_exposed_by_transport(fake_proxy, monkeypatch)
     with pytest.raises(requests.exceptions.ConnectionError):
         transport.get_updates(0, 1)
     assert "S3cretPass" not in " ".join(fake_proxy.first_lines)
+
+
+class _Resp:
+    def __init__(self, ok: bool, payload: dict) -> None:
+        self.ok = ok
+        self._payload = payload
+
+    def json(self) -> dict:
+        return self._payload
+
+
+def test_edit_unchanged_text_counts_as_success():
+    """文本未变化时 Telegram 报 400 "message is not modified"：视为编辑成功。
+
+    否则流式推送会把它误判成「消息已删除」而重发一条重复的进度消息。
+    """
+    class Session:
+        def post(self, url, json, timeout):
+            return _Resp(False, {"ok": False, "error_code": 400,
+                                 "description": "Bad Request: message is not modified: ..."})
+
+    t = HttpTransport("T")
+    t._session = Session()
+    assert t.edit_message_text(1, 5, "same") is True
+
+
+def test_edit_other_failure_is_failure():
+    class Session:
+        def post(self, url, json, timeout):
+            return _Resp(False, {"ok": False, "error_code": 400,
+                                 "description": "Bad Request: message to edit not found"})
+
+    t = HttpTransport("T")
+    t._session = Session()
+    assert t.edit_message_text(1, 5, "x") is False
