@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from fixtures.tailscale_fake import FAKE_CLI, status_json
+from fixtures.tailscale_fake import fake_cli_script, status_json
 
 from backend.app.adapters.fake.adapter import FakeAdapter
 from backend.app.api.app import create_app
@@ -20,14 +20,16 @@ def ts_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
     """构建指向假 CLI 的 TailscaleService 所需文件与环境。"""
     monkeypatch.setenv("ICLOUDPX_FORCE_TS_UI", "true")  # 模拟容器部署
     cli = tmp_path / "fake-tailscale.sh"
-    cli.write_text(FAKE_CLI)
+    log_file = tmp_path / "calls.log"
+    log_file.write_text("")
+    cli.write_text(fake_cli_script(str(log_file)))  # 日志路径写死在脚本里，见该函数说明
     cli.chmod(0o755)
     status_file = tmp_path / "status.json"
     status_file.write_text(status_json())
     url_file = tmp_path / "url.txt"
     serve_file = tmp_path / "serve.json"
     serve_file.write_text("{}")
-    monkeypatch.setenv("TS_TEST_LOG", str(tmp_path / "calls.log"))
+    monkeypatch.setenv("TS_TEST_LOG", str(log_file))
     monkeypatch.setenv("TS_STATUS_FILE", str(status_file))
     monkeypatch.setenv("TS_SERVE_FILE", str(serve_file))
     monkeypatch.setenv("TS_STATUS_RC", "0")

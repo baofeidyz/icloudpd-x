@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 
 FAKE_CLI = r"""#!/bin/sh
 printf '%s\n' "$@" >> "$TS_TEST_LOG"
@@ -65,3 +66,16 @@ def status_json(
             "CurrentTailnet": {"Name": "tailnet.ts.net"},
         }
     )
+
+
+def fake_cli_script(log_file: str) -> str:
+    """生成把调用日志路径写死在脚本里的假 CLI（各用例的 fixture 安装假脚本时使用）。
+
+    日志路径原本由环境变量 TS_TEST_LOG 在脚本运行时解析。登录输出读取线程可能在用例
+    结束之后才在后台调起 CLI（finalize → 查状态 / serve / 重设主机名），子进程继承的是
+    【当时】进程环境——也就是下一个用例的 TS_TEST_LOG，于是上个用例的调用记录串进下个
+    用例的断言（慢 CI 上偶发：test_auto_serve_disabled 读到别的用例的 `serve --bg`）。
+    脚本内赋值优先于环境变量，而服务持有的又是本用例自己的脚本路径，泄漏即被切断。
+    """
+    shebang, newline, body = FAKE_CLI.partition("\n")
+    return f"{shebang}{newline}TS_TEST_LOG={shlex.quote(log_file)}{newline}{body}"

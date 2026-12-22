@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 import pytest
-from fixtures.tailscale_fake import FAKE_CLI
+from fixtures.tailscale_fake import fake_cli_script
 from fixtures.tailscale_fake import status_json as _status_json
 
 from backend.app.tailscale import TailscaleConfig, TailscaleError, TailscaleService
@@ -20,13 +20,13 @@ from backend.app.tailscale import TailscaleConfig, TailscaleError, TailscaleServ
 def fake_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
     monkeypatch.setenv("ICLOUDPX_FORCE_TS_UI", "true")  # 模拟容器部署
     cli = tmp_path / "fake-tailscale.sh"
-    cli.write_text(FAKE_CLI)
+    log_file = tmp_path / "calls.log"
+    log_file.write_text("")
+    cli.write_text(fake_cli_script(str(log_file)))  # 日志路径写死在脚本里，见该函数说明
     cli.chmod(0o755)
 
     status_file = tmp_path / "status.json"
     status_file.write_text(_status_json())
-    log_file = tmp_path / "calls.log"
-    log_file.write_text("")
 
     monkeypatch.setenv("TS_TEST_LOG", str(log_file))
     monkeypatch.setenv("TS_STATUS_FILE", str(status_file))
