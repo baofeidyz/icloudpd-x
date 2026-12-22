@@ -8,7 +8,13 @@ import { formatClock } from '../format'
 import { fmtBytePair, fmtBytes } from '../bytes'
 import { tState, useI18n } from '../i18n'
 import { accountLabel, selectedAccountId } from '../accountStore'
-import { canRetryFailed, hasVerifiableFiles, nothingTracked } from '../statusRules'
+import {
+  aggregateDiskUsage,
+  canRetryFailed,
+  hasVerifiableFiles,
+  nothingTracked,
+  type DiskUsageRoot,
+} from '../statusRules'
 
 const { t } = useI18n()
 
@@ -53,6 +59,7 @@ interface Status {
   failed_tasks?: number
   recent_failures?: Array<{ task_id: number; file_name: string; state: string; error_code: string | null; error_message: string }>
   download_pacing?: { workers: number; processed: number; limit: number; pause_remaining: number | null } | null
+  disk_usage?: DiskUsageRoot[]
   active_downloads?: Array<{ task_id: number; file_name: string; file_path?: string; bytes_written: number; total_bytes: number | null }>
   recent_downloads?: Array<{ task_id: number; file_name: string; file_path?: string; bytes_written: number }>
   scan_in_progress: boolean
@@ -287,6 +294,11 @@ const byteFoot = computed(() => {
   return t('dash.allSizesKnown')
 })
 
+// 备份目录实际占用（上次扫描本地索引时量出）：目录里未匹配到 iCloud 图库的文件
+// 不计入「已下载体积」（后者按云端大小计算，不会超过云端总量），只在这里可见
+const diskUsage = computed(() => aggregateDiskUsage(status.value?.disk_usage))
+const diskPair = computed(() => (diskUsage.value ? fmtBytePair(diskUsage.value.outside_bytes, diskUsage.value.bytes) : null))
+
 // 本地已有（未核验）：仅 SIZE_MATCH 的必需资源数（扫描期本地索引命中）
 const sizeMatchOnly = computed(
   () => completion.value?.factors?.size_match_only_resources ?? 0,
@@ -423,6 +435,23 @@ onUnmounted(() => {
         <div class="label">{{ t('dash.localIndexed') }}</div>
         <div class="value">{{ sizeMatchOnly }}</div>
         <div class="foot">{{ t('dash.localIndexedFoot') }}</div>
+      </div>
+      <!-- 未匹配的本地文件：备份目录里没匹配到当前 iCloud 图库的文件（上次扫描时量出）。
+           「图库外 / 目录总量」；目录比云端大的那部分只在这里可见。扫描过就常驻：
+           隐藏的话无从判断功能是否生效（全部匹配时显示 0 B 并注明）。 -->
+      <div class="tile" v-if="diskUsage && diskPair">
+        <div class="label">{{ t('dash.diskTitle') }}</div>
+        <div class="value">
+          {{ diskPair[0] }}
+          <small>/ {{ diskPair[1] }}</small>
+        </div>
+        <div class="foot">
+          {{
+            diskUsage.outside_files > 0
+              ? t('dash.diskFoot', { n: diskUsage.files, m: diskUsage.outside_files })
+              : t('dash.diskFootAll', { n: diskUsage.files })
+          }}
+        </div>
       </div>
     </div>
 

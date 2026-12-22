@@ -33,3 +33,50 @@ export function nothingTracked(s: StatusLike | null | undefined): boolean {
   if (!d) return false
   return (d.assets ?? 0) === 0 && (d.resources ?? 0) === 0
 }
+
+// 备份目录占用快照（/api/v1/status 的 disk_usage：每个存储根一条，上次扫描本地索引时量出）
+export interface DiskUsageRoot {
+  storage_root_id: number
+  account_ids?: number[]
+  files: number
+  bytes: number
+  in_scope_files: number
+  in_scope_bytes: number
+  outside_files: number
+  outside_bytes: number
+  scanned_at?: string
+}
+
+export interface DiskUsageTotals {
+  files: number
+  bytes: number
+  in_scope_files: number
+  in_scope_bytes: number
+  outside_files: number
+  outside_bytes: number
+  scanned_at: string | null
+}
+
+/** 把各存储根的占用快照加总（仪表盘整体口径）；没有有效快照（旧后端 / 从未扫描）→ null。 */
+export function aggregateDiskUsage(roots: DiskUsageRoot[] | null | undefined): DiskUsageTotals | null {
+  if (!roots || roots.length === 0) return null
+  const total: DiskUsageTotals = {
+    files: 0,
+    bytes: 0,
+    in_scope_files: 0,
+    in_scope_bytes: 0,
+    outside_files: 0,
+    outside_bytes: 0,
+    scanned_at: null,
+  }
+  for (const r of roots) {
+    total.files += r.files
+    total.bytes += r.bytes
+    total.in_scope_files += r.in_scope_files
+    total.in_scope_bytes += r.in_scope_bytes
+    total.outside_files += r.outside_files
+    total.outside_bytes += r.outside_bytes
+    if (r.scanned_at && (!total.scanned_at || r.scanned_at > total.scanned_at)) total.scanned_at = r.scanned_at
+  }
+  return total
+}

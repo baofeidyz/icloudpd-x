@@ -16,6 +16,7 @@ from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.inventory.local_indexer import (
+    DiskTotals,
     LocalIndexCounts,
     build_resource_index,
     index_storage_root,
@@ -234,3 +235,92 @@ def test_missing_storage_root_returns_zero_counts(env):
         s.add(StorageRoot(id=99, label="gone", root_path="/nonexistent/xyz"))
     counts = index_storage_root(env["session_factory"], storage_root_id=99, resource_index={})
     assert counts == LocalIndexCounts()
+
+
+# ---------- 目录占用快照（DiskTotals） ----------
+
+
+def _write(storage, rel: str, size: int) -> None:
+    path = storage / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x" * size)
+
+
+def test_disk_totals_split_library_and_outside_files(env):
+    """目录占用 = 图库内（匹配本次目标集）+ 图库外；临时文件/系统文件不计入。"""
+    storage = env["storage"]
+    _add_run_resource(env["engine"], 501, "IMG_0001.jpg", 300)
+    _add_run_resource(env["engine"], 502, "IMG_0002.jpg", 400)
+    _write(storage, "2024/03/IMG_0001.jpg", 300)  # 图库内：新建 SIZE_MATCH 行
+    _write(storage, "2024/03/IMG_0002.jpg", 400)  # 图库内
+    _write(storage, "2024/03/other.jpg", 5000)  # 图库外：不属于当前图库
+    _write(storage, "notes/readme.txt", 100)  # 图库外
+    _write(storage, "2024/03/.part-abc-IMG_0009.jpg", 90000)  # 下载临时文件：不计入
+    _write(storage, ".DS_Store", 4096)  # 系统文件：不计入
+
+    with Session(env["engine"]) as session:
+        idx = build_resource_index(session, 1)
+    disk = DiskTotals()
+    index_storage_root(env["session_factory"], storage_root_id=1, resource_index=idx, disk=disk)
+
+    assert (disk.files, disk.bytes) == (4, 300 + 400 + 5000 + 100)
+    assert disk.in_scope_files == 2 and disk.in_scope_bytes == 700
+    outside = disk.snapshot()
+    assert outside["outside_files"] == 2 and outside["outside_bytes"] == 5100
+    assert outside["in_scope_files"] == 2 and outside["in_scope_bytes"] == 700
+
+
+def test_disk_totals_count_verified_rows_as_in_scope(env):
+    """已核验的已有文件（不降级）同样算图库内。"""
+    storage = env["storage"]
+    _add_run_resource(env["engine"], 601, "IMG_0007.jpg", 300)
+    _write(storage, "IMG_0007.jpg", 300)
+    _write(storage, "stray.jpg", 999)
+    with Session(env["engine"]) as s, s.begin():
+        s.add(
+            LocalFile(
+                resource_id=601, storage_root_id=1, relative_path="IMG_0007.jpg", size_bytes=300,
+                sha256="0" * 64, verify_level="TRANSFER_VERIFIED", state="ACTIVE",
+            )
+        )
+    with Session(env["engine"]) as session:
+        idx = build_resource_index(session, 1)
+    disk = DiskTotals()
+    counts = index_storage_root(env["session_factory"], storage_root_id=1, resource_index=idx, disk=disk)
+
+    assert counts.already_tracked == 1
+    assert disk.walked and disk.in_scope_files == 1 and disk.snapshot()["outside_files"] == 1
+
+
+def test_disk_totals_merge_targets_sharing_one_root(env):
+    """personal/shared 指向同一目录时，该目录被遍历两遍：总量不翻倍，图库内取并集。"""
+    storage = env["storage"]
+    _add_run_resource(env["engine"], 701, "IMG_0001.jpg", 300)
+    _add_run_resource(env["engine"], 702, "IMG_0002.jpg", 400)
+    _add_run_resource(env["engine"], 703, "IMG_0003.jpg", 500)
+    _write(storage, "IMG_0001.jpg", 300)
+    _write(storage, "IMG_0002.jpg", 400)
+    _write(storage, "IMG_0003.jpg", 500)
+    _write(storage, "extra.jpg", 600)
+    with Session(env["engine"]) as session:
+        full = build_resource_index(session, 1)
+    only_first = {k: v for k, v in full.items() if v == [701]}
+    only_second = {k: v for k, v in full.items() if v == [702]}
+
+    disk = DiskTotals()
+    index_storage_root(env["session_factory"], storage_root_id=1, resource_index=only_first, disk=disk)
+    index_storage_root(env["session_factory"], storage_root_id=1, resource_index=only_second, disk=disk)
+
+    assert (disk.files, disk.bytes) == (4, 1800)  # 以最后一次遍历为准，不累加
+    assert disk.in_scope_files == 2 and disk.in_scope_bytes == 700  # 两个目标的并集
+    assert disk.snapshot()["outside_files"] == 2  # IMG_0003（不在任一目标）+ extra
+
+
+def test_disk_totals_untouched_without_disk_argument(env):
+    """不传 disk：原有行为不变（不产生占用数据）。"""
+    disk = DiskTotals()
+    assert disk.walked is False
+    assert disk.snapshot() == {
+        "files": 0, "bytes": 0, "in_scope_files": 0, "in_scope_bytes": 0,
+        "outside_files": 0, "outside_bytes": 0,
+    }

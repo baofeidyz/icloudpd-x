@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from sqlalchemy import select
@@ -47,6 +47,45 @@ class LocalIndexCounts:
     ambiguous: int = 0  # 同名同大小多候选，不猜
     unmatched: int = 0  # 无（名+大小）候选
     skipped: int = 0  # 符号链接 / 逃逸路径 / 不可读
+    scanned_bytes: int = 0  # 遍历到的常规文件总字节数（不含 .part-/.corrupt- 等）
+
+
+@dataclass
+class DiskTotals:
+    """备份目录占用快照（按存储根聚合）。
+
+    仪表盘「已下载体积」按云端记录的文件大小计算，天然不会超过云端总量——
+    目录里那些不属于当前 iCloud 图库的文件在别处完全不可见。这里把目录的
+    实际占用量出来：总量，以及其中匹配到本次扫描目标集（属于当前图库）的部分。
+
+    同一存储根可能被多个图库目标各遍历一遍（personal/shared 指向同一目录时）：
+    总量以最后一次遍历为准，图库内文件按路径取并集。
+    """
+
+    files: int = 0
+    bytes: int = 0
+    account_ids: list[int] = field(default_factory=list)  # 使用该存储根的账号
+    walked: bool = False  # 是否已被遍历过（False = 该根本次扫描没有可用的占用数据）
+    _in_scope: dict[str, int] = field(default_factory=dict)  # 相对路径 → 字节数
+
+    @property
+    def in_scope_files(self) -> int:
+        return len(self._in_scope)
+
+    @property
+    def in_scope_bytes(self) -> int:
+        return sum(self._in_scope.values())
+
+    def snapshot(self) -> dict:
+        """可 JSON 序列化的快照（文件数/字节数：总量、图库内、图库外）。"""
+        return {
+            "files": self.files,
+            "bytes": self.bytes,
+            "in_scope_files": self.in_scope_files,
+            "in_scope_bytes": self.in_scope_bytes,
+            "outside_files": max(0, self.files - self.in_scope_files),
+            "outside_bytes": max(0, self.bytes - self.in_scope_bytes),
+        }
 
 
 def build_resource_index(
@@ -77,10 +116,12 @@ def index_storage_root(
     storage_root_id: int,
     resource_index: dict[tuple[str, int], list[int]],
     on_progress: Callable[[dict], None] | None = None,
+    disk: DiskTotals | None = None,
 ) -> LocalIndexCounts:
     """遍历存储根目录，把匹配到的已有文件 upsert 为 SIZE_MATCH 的 local_file。
 
     纯 stat 级（不哈希）；每 500 文件提交一次并回调进度。
+    传入 disk 时顺带累计目录占用（总量 + 图库内部分），见 DiskTotals。
     """
     counts = LocalIndexCounts()
     with session_factory() as session:
@@ -113,6 +154,7 @@ def index_storage_root(
             except OSError:
                 counts.skipped += 1
                 continue
+            counts.scanned_bytes += stat.st_size
             relative = str(file_path.relative_to(root))
             rid = _match_resource(file_path.name, stat.st_size, resource_index)
             if rid is _AMBIGUOUS:
@@ -133,6 +175,8 @@ def index_storage_root(
                     VerifyLevel.TRANSFER_VERIFIED.value
                 ):
                     counts.already_tracked += 1  # 已核验行不降级
+                    if disk is not None:
+                        disk._in_scope[relative] = stat.st_size
                     continue
                 existing.resource_id = rid
                 existing.size_bytes = stat.st_size
@@ -156,11 +200,17 @@ def index_storage_root(
                     )
                 )
             counts.indexed += 1
+            if disk is not None:
+                disk._in_scope[relative] = stat.st_size
             pending += 1
             if pending >= _CHUNK_COMMIT:
                 _flush()
         if pending:
             _flush()
+    if disk is not None:
+        disk.walked = True
+        disk.files = counts.scanned_files
+        disk.bytes = counts.scanned_bytes
     return counts
 
 

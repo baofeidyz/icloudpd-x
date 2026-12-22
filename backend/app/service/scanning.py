@@ -35,6 +35,10 @@ from backend.app.persistence.models import (
 from backend.app.persistence.repos import get_or_create_library
 from backend.app.service.runtime import AccountRuntime
 
+# 备份目录占用快照（settings 表 KV，key = disk_usage:<storage_root_id>）：上次扫描本地
+# 索引时量出的目录实际占用（总量 / 属于当前图库的部分），供仪表盘展示
+DISK_USAGE_SETTING_PREFIX = "disk_usage:"
+
 if TYPE_CHECKING:
     from backend.app.domain.backup_scope import ScanTarget
 
@@ -58,6 +62,8 @@ class ScanningMixin:
         if not acquired:
             return None
         try:
+            # 本次扫描的目录占用累计（按存储根）；每个目标索引完即落盘
+            self._disk_totals = {}
             targets: list[AccountRuntime]
             if account_id is not None:
                 runtime = self.account_runtimes.get(account_id)
@@ -92,6 +98,7 @@ class ScanningMixin:
                     # 写 SIZE_MATCH 行（不计完成度，由「重新校验」升级）。范围限定本
                     # run 资源集合，不会被随后的 _mark_out_of_scope 标记。
                     local_counts = self._index_local_files(runtime, target, run_id)
+                    self._save_disk_totals()
                     # 发布扫描终态事件（SSE + Telegram 共享）：结构化字段供双端
                     # 各自做本地化摘要（新增项数/预计占用由成员表对历史成功扫描求差）
                     with self.session_factory() as session:
@@ -426,6 +433,7 @@ class ScanningMixin:
         资源时静默跳过（零计数），不阻塞扫描主流程。
         """
         from backend.app.inventory.local_indexer import (
+            DiskTotals,
             LocalIndexCounts,
             build_resource_index,
             index_storage_root,
@@ -448,12 +456,58 @@ class ScanningMixin:
             resource_index = build_resource_index(session, run_id)
         if not resource_index:
             return LocalIndexCounts()
+        # 目录占用按存储根累计：同一目录被多个图库目标遍历时，图库内文件取并集
+        totals = self._disk_totals.setdefault(root_id, DiskTotals())
+        if runtime.account_id not in totals.account_ids:
+            totals.account_ids.append(runtime.account_id)
         return index_storage_root(
             self.session_factory,
             storage_root_id=root_id,
             resource_index=resource_index,
             on_progress=self._scan_progress_callback(runtime, external),
+            disk=totals,
         )
+
+    def _save_disk_totals(self) -> None:
+        """把本次扫描累计的目录占用快照落盘（每个存储根一条 KV）。"""
+        for root_id, totals in self._disk_totals.items():
+            if not totals.walked:
+                continue  # 该根本次扫描没有被遍历（目录不存在 / 本 run 无可匹配资源）
+            payload = {
+                **totals.snapshot(),
+                "storage_root_id": root_id,
+                "account_ids": totals.account_ids,
+                "scanned_at": datetime.now(UTC).isoformat(),
+            }
+            try:
+                with self.session_factory() as session, session.begin():
+                    key = f"{DISK_USAGE_SETTING_PREFIX}{root_id}"
+                    row = session.get(Setting, key)
+                    if row is None:
+                        session.add(Setting(key=key, value=json.dumps(payload)))
+                    else:
+                        row.value = json.dumps(payload)
+            except Exception:  # noqa: BLE001 —— 占用统计是旁路，不拖垮扫描主流程
+                logger.warning("disk usage snapshot not saved for root %s", root_id, exc_info=True)
+
+    def disk_usage_snapshot(self) -> list[dict]:
+        """各存储根的目录占用快照（上次扫描本地索引时），供 /api/v1/status。"""
+        out: list[dict] = []
+        try:
+            with self.session_factory() as session:
+                rows = session.scalars(
+                    select(Setting).where(Setting.key.like(f"{DISK_USAGE_SETTING_PREFIX}%"))
+                ).all()
+                for row in rows:
+                    try:
+                        data = json.loads(row.value)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(data, dict):
+                        out.append(data)
+        except Exception:  # noqa: BLE001 —— 读取失败不拖垮状态接口
+            logger.warning("disk usage snapshot unavailable", exc_info=True)
+        return sorted(out, key=lambda d: d.get("storage_root_id", 0))
 
     def _mark_out_of_scope(self, runtime: AccountRuntime) -> None:
         """范围外标记：不在最新目标集里的本地文件标记 OUT_OF_SCOPE。
