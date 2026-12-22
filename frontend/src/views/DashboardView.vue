@@ -7,6 +7,7 @@ import { SSE_FALLBACK_POLL_MS, createThrottled, subscribeEvents } from '../event
 import { formatClock } from '../format'
 import { tState, useI18n } from '../i18n'
 import { accountLabel, selectedAccountId } from '../accountStore'
+import { canRetryFailed, hasVerifiableFiles, nothingTracked } from '../statusRules'
 
 const { t } = useI18n()
 
@@ -26,6 +27,9 @@ interface Status {
     // 分子（后端 2026-12 新增；旧响应缺失时前端按 0 兜底）
     asset_complete?: number
     resource_complete?: number
+    // 已在本机分子（文件名+大小匹配即计入，含后台哈希核验中的本地索引文件）
+    asset_on_disk?: number
+    resource_on_disk?: number
     denominators: { assets: number; resources: number }
     byte_progress: {
       bytes: number
@@ -41,6 +45,9 @@ interface Status {
   sync_paused: boolean
   // 同步是否至少成功启动过一次：区分「暂停中→恢复同步」与「从未启动→开始同步」
   sync_ever_started?: boolean
+  // 本地索引文件的默认后台哈希核验：是否在跑 + 剩余待核验数
+  verify_running?: boolean
+  verify_pending?: number
   queue?: { pending: number; retry_wait: number }
   failed_tasks?: number
   recent_failures?: Array<{ task_id: number; file_name: string; state: string; error_code: string | null; error_message: string }>
@@ -223,18 +230,43 @@ function barStyle(rate: number | null): Record<string, string> {
 
 const completion = computed(() => status.value?.completion ?? null)
 
+// 按钮可用性：没有失败任务 / 本机没有可校验文件时禁用，并用 title 说明原因
+const retryEnabled = computed(() => canRetryFailed(status.value))
+const reverifyEnabled = computed(() => hasVerifiableFiles(status.value))
+
 const assetFoot = computed(() => {
   const c = completion.value
   if (!c) return ''
   if (c.denominators.assets === 0) return t('dash.nothingTracked')
-  return t('dash.assetFoot', { done: c.asset_complete ?? 0, n: c.denominators.assets })
+  const done = c.asset_complete ?? 0
+  const pending = (c.asset_on_disk ?? done) - done
+  if (pending > 0) return t('dash.assetFootVerifying', { done, n: c.denominators.assets, pending })
+  return t('dash.assetFoot', { done, n: c.denominators.assets })
 })
 
 const resourceFoot = computed(() => {
   const c = completion.value
   if (!c) return ''
   if (c.denominators.resources === 0) return t('dash.nothingTracked')
-  return t('dash.resourceFoot', { done: c.resource_complete ?? 0, n: c.denominators.resources })
+  const done = c.resource_complete ?? 0
+  // 有已在本机但尚未核验完的文件：脚注如实区分「已核验」与「核验中」
+  const pending = (c.resource_on_disk ?? done) - done
+  if (pending > 0) return t('dash.resourceFootVerifying', { done, n: c.denominators.resources, pending })
+  return t('dash.resourceFoot', { done, n: c.denominators.resources })
+})
+
+// 展示进度口径：已在本机（含后台核验中）；旧后端无 on_disk 字段时回退到已核验比例
+const assetPct = computed(() => {
+  const c = completion.value
+  if (!c) return null
+  if (c.asset_on_disk == null) return c.asset_rate
+  return c.denominators.assets === 0 ? null : c.asset_on_disk / c.denominators.assets
+})
+const resourcePct = computed(() => {
+  const c = completion.value
+  if (!c) return null
+  if (c.resource_on_disk == null) return c.resource_rate
+  return c.denominators.resources === 0 ? null : c.resource_on_disk / c.denominators.resources
 })
 
 // 字节进度分母：已知大小资源的期望字节总和（后端新字段；旧响应缺失时回退为 0）
@@ -247,8 +279,11 @@ const byteBarStyle = computed(() => {
 })
 
 const byteFoot = computed(() => {
-  const b = completion.value?.byte_progress
-  if (!b) return ''
+  const c = completion.value
+  const b = c?.byte_progress
+  if (!c || !b) return ''
+  // 云端一个条目都没观察到：「0 B — 全部大小已知」读起来像已完成，改用空态措辞
+  if (nothingTracked(status.value)) return t('dash.nothingTracked')
   if (b.unknown_resources > 0) return t('dash.unknownNotCounted', { n: b.unknown_resources })
   return t('dash.allSizesKnown')
 })
@@ -280,6 +315,9 @@ const conclusionReasons = computed(() => {
   const f = (status.value?.completion as any)?.factors
   if (!f) return []
   const out: string[] = []
+  // 从未扫描/同步（云端一个条目都没有）时不构成「覆盖不完整」告警：
+  // coverage_ok=false 只是"还没数据"的副产物，不是需要处理的问题
+  const notStarted = nothingTracked(status.value)
   if (f.waiting_auth) out.push(t('dash.r.auth'))
   if (f.failed_tasks > 0) out.push(t('dash.r.failed', { n: f.failed_tasks }))
   if (f.waiting_retry > 0) out.push(t('dash.r.retry', { n: f.waiting_retry }))
@@ -288,7 +326,7 @@ const conclusionReasons = computed(() => {
   if (f.insufficiently_verified_resources > 0)
     out.push(t('dash.r.unverified', { n: f.insufficiently_verified_resources }))
   if (f.unresolved_tasks > 0) out.push(t('dash.r.unresolved', { n: f.unresolved_tasks }))
-  if (!f.coverage_ok) out.push(t('dash.r.coverage'))
+  if (!f.coverage_ok && !notStarted) out.push(t('dash.r.coverage'))
   if (f.confirmation_scan_matches === false) out.push(t('dash.r.confirm'))
   return out.slice(0, 4)
 })
@@ -355,18 +393,19 @@ onUnmounted(() => {
 
   <template v-if="status">
     <div class="cards" style="margin-top: 0.4rem">
-      <!-- 照片/视频完成度：一张照片（含 Live Photo 等）的全部必需组件都已下载且校验达标 -->
+      <!-- 照片/视频完成度：按「已在本机」计（含后台哈希核验中的本地索引文件）；
+           顶部「已验证备份」状态仍只认核验通过的文件 -->
       <div class="tile">
         <div class="label">{{ t('dash.assetRate') }} <span class="pulse" v-if="status.scan_in_progress"></span></div>
-        <div class="value grad">{{ pct(status.completion.asset_rate) }}</div>
-        <div class="tile-bar"><div class="tile-fill" :style="barStyle(status.completion.asset_rate)" /></div>
+        <div class="value grad">{{ pct(assetPct) }}</div>
+        <div class="tile-bar"><div class="tile-fill" :style="barStyle(assetPct)" /></div>
         <div class="foot">{{ assetFoot }}</div>
       </div>
       <!-- 文件完成度：单个文件（Live Photo 的视频、RAW 等各算一个）维度 -->
       <div class="tile">
         <div class="label">{{ t('dash.resourceRate') }}</div>
-        <div class="value">{{ pct(status.completion.resource_rate) }}</div>
-        <div class="tile-bar"><div class="tile-fill" :style="barStyle(status.completion.resource_rate)" /></div>
+        <div class="value">{{ pct(resourcePct) }}</div>
+        <div class="tile-bar"><div class="tile-fill" :style="barStyle(resourcePct)" /></div>
         <div class="foot">{{ resourceFoot }}</div>
       </div>
       <!-- 已下载体积：分母为云端已知大小的总和；大小未知的文件如实注明不计入 -->
@@ -379,8 +418,8 @@ onUnmounted(() => {
         <div class="tile-bar"><div class="tile-fill" :style="byteBarStyle" /></div>
         <div class="foot">{{ byteFoot }}</div>
       </div>
-      <!-- 本地已有（未核验）：扫描期按文件名+大小匹配到的磁盘已有文件。
-           不计入完成度；点「重新校验」哈希定基线升级后才计入。 -->
+      <!-- 本地已有（未核验）：扫描期按文件名+大小匹配到、后台哈希核验尚未完成的文件。
+           已计入上方两个完成度；核验完成或失败（转修复下载）后从此卡片退出。 -->
       <div class="tile" v-if="sizeMatchOnly > 0">
         <div class="label">{{ t('dash.localIndexed') }}</div>
         <div class="value">{{ sizeMatchOnly }}</div>
@@ -391,8 +430,10 @@ onUnmounted(() => {
     <h2 class="section">{{ t('dash.actions') }}</h2>
     <div class="actions">
       <!-- 扫描组：只读云端，产出不可变清单，绝不自动下载 -->
+      <!-- 页面唯一 primary 是同步按钮；扫描为常规按钮 -->
       <button
-        class="btn primary"
+        class="btn"
+        type="button"
         :disabled="status.scan_in_progress"
         @click="action('/api/v1/scans', selectedAccountId != null ? { account_id: selectedAccountId } : {}, 'dash.scanStarted')"
       >
@@ -402,14 +443,15 @@ onUnmounted(() => {
            暂停中且曾成功启动过 → 恢复同步；队列有活动（执行中/待执行/重试等待）→ 暂停同步；
            空闲 → 开始同步（生成差异计划）。开始后下一次轮询自动切为「暂停」。
            ever_started 缺省（旧后端）时保持旧行为（仅按 paused 判断）。 -->
-      <button v-if="status.sync_paused && status.sync_ever_started !== false" class="btn primary" @click="action('/api/v1/sync/resume')">
+      <button v-if="status.sync_paused && status.sync_ever_started !== false" type="button" class="btn primary" @click="action('/api/v1/sync/resume')">
         <Icon name="play" :size="15" /> {{ t('dash.resumeSync') }}
       </button>
-      <button v-else-if="syncRunning" class="btn" @click="action('/api/v1/sync/pause')">
+      <button v-else-if="syncRunning" type="button" class="btn" @click="action('/api/v1/sync/pause')">
         <Icon name="pause" :size="15" /> {{ t('dash.pauseSync') }}
       </button>
       <button
         v-else
+        type="button"
         class="btn primary"
         :disabled="syncStarting || status.scan_in_progress"
         :title="status.scan_in_progress ? t('dash.startSyncAfterScan') : undefined"
@@ -418,10 +460,22 @@ onUnmounted(() => {
         <Icon name="download" :size="15" :class="{ spin: syncStarting }" />
         {{ syncStarting ? t('dash.syncing') : t('dash.startSync') }}
       </button>
-      <button class="btn" @click="action('/api/v1/tasks/retry-failed')">
+      <button
+        type="button"
+        class="btn"
+        :disabled="!retryEnabled"
+        :title="retryEnabled ? undefined : t('dash.retryNoneHint')"
+        @click="action('/api/v1/tasks/retry-failed')"
+      >
         <Icon name="retry" :size="15" /> {{ t('dash.retryAllFailed') }}
       </button>
-      <button class="btn" @click="action('/api/v1/verifications', {}, 'dash.verifyStarted')">
+      <button
+        type="button"
+        class="btn"
+        :disabled="!reverifyEnabled"
+        :title="reverifyEnabled ? undefined : t('dash.reverifyNoneHint')"
+        @click="action('/api/v1/verifications', {}, 'dash.verifyStarted')"
+      >
         <Icon name="verify" :size="15" /> {{ t('dash.reverify') }}
       </button>
     </div>
@@ -510,8 +564,9 @@ onUnmounted(() => {
           </span>
         </div>
       </div>
-      <!-- 扫描详情与日志：默认直接展开在仪表盘内，不再跳转到 /scans -->
-      <ScanDetailsPanel />
+      <!-- 扫描详情与日志：默认直接展开在仪表盘内，不再跳转到 /scans；
+           active：扫描进行中 → 日志 HTTP 拉取用短间隔（多账号下仅凭日志尾部判断会提前降速） -->
+      <ScanDetailsPanel :active="true" />
     </template>
 
     <!-- 多账号：逐账号进度（单账号聚合口径已足够，不重复展示） -->

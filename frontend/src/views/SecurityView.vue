@@ -8,6 +8,7 @@ import QRCode from 'qrcode'
 import { api, setCsrfToken } from '../api'
 import { useI18n } from '../i18n'
 import { registerPasskey, webauthnAvailable } from '../webauthn'
+import { passwordChangeValid, validatePasswordChange } from '../validation'
 
 const { t } = useI18n()
 const router = useRouter()
@@ -24,6 +25,22 @@ const pwOld = ref('')
 const pwNew = ref('')
 const pwConfirm = ref('')
 const pwChanging = ref(false)
+// 行内校验：离开输入框后才显示提示（避免边输入边报错）；提交按钮在无效期间禁用。
+// 后端规则只有「新密码非空」+ 两次一致，不另造长度/复杂度策略。
+const pwTouched = ref({ next: false, confirm: false })
+const pwIssues = computed(() => validatePasswordChange(pwNew.value, pwConfirm.value))
+const pwNewError = computed(() =>
+  pwTouched.value.next && pwIssues.value.newIssue
+    ? t(pwIssues.value.newIssue === 'empty' ? 'v.sec.pwNewEmpty' : 'v.sec.pwMismatch')
+    : '',
+)
+const pwConfirmError = computed(() => {
+  if (!pwTouched.value.confirm) return ''
+  const issue = pwIssues.value.confirmIssue
+  if (issue === 'empty') return t('v.sec.pwConfirmEmpty')
+  if (issue === 'mismatch') return t('v.sec.pwMismatch')
+  return ''
+})
 
 // TOTP 绑定流程状态
 const setupSecret = ref('')
@@ -217,6 +234,7 @@ const hasPasskeys = computed(() => passkeys.value.length > 0)
         style="display: flex; flex-direction: column; gap: 0.6rem; max-width: 22rem"
         @submit.prevent="changePassword"
       >
+        <label class="field-label" for="pw-old">{{ t('v.sec.pwOld') }}</label>
         <input
           v-model="pwOld"
           class="input"
@@ -225,7 +243,9 @@ const hasPasskeys = computed(() => passkeys.value.length > 0)
           name="pw-old"
           autocomplete="current-password"
           :placeholder="t('v.sec.pwOld')"
+          required
         />
+        <label class="field-label" for="pw-new">{{ t('v.sec.pwNew') }}</label>
         <input
           v-model="pwNew"
           class="input"
@@ -234,7 +254,13 @@ const hasPasskeys = computed(() => passkeys.value.length > 0)
           name="pw-new"
           autocomplete="new-password"
           :placeholder="t('v.sec.pwNew')"
+          :aria-invalid="pwTouched.next && !!pwIssues.newIssue"
+          :aria-describedby="pwNewError ? 'pw-new-error' : undefined"
+          required
+          @blur="pwTouched.next = true"
         />
+        <div v-if="pwNewError" id="pw-new-error" class="field-error" style="margin-top: -0.35rem">{{ pwNewError }}</div>
+        <label class="field-label" for="pw-confirm">{{ t('v.sec.pwConfirm') }}</label>
         <input
           v-model="pwConfirm"
           class="input"
@@ -243,11 +269,16 @@ const hasPasskeys = computed(() => passkeys.value.length > 0)
           name="pw-confirm"
           autocomplete="new-password"
           :placeholder="t('v.sec.pwConfirm')"
+          :aria-invalid="pwTouched.confirm && !!pwIssues.confirmIssue"
+          :aria-describedby="pwConfirmError ? 'pw-confirm-error' : undefined"
+          required
+          @blur="pwTouched.confirm = true"
         />
+        <div v-if="pwConfirmError" id="pw-confirm-error" class="field-error" style="margin-top: -0.35rem">{{ pwConfirmError }}</div>
         <button
           class="btn primary"
           type="submit"
-          :disabled="pwChanging || !pwOld || !pwNew || !pwConfirm"
+          :disabled="pwChanging || !pwOld || !passwordChangeValid(pwNew, pwConfirm)"
         >
           {{ pwChanging ? '…' : t('v.sec.pwChange') }}
         </button>
@@ -269,16 +300,16 @@ const hasPasskeys = computed(() => passkeys.value.length > 0)
           </div>
         </div>
         <div style="display: flex; gap: 0.6rem; margin-top: 0.6rem">
-          <input v-model="confirmCode" class="input" inputmode="numeric" maxlength="6" :placeholder="t('v.sec.totpCodePlaceholder')" style="max-width: 10rem; letter-spacing: 0.3em; text-align: center" />
-          <button class="btn primary" :disabled="confirmCode.length !== 6" @click="totpConfirm">{{ t('v.sec.totpConfirm') }}</button>
+          <input v-model="confirmCode" class="input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" :aria-label="t('v.sec.totpCodePlaceholder')" :placeholder="t('v.sec.totpCodePlaceholder')" style="max-width: 10rem; letter-spacing: 0.3em; text-align: center" />
+          <button type="button" class="btn primary" :disabled="confirmCode.length !== 6" @click="totpConfirm">{{ t('v.sec.totpConfirm') }}</button>
         </div>
       </template>
     </div>
     <div v-else>
       <p class="sec-note">{{ t('v.sec.totpOn') }}</p>
       <div style="display: flex; gap: 0.6rem">
-        <input v-model="disableCode" class="input" inputmode="numeric" maxlength="6" :placeholder="t('v.sec.totpCodePlaceholder')" style="max-width: 10rem; letter-spacing: 0.3em; text-align: center" />
-        <button class="btn" :disabled="disableCode.length !== 6" @click="totpDisable">{{ t('v.sec.totpDisable') }}</button>
+        <input v-model="disableCode" class="input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" :aria-label="t('v.sec.totpCodePlaceholder')" :placeholder="t('v.sec.totpCodePlaceholder')" style="max-width: 10rem; letter-spacing: 0.3em; text-align: center" />
+        <button type="button" class="btn" :disabled="disableCode.length !== 6" @click="totpDisable">{{ t('v.sec.totpDisable') }}</button>
       </div>
     </div>
 
@@ -287,7 +318,7 @@ const hasPasskeys = computed(() => passkeys.value.length > 0)
     <p class="sec-note">{{ t('v.sec.passkeyIntro') }}</p>
     <div v-for="p in passkeys" :key="p.id" class="sec-passkey-row">
       <template v-if="renamingId === p.id">
-        <input v-model="renameValue" class="input" maxlength="60" style="max-width: 16rem" @keyup.enter="passkeyRenameSave" />
+        <input v-model="renameValue" class="input" type="text" maxlength="60" :aria-label="t('v.sec.passkeyRename')" style="max-width: 16rem" @keyup.enter="passkeyRenameSave" />
         <span style="display: flex; gap: 0.4rem">
           <button class="btn" style="padding: 0.2rem 0.6rem; font-size: 0.76rem" :disabled="!renameValue.trim()" @click="passkeyRenameSave">
             {{ t('v.sec.renameSave') }}

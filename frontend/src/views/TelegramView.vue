@@ -4,6 +4,8 @@ import { telegramApi, type PendingChat, type TelegramStatus } from '../api'
 import Icon from '../components/Icon.vue'
 import { createThrottled, SSE_FALLBACK_POLL_MS, subscribeEvents } from '../events'
 import { useI18n } from '../i18n'
+import { isConnectivityKind, pollErrorKey } from '../telegramPoll'
+import { parseChatId, sanitizeChatIdInput } from '../validation'
 
 const { t } = useI18n()
 
@@ -47,6 +49,21 @@ const badge = computed(() => {
   if (s.last_poll_error) return { key: 'v.tg.state.pollError', cls: 'bad' }
   if (s.running) return { key: 'v.tg.state.running', cls: 'ok' }
   return { key: 'v.tg.state.stopped', cls: 'warn' }
+})
+
+// 轮询错误：后端只回传稳定原因码 kind（+ 类名 type 作技术细节），页面按当前语种本地化；
+// 原始异常消息可能含 /bot<token>/ 路径，后端从不回传，这里也从不展示。
+const pollError = computed(() => status.value?.last_poll_error ?? null)
+const pollErrorText = computed(() =>
+  t(pollErrorKey(pollError.value?.kind), { code: pollError.value?.error_code ?? '' }),
+)
+// 代理提示只对连接层原因有意义：未配置代理 → 建议配置；已配置仍失败 → 排查代理本身
+const pollHintKey = computed(() => {
+  const e = pollError.value
+  if (!e || !isConnectivityKind(e.kind)) return ''
+  if (status.value?.proxy_configured === true) return 'v.tg.pollErrorViaProxy'
+  if (status.value?.proxy_configured === false) return 'v.tg.pollErrorNoProxy'
+  return ''
 })
 
 // 契约修订：已配置时 token 留空 = 保持现有 token（仅更新 chat_ids），保存不禁用；
@@ -199,8 +216,13 @@ async function sendTest() {
   info.value = ''
   busy.value = true
   try {
-    await telegramApi.sendTest()
-    info.value = t('v.tg.testOk')
+    // 后端 200 但 status=failed：部分/全部 chat 发送失败（网络不通等），不能报成功
+    const result = await telegramApi.sendTest()
+    if (result.status === 'failed') {
+      error.value = t('v.tg.testFailed', { chats: result.failed.join(', ') })
+    } else {
+      info.value = t('v.tg.testOk')
+    }
   } catch (e: any) {
     error.value = e.message
   } finally {
@@ -208,11 +230,20 @@ async function sendTest() {
   }
 }
 
+// chat_id 只接受数字（可带前导 -）：输入即过滤非法字符，解析不出来时「添加」禁用
+const parsedChatId = computed(() => parseChatId(newChatId.value))
+const chatIdInvalid = computed(() => newChatId.value.length > 0 && parsedChatId.value === null)
+function onChatIdInput(e: Event): void {
+  const el = e.target as HTMLInputElement
+  const clean = sanitizeChatIdInput(el.value)
+  if (clean !== el.value) el.value = clean
+  newChatId.value = clean
+}
 function addChat() {
   error.value = ''
-  const id = Number(newChatId.value.trim())
-  if (!Number.isInteger(id)) {
-    error.value = t('v.tg.invalidChatId')
+  const id = parsedChatId.value
+  if (id === null) {
+    if (newChatId.value) error.value = t('v.tg.invalidChatId')
     return
   }
   if (!chatIds.value.includes(id)) chatIds.value.push(id)
@@ -319,8 +350,24 @@ onUnmounted(() => {
             <tr v-if="status.last_poll_error">
               <td style="color: var(--text-dim)">{{ t('v.tg.lastPollError') }}</td>
               <td>
-                <code>{{ status.last_poll_error.type }}</code>
-                · {{ formatTime(status.last_poll_error.at) }}
+                {{ pollErrorText }}
+                <span
+                  style="color: var(--text-dim)"
+                  :title="status.last_poll_error.type"
+                >
+                  · {{ formatTime(status.last_poll_error.at) }}
+                </span>
+                <div style="font-size: 0.75rem; color: var(--text-dim); margin-top: 0.2rem">
+                  {{
+                    t('v.tg.pollErrorRetrying', {
+                      failures: status.last_poll_error.failures,
+                      seconds: Math.ceil(status.last_poll_error.retry_in),
+                    })
+                  }}
+                </div>
+                <div v-if="pollHintKey" style="font-size: 0.75rem; margin-top: 0.2rem">
+                  {{ t(pollHintKey) }}
+                </div>
               </td>
             </tr>
           </tbody>
@@ -347,38 +394,37 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- 配置表单：token 整体替换 + chat 列表管理 -->
-      <div class="glass panel">
-        <h3>{{ t('v.tg.configTitle') }}</h3>
-        <label style="display: block; font-size: 0.8rem; color: var(--text-dim)">
-          {{ t('v.tg.tokenLabel') }}
-        </label>
+      <!-- 配置表单：token 整体替换 + chat 列表管理（真实 <form>：label/for + autocomplete，
+           保存为 submit；chat_id 添加为 type=button，输入框内 Enter 只添加不提交） -->
+      <form class="glass panel" aria-labelledby="tg-config-title" @submit.prevent="saveConfig">
+        <h3 id="tg-config-title">{{ t('v.tg.configTitle') }}</h3>
+        <label class="field-label" for="tg-token" style="margin-top: 0.25rem">{{ t('v.tg.tokenLabel') }}</label>
         <input
+          id="tg-token"
           v-model="tokenInput"
           class="input"
           type="password"
+          name="token"
           autocomplete="off"
           :placeholder="
             status.configured && status.token_masked
               ? status.token_masked
               : t('v.tg.tokenPlaceholderNew')
           "
-          style="width: 100%; margin-top: 0.25rem"
+          style="width: 100%"
         />
         <p style="font-size: 0.75rem; color: var(--text-dim); line-height: 1.6; margin: 0.4rem 0 0.9rem">
           {{ status.configured ? t('v.tg.tokenKeepHint') : t('v.tg.tokenReplaceHint') }}
         </p>
 
-        <label style="display: block; font-size: 0.8rem; color: var(--text-dim)">
-          {{ t('v.tg.chatsLabel') }}
-        </label>
+        <div class="field-label" style="margin-top: 0.25rem">{{ t('v.tg.chatsLabel') }}</div>
         <div
           v-if="chatIds.length > 0"
           style="display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.4rem"
         >
           <span v-for="id in chatIds" :key="id" class="chat-chip">
             <code>{{ id }}</code>
-            <button class="chip-x" :title="t('v.tg.chatRemove')" @click="removeChat(id)">
+            <button type="button" class="chip-x" :title="t('v.tg.chatRemove')" :aria-label="`${t('v.tg.chatRemove')} ${id}`" @click="removeChat(id)">
               <Icon name="x" :size="12" />
             </button>
           </span>
@@ -386,30 +432,43 @@ onUnmounted(() => {
         <p v-else style="font-size: 0.78rem; color: var(--text-dim); margin: 0.4rem 0">
           {{ t('v.tg.chatsEmpty') }}
         </p>
-        <div style="display: flex; gap: 0.5rem; margin-top: 0.6rem">
+        <label class="field-label" for="tg-chat-id" style="margin-top: 0.4rem">{{ t('v.tg.chatIdLabel') }}</label>
+        <div style="display: flex; gap: 0.5rem; margin-top: 0.15rem">
           <input
+            id="tg-chat-id"
             v-model="newChatId"
             class="input"
             type="text"
+            name="chat-id"
             inputmode="numeric"
+            autocomplete="off"
             :placeholder="t('v.tg.chatAddPlaceholder')"
+            :aria-invalid="chatIdInvalid"
+            :aria-describedby="chatIdInvalid ? 'tg-chat-id-hint tg-chat-id-error' : 'tg-chat-id-hint'"
             style="flex: 1"
-            @keydown.enter="addChat"
+            @input="onChatIdInput"
+            @keydown.enter.prevent.stop="addChat"
           />
-          <button class="btn" @click="addChat">{{ t('v.tg.chatAdd') }}</button>
+          <button type="button" class="btn" :disabled="parsedChatId === null" @click="addChat">{{ t('v.tg.chatAdd') }}</button>
         </div>
+        <div id="tg-chat-id-hint" class="field-hint">{{ t('v.tg.chatIdHint') }}</div>
+        <div v-if="chatIdInvalid" id="tg-chat-id-error" class="field-error">{{ t('v.tg.invalidChatId') }}</div>
 
         <div style="margin-top: 1rem">
-          <button class="btn primary" :disabled="!canSave" :title="canSave ? '' : t('v.tg.tokenRequired')" @click="saveConfig">
+          <button type="submit" class="btn primary" :disabled="!canSave" :title="canSave ? '' : t('v.tg.tokenRequired')">
             <Icon name="check" :size="15" /> {{ t('v.tg.save') }}
           </button>
         </div>
-      </div>
+      </form>
     </div>
 
     <!-- chat_id 自动发现面板（token 已配置时显示并轮询） -->
     <div v-if="status.configured" class="glass panel" style="margin-top: 1rem">
       <h3>{{ t('v.tg.pendingTitle') }}</h3>
+      <!-- 发现依赖 getUpdates 轮询：连不上 Telegram 时消息永远到不了 bot，必须说清楚 -->
+      <p v-if="pollError" class="notice" style="margin: 0.4rem 0 0.8rem">
+        {{ t('v.tg.pendingBlocked') }}
+      </p>
       <p v-if="status.allowed_chats.length === 0" class="notice" style="margin: 0.4rem 0 0.8rem">
         {{ t('v.tg.pendingGuide') }}
       </p>

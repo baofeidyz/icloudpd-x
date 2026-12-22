@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { ref, watch, onMounted, onUnmounted } from 'vue'
+import { onBeforeRouteLeave } from 'vue-router'
 import { api } from '../api'
+import { accountLabel, accounts as storeAccounts, refreshAccounts } from '../accountStore'
 import { createThrottled, SSE_FALLBACK_POLL_MS, subscribeEvents } from '../events'
 import Icon from '../components/Icon.vue'
 import ScopeEditor from '../components/ScopeEditor.vue'
@@ -40,14 +42,8 @@ function setShortPolling(on: boolean) {
 watch(loginPending, setShortPolling)
 // 第二步（2FA 输入区）只在后端真的要求验证码时才展开
 const mfaActive = ref(false)
-// 多账号体系：账号清单 + 当前登录流程针对的账号
-interface AccountEntry {
-  account_id: number
-  display_name: string | null
-  auth_state: string
-  next?: string
-}
-const accounts = ref<AccountEntry[]>([])
+// 多账号体系：账号清单来自全局 accountStore（与顶栏/守卫共享同一请求）+ 当前登录流程针对的账号
+const accounts = storeAccounts
 const activeAccountId = ref<number | null>(null)
 // SMS 2FA 备用通道：可信号码列表 + 当前选择的号码（push 不可用时）
 const phones = ref<Array<{ id: number; obfuscated_number: string }>>([])
@@ -150,7 +146,9 @@ function onPaste(e: ClipboardEvent) {
   codeInputs.value[Math.min(text.length, 5)]?.focus()
 }
 
-async function refresh() {
+// fresh=false：挂载/轮询刷新走共享 store 的短复用窗口（与 App 挂载、SSE snapshot 的拉取合并）；
+// fresh=true：登录刚新增/更新了账号，必须立刻读到最新清单
+async function refresh(fresh = false) {
   try {
     const s = await api.get<{
       state: string
@@ -163,12 +161,8 @@ async function refresh() {
   } catch {
     /* 轮询错误忽略 */
   }
-  try {
-    const a = await api.get<{ accounts: AccountEntry[] }>('/api/v1/accounts')
-    accounts.value = a.accounts
-  } catch {
-    /* 轮询错误忽略 */
-  }
+  // 账号清单走共享 store（失败静默）
+  void refreshAccounts({ maxAgeMs: fresh ? 0 : 2000 })
 }
 
 async function startLogin() {
@@ -201,7 +195,7 @@ async function startLogin() {
     // connecting = 异步登录进行中 → 保持 3s 短轮询；applyStatus 命中终态时撤除
     loginPending.value = r.next === 'connecting'
     applyStatus(r.status, r.next)
-    await refresh()
+    await refresh(true)
   } catch (e: any) {
     error.value = e.code === 'PASSWORD_REQUIRED' ? t('auth.passwordRequired') : e.message
   }
@@ -226,13 +220,17 @@ async function submitMfa() {
   }
 }
 
+onBeforeRouteLeave(() => confirmDiscard())
+
 onMounted(() => {
   refresh()
+  window.addEventListener('beforeunload', onBeforeUnload)
   fallbackTimer = window.setInterval(refresh, SSE_FALLBACK_POLL_MS)
   // SSE 建连/断线重连都会推 snapshot → 节流刷新（覆盖前台回归等场景）
   unsubSnapshot = subscribeEvents('snapshot', () => throttledRefresh.call())
 })
 onUnmounted(() => {
+  window.removeEventListener('beforeunload', onBeforeUnload)
   if (fallbackTimer !== null) clearInterval(fallbackTimer)
   setShortPolling(false)
   unsubSnapshot?.()
@@ -246,8 +244,22 @@ const scopeEd = ref<InstanceType<typeof ScopeEditor> | null>(null)
 const layoutEd = ref<InstanceType<typeof LayoutEditor> | null>(null)
 const photoSizeEd = ref<InstanceType<typeof PhotoSizeEditor> | null>(null)
 
+// 未保存修改守卫：收起面板 / 站内离开 / 关闭页面前确认（没有改动时不打扰）
+function isDirty(): boolean {
+  return !!(scopeEd.value?.changed() || layoutEd.value?.changed() || photoSizeEd.value?.changed())
+}
+function confirmDiscard(): boolean {
+  return !isDirty() || window.confirm(t('scope.unsavedConfirm'))
+}
+function onBeforeUnload(e: BeforeUnloadEvent): void {
+  if (!isDirty()) return
+  e.preventDefault()
+  e.returnValue = ''
+}
+
 function toggleScopeEditor(accountId: number) {
   if (scopeFor.value === accountId) {
+    if (!confirmDiscard()) return
     scopeFor.value = null
     return
   }
@@ -286,48 +298,71 @@ async function saveAll(accountId: number) {
   <div class="notice" style="margin: 1rem 0">{{ t('auth.prerequisite') }}</div>
 
   <div class="glass panel" style="margin-top: 1rem">
-      <h3>{{ t('auth.step1') }}</h3>
-      <input v-model="username" class="input" autocomplete="username" placeholder="user@icloud.com" />
+      <!-- 真实 <form> + 可见 label + autocomplete：密码管理器能正确识别 Apple ID（username）
+           与其密码（current-password），不再把管理站密码误填进来 -->
+      <form aria-labelledby="apple-form-title" @submit.prevent="startLogin">
+        <h3 id="apple-form-title">{{ t('auth.step1') }}</h3>
+        <label class="field-label" for="apple-id">{{ t('auth.appleId') }}</label>
+        <input
+          id="apple-id"
+          v-model="username"
+          class="input"
+          type="text"
+          name="apple-id"
+          autocomplete="username"
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+          placeholder="user@icloud.com"
+          required
+        />
 
-      <input
-        v-model="password"
-        class="input"
-        type="password"
-        autocomplete="current-password"
-        :placeholder="t('auth.password')"
-        style="margin-top: 0.6rem"
-      />
+        <label class="field-label" for="apple-id-password" style="margin-top: 0.6rem">{{ t('auth.password') }}</label>
+        <input
+          id="apple-id-password"
+          v-model="password"
+          class="input"
+          type="password"
+          name="password"
+          autocomplete="current-password"
+          placeholder="Apple ID 密码"
+          required
+        />
 
-      <!-- 云上贵州勾选只占文本宽度；「连接」按钮靠右与其同行 -->
-      <div style="display: flex; align-items: center; gap: 0.6rem; margin-top: 0.6rem">
-        <label v-if="locale === 'zh-Hans'" class="option-row" style="flex: none">
-          <input v-model="isGuizhou" type="checkbox" />
-          <span>{{ t('auth.guizhou') }}</span>
-        </label>
-        <button class="btn primary" style="margin-left: auto; white-space: nowrap" :disabled="!username || !password" @click="startLogin">
-          <Icon name="key" :size="15" /> {{ t('auth.connect') }}
-        </button>
-      </div>
+        <!-- 云上贵州勾选只占文本宽度；「连接」按钮靠右与其同行 -->
+        <div style="display: flex; align-items: center; gap: 0.6rem; margin-top: 0.6rem">
+          <label v-if="locale === 'zh-Hans'" class="option-row" style="flex: none">
+            <input v-model="isGuizhou" type="checkbox" />
+            <span>{{ t('auth.guizhou') }}</span>
+          </label>
+          <button class="btn primary" type="submit" style="margin-left: auto; white-space: nowrap" :disabled="!username || !password">
+            <Icon name="key" :size="15" /> {{ t('auth.connect') }}
+          </button>
+        </div>
+      </form>
 
-      <template v-if="mfaActive">
-        <h3 style="margin-top: 1.5rem">{{ t('auth.step2') }}</h3>
+      <form v-if="mfaActive" aria-labelledby="mfa-form-title" @submit.prevent="submitMfa">
+        <h3 id="mfa-form-title" style="margin-top: 1.5rem">{{ t('auth.step2') }}</h3>
         <!-- SMS 备用通道：push 码不可用时可选号码发送短信验证码 -->
         <div v-if="phones.length > 0" style="display: flex; gap: 0.6rem; align-items: center; margin-top: 0.6rem">
-          <select v-model="selectedPhoneId" class="input" style="width: auto">
+          <select v-model="selectedPhoneId" class="input" style="width: auto" :aria-label="t('auth.smsPhone')">
             <option v-for="p in phones" :key="p.id" :value="p.id">{{ p.obfuscated_number }}</option>
           </select>
-          <button class="btn" style="white-space: nowrap" @click="sendSmsCode">
+          <button type="button" class="btn" style="white-space: nowrap" @click="sendSmsCode">
             {{ smsSent ? t('auth.smsResend') : t('auth.smsSend') }}
           </button>
         </div>
-        <div class="code-row" @paste="onPaste">
+        <div class="code-row" role="group" :aria-label="t('auth.step2')" @paste="onPaste">
           <input
             v-for="i in 6"
             :key="i"
             :ref="(el) => { if (el) codeInputs[i - 1] = el as HTMLInputElement }"
             class="digit"
+            type="text"
             inputmode="numeric"
+            autocomplete="one-time-code"
             maxlength="1"
+            :aria-label="t('auth.codeDigit', { n: i })"
             :value="digits[i - 1]"
             @input="onDigit(i - 1, $event)"
             @keydown="onKeydown(i - 1, $event)"
@@ -335,9 +370,9 @@ async function saveAll(accountId: number) {
         </div>
         <!-- 底部右侧：与「连接」按钮右缘对齐 -->
         <div style="display: flex; justify-content: flex-end; margin-top: 0.6rem">
-          <button class="btn primary" :disabled="code.length !== 6" @click="submitMfa">{{ t('auth.verifyLogin') }}</button>
+          <button class="btn primary" type="submit" :disabled="code.length !== 6">{{ t('auth.verifyLogin') }}</button>
         </div>
-      </template>
+      </form>
   </div>
 
   <!-- 账号清单（多账号体系：每账号一条状态；单账号也统一渲染） -->
@@ -345,7 +380,7 @@ async function saveAll(accountId: number) {
     <h3>{{ t('auth.accounts') }}</h3>
     <div v-for="acc in accounts" :key="acc.account_id" class="account-block">
       <div class="account-row">
-        <span v-if="acc.display_name" style="font-size: 0.9rem">{{ acc.display_name }}</span>
+        <span v-if="acc.display_name" style="font-size: 0.9rem" :title="acc.display_name">{{ accountLabel(acc, t) }}</span>
         <span class="state-badge" :class="acc.auth_state === 'AUTHENTICATED' ? 'ok' : 'warn'">
           {{ t(`auth.state.${acc.auth_state}`) }}
         </span>
@@ -384,7 +419,13 @@ async function saveAll(accountId: number) {
           <span v-if="allSaved" class="saved-tip">{{ (scopeEd?.changed() || photoSizeEd?.changed()) ? t('scope.savedAllRescan') : t('scope.savedAllLayoutOnly') }}</span>
           <span v-else class="hint">{{ (scopeEd?.changed() || photoSizeEd?.changed()) ? t('scope.saveAllHintRescan') : t('scope.saveAllHintLayoutOnly') }}</span>
           <span v-if="allSaved && syncAutoPaused" class="paused-tip">{{ t('scope.savedPaused') }}</span>
-          <button class="btn primary" :disabled="saveAllBusy" @click="saveAll(acc.account_id)">
+          <button
+            class="btn primary"
+            type="button"
+            :disabled="saveAllBusy || layoutEd?.invalid"
+            :title="layoutEd?.invalid ? t('layout.saveBlocked') : undefined"
+            @click="saveAll(acc.account_id)"
+          >
             {{ t('scope.save') }}
           </button>
         </div>

@@ -2,6 +2,7 @@
 import { ref, onMounted } from 'vue'
 import { api } from '../api'
 import { useI18n } from '../i18n'
+import { sharedLibraryId, sharedLibraryLabel } from '../accountStore'
 
 const { t } = useI18n()
 
@@ -146,7 +147,7 @@ onMounted(() => {
               :disabled="!o.supported"
               @change="setSharedChecked(o.route.split(':', 2)[1], ($event.target as HTMLInputElement).checked)"
             />
-            <span>{{ o.label }}<span v-if="o.count != null" class="count"> · {{ o.count }}</span></span>
+            <span :title="sharedLibraryId(o.label) ? o.label : undefined">{{ sharedLibraryLabel(o.label, t) }}<span v-if="o.count != null" class="count"> · {{ o.count }}</span></span>
           </label>
           <div v-if="sharedLibOptions().length === 0" class="hint" style="margin: 0">{{ t('scope.noShared') }}</div>
         </div>

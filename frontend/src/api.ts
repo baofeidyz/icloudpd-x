@@ -20,21 +20,35 @@ function currentCsrf(): string | null {
 
 // 用原生 fetch 重取 CSRF（避免 api.get 的 401 重定向副作用）。
 // 返回 false 表示会话已死（401），调用方应引导重新登录。
-async function refreshCsrf(): Promise<boolean> {
-  try {
-    const resp = await fetch('/api/v1/auth/csrf', { credentials: 'same-origin' })
-    if (resp.ok) {
-      const data = await resp.json()
-      csrfToken = typeof data.csrf_token === 'string' ? data.csrf_token : null
-      return csrfToken !== null
+// 路由守卫（main.ts）、App 引导与 403 重试共用同一入口：并发调用共享同一个在途请求，
+// 同一次页面加载内 /api/v1/auth/csrf 只发一次。
+let csrfPriming: Promise<boolean> | null = null
+let csrfPrimed = false // 本次页面生命周期内已成功拿到过 token
+
+export function refreshCsrf(): Promise<boolean> {
+  if (csrfPriming) return csrfPriming
+  csrfPriming = (async () => {
+    try {
+      const resp = await fetch('/api/v1/auth/csrf', { credentials: 'same-origin' })
+      if (resp.ok) {
+        const data = await resp.json()
+        csrfToken = typeof data.csrf_token === 'string' ? data.csrf_token : null
+        if (csrfToken !== null) csrfPrimed = true
+        return csrfToken !== null
+      }
+    } catch {
+      /* 网络错误忽略 */
     }
-  } catch {
-    /* 网络错误忽略 */
-  }
-  return false
+    return false
+  })().finally(() => {
+    csrfPriming = null
+  })
+  return csrfPriming
 }
 
 export async function bootstrapCsrfToken(): Promise<void> {
+  // 路由守卫刚为本次页面加载探过会话（同一接口）且已持有 token：不再重复请求
+  if (csrfPrimed && currentCsrf() !== null) return
   await refreshCsrf()
 }
 
@@ -110,8 +124,25 @@ export interface TelegramStatus {
   config_source: 'env' | 'store' | 'file' | 'none'
   running: boolean
   allowed_chats: number[]
-  last_poll_error: { type: string; at: string } | null
+  // kind = 后端稳定原因码（proxy / connect_timeout / connection / tls / timeout / http /
+  // bad_response / api / unknown），前端据此本地化；type 只是异常类名，仅作技术细节提示
+  last_poll_error: {
+    type: string
+    kind: string
+    at: string
+    failures: number
+    retry_in: number
+    error_code?: number
+  } | null
   last_inbound_at: string | null
+  // null = 未知（渠道未运行）；true/false = Telegram 流量是否经 HTTPS_PROXY 等代理环境变量
+  proxy_configured: boolean | null
+}
+
+export interface TelegramTestResult {
+  status: 'sent' | 'failed'
+  targets: number[]
+  failed: number[]
 }
 
 export interface PendingChat {
@@ -127,8 +158,9 @@ export const telegramApi = {
   saveConfig: (token: string | undefined, chat_ids: number[]) =>
     api.put<void>('/api/v1/telegram/config', { token, chat_ids }),
   migrateLegacyFile: () => api.post<void>('/api/v1/telegram/config/migrate'),
+  // 200 但 status=failed 表示部分/全部 chat 发送失败（如网络不通），调用方必须检查
   sendTest: (chat_id?: number) =>
-    api.post<void>('/api/v1/telegram/test', chat_id === undefined ? {} : { chat_id }),
+    api.post<TelegramTestResult>('/api/v1/telegram/test', chat_id === undefined ? {} : { chat_id }),
   listPendingChats: () => api.get<PendingChat[]>('/api/v1/telegram/pending_chats'),
   resolvePendingChat: (chat_id: number, action: 'allow' | 'deny') =>
     api.post<void>(`/api/v1/telegram/pending_chats/${chat_id}`, { action }),

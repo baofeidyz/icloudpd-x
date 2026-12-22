@@ -186,7 +186,10 @@ body {
   background: var(--glass-strong); border: 1px solid var(--glass-border);
   box-shadow: var(--shadow);
 }
-.dock a:hover .tip { display: block; }
+/* 键盘焦点同样显示提示；焦点环明确可见（原样式无任何 focus 指示） */
+.dock a:hover .tip,
+.dock a:focus-visible .tip { display: block; }
+.dock a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 
 /* ---------- 页面骨架 ---------- */
 
@@ -384,6 +387,49 @@ select.input { appearance: none; padding-right: 2rem; cursor: pointer; }
   text-underline-offset: 2px;
 }
 .ops-link:hover { opacity: 0.8; }
+
+/* ---------- 键盘焦点可见性（按钮 / 链接类控件统一焦点环）---------- */
+/* 输入框沿用 .input 的 border-color 焦点处理；按钮与链接原先无任何焦点指示 */
+:where(a, button, summary):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ---------- 表单字段辅助 ---------- */
+/* 可见标签 / 行内提示 / 行内错误：与 .notice 同一视觉语言的小号文本 */
+.field-label {
+  display: block;
+  font-size: 0.78rem;
+  color: var(--text-dim);
+  margin: 0 0 0.3rem;
+}
+.field-hint {
+  font-size: 0.75rem;
+  color: var(--text-dim);
+  line-height: 1.5;
+  margin-top: 0.3rem;
+}
+.field-error {
+  font-size: 0.75rem;
+  color: var(--bad);
+  line-height: 1.5;
+  margin-top: 0.3rem;
+}
+.input[aria-invalid='true'] {
+  border-color: var(--bad-border);
+}
+/* 空态 / 未开始提示块（校验页等） */
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 1.4rem 1.2rem;
+  border-radius: 18px;
+  border: 1px dashed var(--glass-border);
+  color: var(--text-dim);
+  font-size: 0.84rem;
+  line-height: 1.6;
+}
 .ops-help { margin-left: auto; color: var(--text-dim); opacity: 0.7; cursor: help; display: inline-flex; }
 .error-box {
   border-radius: 16px; padding: 0.8rem 1rem; margin-bottom: 1rem;

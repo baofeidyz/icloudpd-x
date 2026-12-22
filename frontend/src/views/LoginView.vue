@@ -2,6 +2,7 @@
 import { ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, setCsrfToken } from '../api'
+import { fetchSetupRequired, setupInfo } from '../bootstrap'
 import { LOCALES, useI18n, type Locale } from '../i18n'
 import { authenticatePasskey, webauthnAvailable } from '../webauthn'
 
@@ -26,9 +27,9 @@ const wa = webauthnAvailable()
 
 onMounted(async () => {
   try {
-    const s = await api.get<{ setup_required: boolean; password_login_disabled?: boolean }>(
-      '/api/v1/auth/setup-required',
-    )
+    // 路由守卫刚在本页渲染前拉过该接口（bootstrap.ts 共享结果），直接复用；
+    // 守卫未跑过（异常路径）才自己请求。提交时的复查仍走 api.get 取最新状态。
+    const s = setupInfo.value ?? (await fetchSetupRequired())
     passwordDisabled.value = s.password_login_disabled === true
     setupRequired.value = s.setup_required === true
   } catch {
@@ -153,6 +154,7 @@ async function passkeyLogin() {
           :id="setupRequired ? 'new-password' : 'password'"
           :name="setupRequired ? 'new-password' : 'password'"
           :autocomplete="setupRequired ? 'new-password' : 'current-password'"
+          :aria-label="setupRequired ? t('login.setupPlaceholder') : t('login.placeholder')"
           :placeholder="setupRequired ? t('login.setupPlaceholder') : t('login.placeholder')"
           style="width: 100%; margin-bottom: 0.9rem"
           autofocus
@@ -165,6 +167,7 @@ async function passkeyLogin() {
           id="confirm-password"
           name="confirm-password"
           autocomplete="new-password"
+          :aria-label="t('login.setupConfirmPlaceholder')"
           :placeholder="t('login.setupConfirmPlaceholder')"
           style="width: 100%; margin-bottom: 0.9rem"
         />
@@ -178,6 +181,7 @@ async function passkeyLogin() {
           id="totp-code"
           name="totp-code"
           autocomplete="one-time-code"
+          :aria-label="t('login.totpPlaceholder')"
           :placeholder="t('login.totpPlaceholder')"
           style="width: 100%; margin-bottom: 0.9rem; letter-spacing: 0.3em; text-align: center"
           autofocus

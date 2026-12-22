@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { computed, ref, watch, onMounted } from 'vue'
 import { api } from '../api'
 import Icon from './Icon.vue'
 import FolderBrowser from './FolderBrowser.vue'
 import { useI18n } from '../i18n'
+import { validateDirTemplate } from '../validation'
 
 const { t } = useI18n()
 
@@ -25,6 +26,27 @@ const config = ref<LayoutConfig>({
 const root = ref('')
 const error = ref('')
 const browserTarget = ref<'personal' | 'shared' | null>(null)
+// 打开目录弹窗的按钮：弹窗关闭后焦点还给它
+const browserTrigger = ref<HTMLElement | null>(null)
+// 加载完成时的快照：有未保存修改（changed()）供父级离开确认使用
+const snapshot = ref('')
+
+// 自定义模板即时校验（规则与后端 normalize_dir_template 对齐）；提示在离开输入框后才出现，
+// 避免边输入边报错；保存按钮在无效期间始终禁用
+const templateTouched = ref(false)
+const templateIssue = computed(() =>
+  config.value.dir_structure === 'custom' ? validateDirTemplate(config.value.dir_template) : null,
+)
+const templateErrorKey = computed(() => (templateIssue.value ? `layout.tpl.${templateIssue.value}` : ''))
+const invalid = computed(() => templateIssue.value !== null)
+// 离开「自定义」时把模板恢复为加载值：界面上看不见的字段不该留下看不见的"未保存修改"
+const loadedTemplate = ref('')
+watch(
+  () => config.value.dir_structure,
+  (structure) => {
+    if (structure !== 'custom') config.value.dir_template = loadedTemplate.value
+  },
+)
 
 function onDirSelected(path: string) {
   if (browserTarget.value === 'personal') config.value.personal_dir = path
@@ -51,9 +73,16 @@ async function load(accountId: number) {
       dir_template: r.dir_template ?? '',
     }
     root.value = r.root_path
+    loadedTemplate.value = config.value.dir_template
+    snapshot.value = JSON.stringify(config.value)
   } catch (e: any) {
     error.value = e.message
   }
+}
+
+// 是否有未保存修改（供父级离开前确认）
+function changed(): boolean {
+  return JSON.stringify(config.value) !== snapshot.value
 }
 
 async function save() {
@@ -68,7 +97,7 @@ async function save() {
   }
 }
 
-defineExpose({ error, save })
+defineExpose({ error, save, changed, invalid })
 
 onMounted(() => {
   void load(props.accountId)
@@ -81,14 +110,24 @@ onMounted(() => {
     <div class="dir-row">
       <span class="dir-label">{{ t('layout.personal') }}</span>
       <code class="dir-path" :title="config.personal_dir">{{ config.personal_dir }}</code>
-      <button class="btn" style="white-space: nowrap" @click="browserTarget = 'personal'">
+      <button
+        type="button"
+        class="btn"
+        style="white-space: nowrap"
+        @click="browserTarget = 'personal'; browserTrigger = $event.currentTarget as HTMLElement"
+      >
         <Icon name="migrate" :size="14" /> {{ t('layout.browse') }}
       </button>
     </div>
     <div class="dir-row">
       <span class="dir-label">{{ t('layout.shared') }}</span>
       <code class="dir-path" :title="config.shared_dir">{{ config.shared_dir }}</code>
-      <button class="btn" style="white-space: nowrap" @click="browserTarget = 'shared'">
+      <button
+        type="button"
+        class="btn"
+        style="white-space: nowrap"
+        @click="browserTarget = 'shared'; browserTrigger = $event.currentTarget as HTMLElement"
+      >
         <Icon name="migrate" :size="14" /> {{ t('layout.browse') }}
       </button>
     </div>
@@ -96,25 +135,35 @@ onMounted(() => {
 
   <!-- 目录结构：平铺 / 按拍摄时间（年/月）/ 自定义模板 -->
   <div class="structure-row">
-    <span class="dir-label">{{ t('layout.structure') }}</span>
-    <div class="mode-seg">
+    <span class="dir-label" id="dir-structure-label">{{ t('layout.structure') }}</span>
+    <div class="mode-seg" role="radiogroup" aria-labelledby="dir-structure-label">
       <label class="seg-item"><input v-model="config.dir_structure" type="radio" value="flat" /><span>{{ t('layout.structureFlat') }}</span></label>
       <label class="seg-item"><input v-model="config.dir_structure" type="radio" value="year_month" /><span>{{ t('layout.structureYearMonth') }}</span></label>
       <label class="seg-item"><input v-model="config.dir_structure" type="radio" value="custom" /><span>{{ t('layout.structureCustom') }}</span></label>
     </div>
   </div>
   <div v-if="config.dir_structure === 'custom'" class="dir-row template-row">
-    <span class="dir-label">{{ t('layout.templateLabel') }}</span>
+    <label class="dir-label" for="dir-template">{{ t('layout.templateLabel') }}</label>
     <input
+      id="dir-template"
       v-model="config.dir_template"
       class="input template-input"
+      type="text"
+      spellcheck="false"
       :placeholder="t('layout.templatePlaceholder')"
+      :aria-invalid="templateTouched && invalid"
+      :aria-describedby="templateTouched && invalid ? 'dir-template-hint dir-template-error' : 'dir-template-hint'"
+      @blur="templateTouched = true"
     />
   </div>
-  <div class="hint">{{ t('layout.structureHint') }}</div>
+  <div v-if="templateTouched && invalid" id="dir-template-error" class="field-error">
+    {{ t(templateErrorKey) }}
+  </div>
+  <div id="dir-template-hint" class="hint">{{ t('layout.structureHint') }}</div>
 
   <FolderBrowser
     v-if="browserTarget"
+    :return-focus-to="browserTrigger"
     @selected="onDirSelected"
     @close="browserTarget = null"
   />

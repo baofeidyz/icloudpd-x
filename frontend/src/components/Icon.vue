@@ -142,6 +142,12 @@ defineProps<{ name: string; size?: number }>()
       <circle cx="12" cy="12" r="9" />
       <path d="M12 3 a9 9 0 0 1 0 18 Z" fill="currentColor" stroke="none" />
     </template>
+    <template v-else-if="name === 'lock'">
+      <!-- 挂锁：登录安全（与「校验报告」的盾牌对勾区分） -->
+      <rect x="5" y="11" width="14" height="10" rx="2.5" />
+      <path d="M8 11 V8 a4 4 0 0 1 8 0 v3" />
+      <path d="M12 15 v2.5" />
+    </template>
     <template v-else>
       <circle cx="12" cy="12" r="9" />
     </template>

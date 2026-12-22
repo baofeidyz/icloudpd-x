@@ -3,8 +3,8 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import Icon from './components/Icon.vue'
 import { useTheme, type ThemeMode } from './theme'
-import { LOCALES, useI18n, type Locale } from './i18n'
-import { api, bootstrapCsrfToken } from './api'
+import { LOCALES, pageTitle, useI18n, type Locale } from './i18n'
+import { setupInfo } from './bootstrap'
 import { accountLabel, accounts, refreshAccounts, selectAccount, selectedAccountId } from './accountStore'
 import { SSE_FALLBACK_POLL_MS, subscribeEvents } from './events'
 
@@ -15,8 +15,9 @@ const { t, locale, setLocale } = useI18n()
 
 const isAuthPage = computed(() => route.path === '/login')
 
-// 非 Docker 部署时隐藏「远程访问」模块（setup-required 为公开接口，登录前后都可探测）
-const tsSupported = ref(true)
+// 非 Docker 部署时隐藏「远程访问」模块：读路由守卫已经拉到的 setup-required 结果
+// （bootstrap.ts 共享在途请求；守卫总在任何路由渲染前完成，这里不再单独请求）
+const tsSupported = computed(() => setupInfo.value?.tailscale_supported !== false)
 const themeIcon = computed(() => (mode.value === 'auto' ? 'contrast' : mode.value === 'light' ? 'sun' : 'moon'))
 const themeTitle = computed(() => {
   const label = mode.value === 'auto' ? 'auto' : mode.value
@@ -29,7 +30,7 @@ const links = computed(() => {
     { path: '/icloud-auth', key: 'nav.auth', icon: 'key' },
     { path: '/scans', key: 'nav.scans', icon: 'scan' },
     { path: '/verify', key: 'nav.verify', icon: 'verify' },
-    { path: '/security', key: 'nav.security', icon: 'verify' },
+    { path: '/security', key: 'nav.security', icon: 'lock' },
   ]
   if (tsSupported.value) {
     base.push({ path: '/tailscale', key: 'nav.tailscale', icon: 'tailscale' })
@@ -63,15 +64,22 @@ async function logout(): Promise<void> {
   router.push('/login')
 }
 
-// 整页刷新后重新引导 CSRF token（会话 cookie 仍在时）+ 探测容器部署
+// 整页刷新后的 CSRF 引导与账号清单：路由守卫已在首次导航时探测过会话（csrf 走
+// cookie/内存共享），这里只负责后续的周期刷新；并发中的账号请求与守卫共享。
+// 文档标题跟随路由与语言：「<页面名> · iCloudPD X」。
+watch(
+  [() => route.meta.titleKey as string | undefined, locale],
+  ([key]) => {
+    document.title = pageTitle(t(key ?? 'nav.notFound'))
+  },
+  { immediate: true },
+)
+
 onMounted(() => {
-  void bootstrapCsrfToken()
-  api
-    .get<{ tailscale_supported: boolean }>('/api/v1/auth/setup-required')
-    .then((r) => (tsSupported.value = r.tailscale_supported !== false))
-    .catch(() => {})
-  void refreshAccounts()
-  const unsub = subscribeEvents('snapshot', () => void refreshAccounts())
+  // 与路由守卫的首次拉取合并（3s 复用窗口；两者只相隔数毫秒）
+  void refreshAccounts({ maxAgeMs: 3000 })
+  // SSE 建连即到达的 snapshot 与挂载时的拉取只相隔毫秒：短复用窗口内合并
+  const unsub = subscribeEvents('snapshot', () => void refreshAccounts({ maxAgeMs: 3000 }))
   accountTimer = window.setInterval(() => void refreshAccounts(), SSE_FALLBACK_POLL_MS)
   stopAccountPoll = () => {
     unsub()
@@ -111,10 +119,10 @@ function onAccountChange(e: Event): void {
         >
           <option v-for="l in LOCALES" :key="l.value" :value="l.value">{{ l.label }}</option>
         </select>
-        <button class="icon-btn" :title="themeTitle" @click="cycle()">
+        <button class="icon-btn" :title="themeTitle" :aria-label="themeTitle" @click="cycle()">
           <Icon :name="themeIcon" :size="17" />
         </button>
-        <button class="icon-btn" :title="t('action.logout')" @click="logout">
+        <button class="icon-btn" :title="t('action.logout')" :aria-label="t('action.logout')" @click="logout">
           <Icon name="logout" :size="17" />
         </button>
       </div>
@@ -128,7 +136,7 @@ function onAccountChange(e: Event): void {
           class="account-name"
           :title="accounts[0]!.display_name"
         >
-          {{ accounts[0]!.display_name }}
+          {{ accountLabel(accounts[0]!, t) }}
         </span>
         <select
           v-else-if="accounts.length > 1"
@@ -164,9 +172,17 @@ function onAccountChange(e: Event): void {
     <!-- 底部悬浮 Dock -->
     <div class="dock-wrap">
       <nav class="dock">
-        <router-link v-for="l in links" :key="l.path" :to="l.path" :class="{ active: route.path === l.path }">
+        <!-- 图标-only 链接：aria-label 提供无障碍名称；.tip 为鼠标悬停/键盘焦点共用的可视提示 -->
+        <router-link
+          v-for="l in links"
+          :key="l.path"
+          :to="l.path"
+          :class="{ active: route.path === l.path }"
+          :aria-label="t(l.key)"
+          :aria-current="route.path === l.path ? 'page' : undefined"
+        >
           <Icon :name="l.icon" :size="20" />
-          <span class="tip">{{ t(l.key) }}</span>
+          <span class="tip" aria-hidden="true">{{ t(l.key) }}</span>
         </router-link>
       </nav>
     </div>
