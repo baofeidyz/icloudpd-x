@@ -96,6 +96,8 @@ def main() -> None:
     mount_frontend(app)
 
     scheduler.start()
+    # 备份完成信号线程（Telegram 完成汇总 / Webhook「备份完成」通知的数据源）
+    container.sync_watcher.start()
     # 上次未跑完的本地索引文件哈希核验：启动即续跑（无待核验文件时不起线程）
     container.start_background_verification()
     logger.info("service starting")
@@ -112,7 +114,11 @@ def main() -> None:
         )
     finally:
         scheduler.shutdown()
+        container.sync_watcher.stop()
         telegram.stop()
+        # 渠道线程挂在 telegram.manager 上，已随 manager.stop() 停止扇出；
+        # 这里显式停 webhook 自己的投递线程（允许在途请求收尾，超时 5s）
+        app.state.webhook.stop()
         container.stop_workers()
     _ = sys
 

@@ -1232,6 +1232,9 @@ class TelegramChannel(InteractiveChannel):
         if etype == "task":
             self._on_task(event)
             return
+        if etype == "sync":
+            self._on_sync_completed(event)
+            return
         # scan 终态 / auth / verify：逐条即时推送（原行为）
         text = self.format_event(event)
         if text is None:
@@ -1503,13 +1506,31 @@ class TelegramChannel(InteractiveChannel):
             if text:
                 for chat in self.allowed:
                     self._send(chat, text)
+        # 「备份完成」的判定不在本渠道：服务层 SyncCompletionWatcher 发布 sync 事件
+        # （本条 task 事件之后到达），此处只负责过程进度的流式更新。
         self._on_sync_progress()
 
-    def _on_sync_progress(self) -> None:
-        """备份过程/结果：节流编辑流式摘要；队列清空后原位收尾为完成汇总。
+    def _on_sync_completed(self, event: dict[str, Any]) -> None:
+        """备份完成（服务层 sync 事件）：原位收尾流式摘要为完成汇总。
 
-        统计口径：完成/失败按 plan 事件时的计数基线取本次增量（counts 是
-        历史累计，直接展示会虚高）。统计失败只告警，不影响逐条推送。
+        计数与「是否完成」均来自服务层判定（与 Webhook 通知同源），
+        本渠道不再自行查库判定，避免两处口径分叉。
+        """
+        ok = int(event.get("verified") or 0)
+        fail = int(event.get("failed") or 0)
+        auth = int(event.get("auth_required") or 0)
+        self._sync_active = False
+        self._sync_start_counts = None
+        final = self._t("tg_sync_done", ok=ok, fail=fail)
+        if auth:
+            final += self._t("tg_sync_auth", n=auth)
+        self._stream_finish("sync", final)
+
+    def _on_sync_progress(self) -> None:
+        """备份过程：节流编辑流式摘要（完成收尾见 _on_sync_completed）。
+
+        统计口径：按开始时的计数基线取本次增量（counts 是历史累计，
+        直接展示会虚高）。统计失败只告警，不影响逐条推送。
         """
         try:
             counts = dict(self.container.queue.counts_by_state())
@@ -1527,15 +1548,8 @@ class TelegramChannel(InteractiveChannel):
 
         active = sum(v for k, v in counts.items() if k in _ACTIVE_TASK_STATES)
         if active == 0:
-            auth = delta("AUTH_REQUIRED")
-            ok = delta("VERIFIED")
-            fail = delta("FAILED")
-            self._sync_active = False
-            self._sync_start_counts = None
-            final = self._t("tg_sync_done", ok=ok, fail=fail)
-            if auth:
-                final += self._t("tg_sync_auth", n=auth)
-            self._stream_finish("sync", final)
+            # 队列已清空：不再推进度文案。完成收尾由随后到达的 sync 事件负责
+            # （_on_sync_completed），否则会先推一条「进行中 · 待处理 0」再收尾。
             return
         # 被新消息顶上去时（用户发言 / bot 刚推了失败通知等）不等节流，立即重发到最下面
         if not self._stream_buried_chats("sync") and self._now() - self._last_process_push < PROCESS_EDIT_INTERVAL_S:

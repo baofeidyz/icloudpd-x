@@ -44,6 +44,7 @@ trustworthy scans, resumable tasks, honest verification.
 - WebUI shows real progress and **conditional** backup verdicts (never an unconditional "everything is forever complete")
 - Read-only migration from existing icloudpd directories (dry-run first; never moves or deletes)
 - Telegram Bot remote control (full whitelisted command set + client menu button) with WebUI-based setup and automatic chat_id discovery; status/event pushes share the same event source as the WebUI SSE
+- Webhooks: send GET/POST to your own services at stages such as backup completion (with `{{template variables}}`), with a built-in MT Photos gallery-scan preset; secrets are stored encrypted and can be tested by hand
 - One-way backup by default — never deletes anything in the cloud or on local disk
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for architecture, [docs/upstream-audit.md](docs/upstream-audit.md)
@@ -190,6 +191,37 @@ are not processed, echoed, or logged — the bot only points you to the WebUI. T
 scan completions, auth suspensions and similar events are pushed automatically to
 whitelisted chats (same event source as the WebUI SSE, redacted; the Telegram page also
 refreshes via SSE with polling as fallback).
+
+### Webhooks (optional)
+
+Send HTTP requests (GET / POST) to **your own services** at stages such as *backup completed*,
+with template variables. A built-in **MT Photos gallery scan** preset makes newly backed-up photos
+show up in MT Photos as soon as a backup finishes. Configure everything on the WebUI "Webhooks"
+page (bottom dock) — no terminal needed:
+
+- **Generic webhook**: URL, method, headers and body. `{{variables}}` work in the URL, headers and
+  body (e.g. `{{verified}}`, `{{failed}}`, `{{time}}`, `{{event}}`). In a JSON value position the
+  type is kept (numbers unquoted, booleans as true/false, objects expanded); inside quotes the value
+  is inserted as text.
+- **MT Photos scan**: enter the server URL and API key, click "Load galleries" and pick the gallery
+  to scan. It calls MT Photos' `GET /gallery/scan/{galleryId}` with an `x-api-key` header.
+  The API key must be created by an **admin** account in MT Photos (the endpoint is admin-only).
+- **Debugging**: every endpoint has "Send test request", and you can test a form before saving it.
+  The page shows the request as sent (secrets masked), the response body and the elapsed time, and
+  distinguishes timeout / connection / TLS / redirect / HTTP error status.
+  Note: testing the MT Photos preset **really triggers a gallery scan**.
+
+**Security**: endpoint configuration (API keys, auth headers) is stored with AES-256-GCM
+encryption; only the last 4 characters of a secret are ever shown, in the page or in logs.
+Leaving a secret blank or resubmitting its mask keeps the stored value. Only `http://` and
+`https://` are allowed, credentials may not be embedded in the URL, and **redirects are not
+followed** (so secrets are never sent to another host). Every endpoint requires an admin session and
+mutations are CSRF-protected. Save / toggle / delete take effect immediately — no container restart.
+
+**"Backup completed"** uses the same rule as the rest of this service: no task is pending,
+downloading or waiting for a retry. If some files ultimately failed or are paused pending
+re-authentication, the request carries the counts in `failed` / `auth_required` and
+`has_failures` is `true` — whether that still triggers a scan is up to the receiving side.
 
 ### Remote Access (built-in Tailscale, optional)
 

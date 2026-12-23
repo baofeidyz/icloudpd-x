@@ -114,6 +114,7 @@ export const api = {
   post: <T>(path: string, body?: unknown) => request<T>('POST', path, body),
   put: <T>(path: string, body?: unknown) => request<T>('PUT', path, body),
   patch: <T>(path: string, body?: unknown) => request<T>('PATCH', path, body),
+  delete: <T>(path: string) => request<T>('DELETE', path),
 }
 
 // ---------- Telegram 渠道管理（契约：token 永不回传，状态只含尾 4 位掩码）----------
@@ -164,4 +165,96 @@ export const telegramApi = {
   listPendingChats: () => api.get<PendingChat[]>('/api/v1/telegram/pending_chats'),
   resolvePendingChat: (chat_id: number, action: 'allow' | 'deny') =>
     api.post<void>(`/api/v1/telegram/pending_chats/${chat_id}`, { action }),
+}
+
+// ---------- Webhook 通知（契约：密钥永不回传——掩码 **** + 尾 4 位；掩码/留空 = 保持已保存的密钥）----------
+
+export type WebhookKind = 'generic' | 'mtphotos'
+export type WebhookStage = 'backup_completed'
+
+/** GET /webhooks 的端点形态（密钥字段已掩码，可直接回填表单后原样提交）。 */
+export interface WebhookEndpoint {
+  id: string
+  kind: WebhookKind
+  name: string
+  stages: WebhookStage[]
+  enabled: boolean
+  url: string
+  method: 'GET' | 'POST'
+  headers: Record<string, string>
+  body: string
+  timeout_seconds: number
+  mtphotos?: { base_url: string; gallery_id: string; scan_type: string | null }
+}
+
+export interface WebhookStatus {
+  running: boolean
+  pending: number
+  total: number
+  enabled: number
+  store_available: boolean
+}
+
+export interface WebhookStageMeta {
+  id: WebhookStage
+  label: string
+  event_type: string
+  variables: Record<string, string>
+}
+
+export interface WebhookTestResult {
+  success: boolean
+  status: number | null
+  duration_ms: number
+  response: { content_type: string | null; body: string; truncated: boolean } | null
+  error: { kind: string; detail: string } | null
+  note?: string
+  // 实际发出的请求（密钥已掩码）；body 为渲染后的请求体或 null
+  request: { method: 'GET' | 'POST'; url: string; headers: Record<string, string>; body: string | null }
+}
+
+export interface MtGalleriesResult {
+  server: { reachable: boolean; version?: string; build?: string; status?: number }
+  galleries: { id: string; name: string; folders: string[] }[]
+}
+
+/** 新建/更新共用的提交载荷（PUT 时带 id）。两种类型字段集不同：
+ *  generic 提交展开后的请求；mtphotos 只提交预设参数（请求由后端展开）。 */
+interface WebhookPayloadBase {
+  id?: string
+  name: string
+  stages: WebhookStage[]
+  enabled: boolean
+  timeout_seconds?: number
+}
+export type WebhookPayload =
+  | (WebhookPayloadBase & {
+      kind: 'generic'
+      method: 'GET' | 'POST'
+      url: string
+      headers: Record<string, string>
+      body: string
+    })
+  | (WebhookPayloadBase & {
+      kind: 'mtphotos'
+      mtphotos: { base_url: string; api_key: string; gallery_id: string; scan_type: string | null }
+    })
+
+export const webhookApi = {
+  list: () => api.get<{ endpoints: WebhookEndpoint[]; status: WebhookStatus }>('/api/v1/webhooks'),
+  meta: () => api.get<{ stages: WebhookStageMeta[]; sample_event: Record<string, unknown> }>('/api/v1/webhooks/meta'),
+  create: (payload: WebhookPayload) => api.post<WebhookEndpoint>('/api/v1/webhooks', payload),
+  update: (id: string, payload: WebhookPayload) =>
+    api.put<WebhookEndpoint>(`/api/v1/webhooks/${encodeURIComponent(id)}`, { ...payload, id }),
+  remove: (id: string) => api.delete<void>(`/api/v1/webhooks/${encodeURIComponent(id)}`),
+  setEnabled: (id: string, enabled: boolean) =>
+    api.patch<WebhookEndpoint>(`/api/v1/webhooks/${encodeURIComponent(id)}`, { enabled }),
+  // 测试发送会【真实】请求目标端点（MT Photos 预设 = 真的触发一次图库扫描）
+  testSaved: (id: string) => api.post<WebhookTestResult>(`/api/v1/webhooks/${encodeURIComponent(id)}/test`),
+  // 对未保存的表单做测试发送：不落库。id 一律剔除（未保存的表单若沿用已保存密钥，
+  // 用 mtGalleries/headers 的掩码值由后端按「无 id」处理会拿不到密钥——保存后再测）
+  testUnsaved: (payload: WebhookPayload) =>
+    api.post<WebhookTestResult>('/api/v1/webhooks/test', { ...payload, id: undefined }),
+  mtGalleries: (body: { base_url: string; api_key: string; id?: string }) =>
+    api.post<MtGalleriesResult>('/api/v1/webhooks/mtphotos/galleries', body),
 }

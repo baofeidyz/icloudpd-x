@@ -37,6 +37,7 @@ const links = computed(() => {
   }
   // Telegram 是功能渠道而非环境依赖：dock 常驻（不做条件显隐）
   base.push({ path: '/telegram', key: 'nav.telegram', icon: 'telegram' })
+  base.push({ path: '/webhooks', key: 'nav.webhooks', icon: 'webhook' })
   return base
 })
 

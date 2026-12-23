@@ -12,6 +12,7 @@ import CloudAuthView from './views/CloudAuthView.vue'
 import VerifyView from './views/VerifyView.vue'
 import TailscaleView from './views/TailscaleView.vue'
 import TelegramView from './views/TelegramView.vue'
+import WebhookView from './views/WebhookView.vue'
 import SecurityView from './views/SecurityView.vue'
 import LoginView from './views/LoginView.vue'
 import NotFoundView from './views/NotFoundView.vue'
@@ -27,6 +28,7 @@ const router = createRouter({
     { path: '/verify', component: VerifyView, meta: { titleKey: 'nav.verify' } },
     { path: '/tailscale', component: TailscaleView, meta: { titleKey: 'nav.tailscale' } },
     { path: '/telegram', component: TelegramView, meta: { titleKey: 'nav.telegram' } },
+    { path: '/webhooks', component: WebhookView, meta: { titleKey: 'nav.webhooks' } },
     { path: '/security', component: SecurityView, meta: { titleKey: 'nav.security' } },
     // 兜底：未知深链接渲染「页面不存在」而不是空白页
     { path: '/:pathMatch(.*)*', name: 'not-found', component: NotFoundView, meta: { titleKey: 'nav.notFound' } },

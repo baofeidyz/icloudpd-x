@@ -30,6 +30,26 @@ flowchart TD
 | `persistence/` | SQLAlchemy 模型与仓储 | SQLite WAL + foreign_keys + busy_timeout |
 | `api/` | REST + SSE + 静态资源服务 | 统一错误结构；秘密零泄露 |
 | `scheduler/` | 定时触发（APScheduler） | 禁止并发扫描；运行中调度合并 |
+| `channel/` | 通知渠道：EventHub → ChannelManager（单一扇出线程）→ 各渠道 | 扇出线程同步调用 `on_event`，阻塞的发送必须在渠道自己的线程里做；事件经统一脱敏层 |
+| `channel/webhook/` | 阶段事件 → 用户配置的 HTTP 端点（含 MT Photos 扫描预设） | 独立投递线程；密钥只存加密 SecretStore、对外只出掩码；不跟随重定向 |
+
+## 通知机制（事件 → 渠道）
+
+```
+发布方（TaskQueue / 扫描 / 适配器 / SyncCompletionWatcher）
+   └─► EventHub ──► ChannelManager（单一扇出线程，逐渠道同步调用 on_event）
+                       ├─► TelegramChannel（命令 + 推送）
+                       └─► WebhookChannel（on_event 只过滤+入队 → 独立投递线程发 HTTP）
+```
+
+- **阶段 → 事件** 的映射见 `channel/webhook/models.py` 的 `STAGES`。目前只有一个阶段：
+  `backup_completed`，对应 `sync` 事件。
+- **「备份完成」**由 `service/sync_completion.py` 的 `SyncCompletionWatcher` 判定并发布
+  `sync` 事件（队列里不再有活动任务）。Telegram 的完成汇总与 Webhook 通知都消费这一条
+  事件，判定口径只有一个出处。
+- 新增阶段：在 `STAGES` 登记阶段与可用变量，并确保有对应的事件发布点。
+- 新增渠道：继承 `channel.base.Channel`，实现 `on_event / start / stop`，注册到
+  `ChannelManager`（运行期可注册，列表受锁保护）。
 
 ## 数据流原则
 

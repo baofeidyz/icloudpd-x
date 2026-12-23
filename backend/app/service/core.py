@@ -37,6 +37,7 @@ from backend.app.service.accounts import AccountsMixin
 from backend.app.service.pacing import PacingMixin
 from backend.app.service.runtime import SCAN_LOG_SEQ_KEY, AccountRuntime, SyncControl
 from backend.app.service.scanning import ScanningMixin
+from backend.app.service.sync_completion import SyncCompletionWatcher
 from backend.app.service.syncing import SyncingMixin
 
 logger = logging.getLogger(__name__)
@@ -149,6 +150,10 @@ class ServiceContainer(AccountsMixin, ScanningMixin, SyncingMixin, PacingMixin):
         # 的页面把新日志全部判为"旧序号"丢弃（部署后日志只剩刷新可见）
         self._scan_log_seq = self._restore_scan_log_seq()
         self._scan_progress_lock = threading.Lock()
+        # 备份完成信号（通知阶段「备份完成」）：把 plan/task 事件流折叠为一条
+        # sync 事件，供 Telegram / Webhook 等通知渠道订阅。仅构造不启动，
+        # 线程生命周期归进程入口（main.py），与 scheduler 同级。
+        self.sync_watcher = SyncCompletionWatcher(self.hub, self.queue.counts_by_state)
 
     def _restore_scan_log_seq(self) -> int:
         from backend.app.persistence.models import Setting

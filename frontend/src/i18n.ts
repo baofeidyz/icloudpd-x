@@ -17,7 +17,7 @@ export const LOCALES: { value: Locale; label: string }[] = [
 
 // ---------- 基础字典（App/Login/Dashboard/CloudAuth 等；视图层键在 i18n-views.ts）----------
 
-const baseDicts: Record<Locale, Record<string, string>> = {
+export const baseDicts: Record<Locale, Record<string, string>> = {
   'zh-Hans': {
     'nav.dashboard': '仪表盘',
     'nav.auth': 'iCloud 认证',
@@ -26,6 +26,7 @@ const baseDicts: Record<Locale, Record<string, string>> = {
     'nav.tailscale': '远程访问',
     'nav.telegram': 'Telegram',
     'nav.security': '登录安全',
+    'nav.webhooks': 'Webhook',
     'nav.login': '登录',
     'nav.notFound': '页面不存在',
     'notFound.title': '页面不存在',
@@ -280,6 +281,7 @@ const baseDicts: Record<Locale, Record<string, string>> = {
     'nav.tailscale': '遠端存取',
     'nav.telegram': 'Telegram',
     'nav.security': '登入安全',
+    'nav.webhooks': 'Webhook',
     'nav.login': '登入',
     'nav.notFound': '頁面不存在',
     'notFound.title': '頁面不存在',
@@ -532,6 +534,7 @@ const baseDicts: Record<Locale, Record<string, string>> = {
     'nav.tailscale': 'Remote Access',
     'nav.telegram': 'Telegram',
     'nav.security': 'Sign-in security',
+    'nav.webhooks': 'Webhooks',
     'nav.login': 'Sign in',
     'nav.notFound': 'Page not found',
     'notFound.title': 'Page not found',
@@ -777,6 +780,7 @@ const baseDicts: Record<Locale, Record<string, string>> = {
     'nav.tailscale': 'リモートアクセス',
     'nav.telegram': 'Telegram',
     'nav.security': 'サインインセキュリティ',
+    'nav.webhooks': 'Webhook',
     'nav.login': 'ログイン',
     'nav.notFound': 'ページが見つかりません',
     'notFound.title': 'ページが見つかりません',
@@ -1022,6 +1026,7 @@ const baseDicts: Record<Locale, Record<string, string>> = {
     'nav.tailscale': '원격 액세스',
     'nav.telegram': 'Telegram',
     'nav.security': '로그인 보안',
+    'nav.webhooks': 'Webhook',
     'nav.login': '로그인',
     'nav.notFound': '페이지를 찾을 수 없음',
     'notFound.title': '페이지를 찾을 수 없음',

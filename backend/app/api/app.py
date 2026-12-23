@@ -54,6 +54,9 @@ from backend.app.api.routers import (
 from backend.app.api.routers import (
     telegram as telegram_router,
 )
+from backend.app.api.routers import (
+    webhooks as webhooks_router,
+)
 from backend.app.api.security import (
     SESSION_COOKIE,
     AdminSessionManager,
@@ -61,6 +64,7 @@ from backend.app.api.security import (
     error_response,
 )
 from backend.app.channel.control import TelegramControl
+from backend.app.channel.webhook.control import WebhookControl
 from backend.app.service import ServiceContainer
 from backend.app.service.completion_aggregate import (  # noqa: F401 —— 兼容 re-export
     CompletionSnapshotCache,
@@ -110,6 +114,11 @@ def create_app(
         telegram_control.set_store(sessions.secret_store)
         # main.py 在 store 注入前已 start()：此时才读得到 secrets 里的 token，补启动（幂等）
         telegram_control.ensure_started()
+    # Webhook 控制面：配置存 sessions 的 SecretStore（与 Telegram token 同一加密存储、
+    # 同一实例——多实例会相互覆盖整份 secrets.json）。渠道挂到 TelegramControl 的
+    # ChannelManager 上共享同一扇出线程：渠道自身有独立投递线程，不会拖慢他人。
+    webhook_control = WebhookControl(container.hub, sessions.secret_store, manager=telegram_control.manager)
+    webhook_control.start()
     completion_cache = CompletionSnapshotCache(container)
     # Tailscale 管理服务：默认从环境读取（entrypoint 探测后的生效模式经 TS_EFFECTIVE_MODE 传入）
     ts = tailscale_service if tailscale_service is not None else TailscaleService(
@@ -132,6 +141,7 @@ def create_app(
     app = FastAPI(title="icloudpd-x", version="0.1.0", lifespan=lifespan)
     app.state.admin_mfa = mfa  # 测试与诊断可直达 MFA 状态
     app.state.telegram = telegram_control  # 测试可注入 fake transport 驱动全链路
+    app.state.webhook = webhook_control
 
     # ---------- 中间件：请求 ID + 统一错误 ----------
 
@@ -192,6 +202,7 @@ def create_app(
         mfa=mfa,
         scheduler=scheduler,
         require_admin=require_admin,
+        webhook_control=webhook_control,
     )
     health.register(app, ctx)
     auth_admin.register(app, ctx)
@@ -205,5 +216,6 @@ def create_app(
     settings_router.register(app, ctx)
     tailscale_router.register(app, ctx)
     telegram_router.register(app, ctx)
+    webhooks_router.register(app, ctx)
     sse_router.register(app, ctx)
     return app

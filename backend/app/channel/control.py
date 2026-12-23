@@ -135,18 +135,15 @@ class TelegramControl:
                 logger.info("telegram channel started via ensure_started (store 注入后补启动)")
 
     def _channel(self) -> TelegramChannel | None:
-        for channel in self.manager.channels:
-            if channel.name == "telegram":
-                return channel  # type: ignore[return-value]
-        return None
+        return self.manager.find("telegram")  # type: ignore[return-value]
 
     def restart(self, token: str, chat_ids: list[int], source: str = "store") -> TelegramChannel:
         """配置热生效（design D4）：旧线程 join → 新建渠道 → 启动。"""
         with self._lock:
             old = self._channel()
             if old is not None:
-                old.stop()
-                self.manager.channels = [c for c in self.manager.channels if c is not old]
+                # 从管理器移除并停止旧渠道（仅移除 telegram；同管理器上的其他渠道不受影响）
+                self.manager.unregister(old)
             channel = TelegramChannel(
                 self.container,
                 token,

@@ -341,6 +341,51 @@ ROUTE_SNAPSHOT = [
  ],
  [
   "GET",
+  "/api/v1/webhooks",
+  []
+ ],
+ [
+  "POST",
+  "/api/v1/webhooks",
+  []
+ ],
+ [
+  "GET",
+  "/api/v1/webhooks/meta",
+  []
+ ],
+ [
+  "POST",
+  "/api/v1/webhooks/mtphotos/galleries",
+  []
+ ],
+ [
+  "POST",
+  "/api/v1/webhooks/test",
+  []
+ ],
+ [
+  "DELETE",
+  "/api/v1/webhooks/{endpoint_id}",
+  []
+ ],
+ [
+  "PATCH",
+  "/api/v1/webhooks/{endpoint_id}",
+  []  # 仅 enabled
+ ],
+ [
+  "PUT",
+  "/api/v1/webhooks/{endpoint_id}",
+  []
+ ],
+ [
+  "POST",
+  "/api/v1/webhooks/{endpoint_id}/test",
+  []
+ ],
+ [
+  "GET",
   "/api/v1/verifications",
   []
  ],

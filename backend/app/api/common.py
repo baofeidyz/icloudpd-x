@@ -127,6 +127,8 @@ class ApiContext:
     sessions: object  # AdminSessionManager（避免与 security 循环 import，运行期传实参）
     mfa: object  # AdminMfa
     scheduler: object | None = None
+    # Webhook 控制面（object 以避免循环 import；create_app 一定传入 WebhookControl）
+    webhook_control: object | None = None
     require_admin: Callable[[Request], None] = None  # type: ignore[assignment]
 
     def adapter_for(self, account_id: int | None):

@@ -168,6 +168,11 @@ def test_sync_completion_edits_stream_to_final_summary(bot, container):
     bot.on_event({"type": "plan", "scan_run_id": 3, "library": "primary"})
     container.queue.counts_by_state.return_value = {"VERIFIED": 15}  # 队列清空
     bot.on_event({"type": "task", "task_id": 1, "state": "VERIFIED"})
+    # 「备份完成」由服务层 SyncCompletionWatcher 判定并在该 task 之后发布 sync 事件；
+    # 渠道自身不判定：队列清空后不得自行推进度/收尾
+    assert len(bot._edits) == 0
+    bot.on_event({"type": "sync", "state": "completed", "verified": 10, "failed": 0,
+                  "has_failures": False, "auth_required": 0})
     # 完成汇总原位编辑流消息（不受节流限制），不再发新消息
     assert bot._streams.get("sync") is None
     assert len(bot._sent) == 1
@@ -181,6 +186,8 @@ def test_sync_without_explicit_start_uses_honest_baseline(bot, container):
     bot.on_event({"type": "task", "task_id": 1, "state": "FAILED", "error_code": "X"})
     container.queue.counts_by_state.return_value = {"VERIFIED": 1, "FAILED": 7}
     bot.on_event({"type": "task", "task_id": 2, "state": "VERIFIED"})
+    bot.on_event({"type": "sync", "state": "completed", "verified": 1, "failed": 0,
+                  "has_failures": False, "auth_required": 0})
     final = bot._edits[-1][2]
     assert "备份完成" in final and "成功 1" in final and "失败 0" in final
 
@@ -288,6 +295,8 @@ def test_final_summary_lands_on_latest_message(chat_bot, container):
     bot._send(42, "通知")
     container.queue.counts_by_state.return_value = {"VERIFIED": 15}
     bot.on_event({"type": "task", "task_id": 1, "state": "VERIFIED"})
+    bot.on_event({"type": "sync", "state": "completed", "verified": 10, "failed": 0,
+                  "has_failures": False, "auth_required": 0})
 
     last = bot.transport.sent[-1]
     assert last[1] == progress_mid + 4 and "备份完成" in last[2]

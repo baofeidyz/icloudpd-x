@@ -148,6 +148,38 @@ defineProps<{ name: string; size?: number }>()
       <path d="M8 11 V8 a4 4 0 0 1 8 0 v3" />
       <path d="M12 15 v2.5" />
     </template>
+    <template v-else-if="name === 'webhook'">
+      <!-- 三个节点由弧线相连：webhook / 通知 -->
+      <circle cx="6" cy="17" r="2.6" />
+      <circle cx="18" cy="17" r="2.6" />
+      <circle cx="12" cy="6" r="2.6" />
+      <path d="M13.7 8.2 L16.9 14.6" />
+      <path d="M10.3 8.2 L7.1 14.6" />
+      <path d="M8.6 17 h6.8" />
+    </template>
+    <template v-else-if="name === 'send'">
+      <!-- 纸飞机：发送测试请求 -->
+      <path d="M21 3 L3 10.5 L10 13.5 L13 20.5 Z" />
+      <path d="M21 3 L10 13.5" />
+    </template>
+    <template v-else-if="name === 'trash'">
+      <!-- 垃圾桶：删除 -->
+      <path d="M4 7 h16" />
+      <path d="M9 7 V4.5 h6 V7" />
+      <path d="M6 7 l1 13 h10 l1 -13" />
+      <path d="M10 11 v5 M14 11 v5" />
+    </template>
+    <template v-else-if="name === 'eye'">
+      <!-- 眼睛（显示密钥） -->
+      <path d="M2.5 12 C5 7.5 8.3 5.5 12 5.5 s7 2 9.5 6.5 C19 16.5 15.7 18.5 12 18.5 s-7 -2 -9.5 -6.5 Z" />
+      <circle cx="12" cy="12" r="2.8" />
+    </template>
+    <template v-else-if="name === 'eye-off'">
+      <!-- 眼睛划线（隐藏密钥） -->
+      <path d="M2.5 12 C5 7.5 8.3 5.5 12 5.5 s7 2 9.5 6.5 C19 16.5 15.7 18.5 12 18.5 s-7 -2 -9.5 -6.5 Z" />
+      <circle cx="12" cy="12" r="2.8" />
+      <path d="M4 20 L20 4" />
+    </template>
     <template v-else>
       <circle cx="12" cy="12" r="9" />
     </template>
