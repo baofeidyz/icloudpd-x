@@ -256,23 +256,29 @@ def register(app, ctx: ApiContext):
 
     @router.post("/api/v1/sync/start", status_code=202)
     def sync_start(request: Request, body: dict) -> dict:
-        """手动同步：以各库最近一次成功扫描为输入生成差异计划并入队。
+        """手动备份（路径沿用 sync）：以各库最近一次成功扫描为输入生成差异计划并入队。
 
         与扫描彻底解耦：扫描绝不自动触发下载。account_id 缺省 → 全部账号。
         全部库都没有可同步的成功扫描时返回 409（引导先扫描）。
         """
         require_admin(request)
         # 显式开始同步 = 明确的下载意图：自动解除暂停（备份设置保存后自动暂停，
-        # 若不在这里恢复，用户点「开始同步」会因队列暂停而毫无反应）
+        # 若不在这里恢复，用户点「开始备份」会因队列暂停而毫无反应）
         container.sync_control.set_paused(False)
-        results = container.start_sync(account_id=(body or {}).get("account_id"))
+        results, planned_counts = container.start_sync(account_id=(body or {}).get("account_id"))
         planned = {k: v for k, v in results.items() if v >= 0}
         skipped = {k: v for k, v in results.items() if v < 0}
         if not planned:
             raise ApiError(409, "NO_SUCCESSFUL_SCAN", "no successful scan to sync; run a scan first")
         # 计划生成成功 = 同步真正启动过一次：持久化 ever_started（409 路径不置位）
         container.mark_sync_started()
-        return {"planned": planned, "skipped": skipped}
+        # planned_tasks：每库计划涉及的文件数（含已在队列中的）。全为 0 = 清单已全部在本机，
+        # WebUI 据此提示「没有需要备份的新文件」而不是谎报计划已生成。
+        return {
+            "planned": planned,
+            "skipped": skipped,
+            "planned_tasks": {k: planned_counts.get(k, 0) for k in planned},
+        }
 
     @router.post("/api/v1/sync/pause")
     def sync_pause(request: Request) -> dict:

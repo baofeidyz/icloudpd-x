@@ -66,8 +66,8 @@ BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "accounts", "description": "逐账号备份进度"},
     {"command": "tasks", "description": "失败/等待任务"},
     {"command": "scan", "description": "触发全量扫描"},
-    {"command": "pause", "description": "暂停同步"},
-    {"command": "resume", "description": "恢复同步"},
+    {"command": "pause", "description": "暂停备份"},
+    {"command": "resume", "description": "恢复备份"},
     {"command": "retry_failed", "description": "重试全部失败任务"},
     {"command": "verify", "description": "完成度与校验等级摘要"},
     {"command": "scrub", "description": "手动触发完整性校验"},
@@ -84,8 +84,8 @@ BOT_COMMANDS_I18N: dict[str, list[dict[str, str]]] = {
         {"command": "accounts", "description": "逐帳號備份進度"},
         {"command": "tasks", "description": "失敗/等待任務"},
         {"command": "scan", "description": "觸發全量掃描"},
-        {"command": "pause", "description": "暫停同步"},
-        {"command": "resume", "description": "恢復同步"},
+        {"command": "pause", "description": "暫停備份"},
+        {"command": "resume", "description": "恢復備份"},
         {"command": "retry_failed", "description": "重試全部失敗任務"},
         {"command": "verify", "description": "完成度與校驗等級摘要"},
         {"command": "scrub", "description": "手動觸發完整性校驗"},
@@ -97,8 +97,8 @@ BOT_COMMANDS_I18N: dict[str, list[dict[str, str]]] = {
         {"command": "accounts", "description": "Per-account backup progress"},
         {"command": "tasks", "description": "Failed / waiting tasks"},
         {"command": "scan", "description": "Trigger full scan"},
-        {"command": "pause", "description": "Pause sync"},
-        {"command": "resume", "description": "Resume sync"},
+        {"command": "pause", "description": "Pause backup"},
+        {"command": "resume", "description": "Resume backup"},
         {"command": "retry_failed", "description": "Retry all failed tasks"},
         {"command": "verify", "description": "Completeness & verify-level summary"},
         {"command": "scrub", "description": "Run integrity scrub manually"},
@@ -110,8 +110,8 @@ BOT_COMMANDS_I18N: dict[str, list[dict[str, str]]] = {
         {"command": "accounts", "description": "アカウント別バックアップ進捗"},
         {"command": "tasks", "description": "失敗/待ちタスク"},
         {"command": "scan", "description": "フルスキャンを実行"},
-        {"command": "pause", "description": "同期を一時停止"},
-        {"command": "resume", "description": "同期を再開"},
+        {"command": "pause", "description": "バックアップを一時停止"},
+        {"command": "resume", "description": "バックアップを再開"},
         {"command": "retry_failed", "description": "失敗タスクを再試行"},
         {"command": "verify", "description": "完成度と検証レベルの概要"},
         {"command": "scrub", "description": "整合性チェックを手動実行"},
@@ -123,8 +123,8 @@ BOT_COMMANDS_I18N: dict[str, list[dict[str, str]]] = {
         {"command": "accounts", "description": "계정별 백업 진행 상황"},
         {"command": "tasks", "description": "실패/대기 작업"},
         {"command": "scan", "description": "전체 스캔 실행"},
-        {"command": "pause", "description": "동기화 일시중지"},
-        {"command": "resume", "description": "동기화 재개"},
+        {"command": "pause", "description": "백업 일시중지"},
+        {"command": "resume", "description": "백업 재개"},
         {"command": "retry_failed", "description": "실패 작업 모두 재시도"},
         {"command": "verify", "description": "완성도·검증 수준 요약"},
         {"command": "scrub", "description": "무결성 검사 수동 실행"},
@@ -154,7 +154,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "st_asset": "Asset 完整率：{rate}（分母 {n}）",
         "st_resource": "Resource 完整率：{rate}（分母 {n}）",
         "st_queue": "队列：待处理 {p} · 重试 {r} · 失败 {f}",
-        "st_sync": "同步：{state}",
+        "st_sync": "备份：{state}",
         "st_bytes": "已下载体积：{have} / {total}",
         "st_last_scan": "最近成功扫描：{time}",
         "st_scan_live": "扫描进行中：已 {pages} 页 · 累计 {obs} 项",
@@ -191,8 +191,8 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "scan_no_targets": "⟳ 扫描已启动，但当前备份范围内没有可扫描的库。",
         "scan_started": "⟳ 全量扫描已启动：run {ids}{suffix}。完成后会在此通知。",
         "scan_multi": "（共 {n} 个库）",
-        "paused": "⏸ 同步已暂停。发送 /resume 恢复。",
-        "resumed": "▶️ 同步已恢复。",
+        "paused": "⏸ 备份已暂停。发送 /resume 恢复。",
+        "resumed": "▶️ 备份已恢复。",
         "retried": "↻ 已重新入队 {n} 个失败任务。",
         "tasks_none": "✅ 无失败/等待任务。",
         "tasks_title": "最近的问题任务：",
@@ -203,7 +203,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
             "/accounts — 逐账号备份进度\n"
             "/verify — 完成度与校验等级摘要\n"
             "/scan — 触发全量扫描\n"
-            "/pause / /resume — 暂停/恢复同步\n"
+            "/pause / /resume — 暂停/恢复备份\n"
             "/retry_failed — 重试全部失败任务\n"
             "/tasks — 查看失败/等待任务\n"
             "/scrub — 手动触发完整性校验\n"
@@ -232,7 +232,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "sd_more_problems": "（另有 {n} 条，详见 WebUI 扫描页）",
         "sd_manifest": "覆盖 {coverage} · manifest {digest}",
         "sd_error": "错误：{code}",
-        "sd_next": "下一步：开始同步即可下载新内容",
+        "sd_next": "下一步：开始备份即可下载新内容",
         "sd_verified": "🏆 已验证备份：当前结论「{label}」——范围、时间点与校验等级全部达标",
         "dur_sec": "{n} 秒",
         "dur_min_sec": "{m} 分 {s} 秒",
@@ -240,13 +240,13 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "tg_scan_page_line_nocloud": "第 {page} 页：本页 {page_items} 项，累计 {total} 项",
         "tg_scan_observed": "发现 {n} 项",
         "tg_scan_problems": "问题 {n} 条",
-        "tg_sync_start": "⇣ 同步开始",
+        "tg_sync_start": "⇣ 备份开始",
         "tg_sync_pending": "待处理 {n}",
-        "tg_sync_progress": "⇣ 同步进行中 · 本次成功 {n}",
+        "tg_sync_progress": "⇣ 备份进行中 · 本次成功 {n}",
         "tg_sync_failed": "失败 {n}",
         "tg_sync_retry": "重试等待 {n}",
         "tg_sync_downloading": "下载中 {n}",
-        "tg_sync_done": "✅ 同步完成：成功 {ok} · 失败 {fail}",
+        "tg_sync_done": "✅ 备份完成：成功 {ok} · 失败 {fail}",
         "tg_sync_auth": " · 需认证 {n}（重新认证后可继续）",
         "stl_downloading": "下载中",
         "stl_waiting_retry": "等待重试",
@@ -267,7 +267,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "st_asset": "Asset completeness: {rate} (denominator {n})",
         "st_resource": "Resource completeness: {rate} (denominator {n})",
         "st_queue": "Queue: pending {p} · retrying {r} · failed {f}",
-        "st_sync": "Sync: {state}",
+        "st_sync": "Backup: {state}",
         "st_bytes": "Downloaded: {have} / {total}",
         "st_last_scan": "Last successful scan: {time}",
         "st_scan_live": "Scan in progress: {pages} pages · {obs} items so far",
@@ -304,8 +304,8 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "scan_no_targets": "⟳ Scan started, but no libraries are in the current backup scope.",
         "scan_started": "⟳ Full scan started: run {ids}{suffix}. You will be notified here when it finishes.",
         "scan_multi": " ({n} libraries)",
-        "paused": "⏸ Sync paused. Send /resume to continue.",
-        "resumed": "▶️ Sync resumed.",
+        "paused": "⏸ Backup paused. Send /resume to continue.",
+        "resumed": "▶️ Backup resumed.",
         "retried": "↻ Re-enqueued {n} failed tasks.",
         "tasks_none": "✅ No failed/waiting tasks.",
         "tasks_title": "Recent problem tasks:",
@@ -316,7 +316,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
             "/accounts — per-account backup progress\n"
             "/verify — completeness & verify-level summary\n"
             "/scan — trigger full scan\n"
-            "/pause / /resume — pause/resume sync\n"
+            "/pause / /resume — pause/resume backup\n"
             "/retry_failed — retry all failed tasks\n"
             "/tasks — failed/waiting tasks\n"
             "/scrub — run integrity scrub manually\n"
@@ -345,7 +345,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "sd_more_problems": "({n} more, see the WebUI scans page)",
         "sd_manifest": "coverage {coverage} · manifest {digest}",
         "sd_error": "error: {code}",
-        "sd_next": "Next: start a sync to download new content",
+        "sd_next": "Next: press Start backup in the WebUI to download new content",
         "sd_verified": "🏆 Verified backup: verdict '{label}' — scope, point-in-time and verification level all satisfied",
         "dur_sec": "{n}s",
         "dur_min_sec": "{m}m {s}s",
@@ -353,13 +353,13 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "tg_scan_page_line_nocloud": "Page {page}: {page_items} items on this page, {total} cumulative",
         "tg_scan_observed": "{n} items found",
         "tg_scan_problems": "{n} problems",
-        "tg_sync_start": "⇣ Sync started",
+        "tg_sync_start": "⇣ Backup started",
         "tg_sync_pending": "{n} pending",
-        "tg_sync_progress": "⇣ Sync in progress · {n} done this run",
+        "tg_sync_progress": "⇣ Backup in progress · {n} done this run",
         "tg_sync_failed": "{n} failed",
         "tg_sync_retry": "{n} awaiting retry",
         "tg_sync_downloading": "{n} downloading",
-        "tg_sync_done": "✅ Sync finished: {ok} succeeded · {fail} failed",
+        "tg_sync_done": "✅ Backup finished: {ok} succeeded · {fail} failed",
         "tg_sync_auth": " · {n} need re-auth (resume after signing in)",
         "stl_downloading": "Downloading",
         "stl_waiting_retry": "Waiting for retry",
@@ -380,7 +380,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "st_asset": "Asset 完整率：{rate}（分母 {n}）",
         "st_resource": "Resource 完整率：{rate}（分母 {n}）",
         "st_queue": "佇列：待處理 {p} · 重試 {r} · 失敗 {f}",
-        "st_sync": "同步：{state}",
+        "st_sync": "備份：{state}",
         "st_bytes": "已下載體積：{have} / {total}",
         "st_last_scan": "最近成功掃描：{time}",
         "st_scan_live": "掃描進行中：已 {pages} 頁 · 累計 {obs} 項",
@@ -417,8 +417,8 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "scan_no_targets": "⟳ 掃描已啟動，但目前備份範圍內沒有可掃描的庫。",
         "scan_started": "⟳ 全量掃描已啟動：run {ids}{suffix}。完成後會在此通知。",
         "scan_multi": "（共 {n} 個庫）",
-        "paused": "⏸ 同步已暫停。發送 /resume 恢復。",
-        "resumed": "▶️ 同步已恢復。",
+        "paused": "⏸ 備份已暫停。發送 /resume 恢復。",
+        "resumed": "▶️ 備份已恢復。",
         "retried": "↻ 已重新入列 {n} 個失敗任務。",
         "tasks_none": "✅ 無失敗/等待任務。",
         "tasks_title": "最近的問題任務：",
@@ -429,7 +429,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
             "/accounts — 逐帳號備份進度\n"
             "/verify — 完成度與校驗等級摘要\n"
             "/scan — 觸發全量掃描\n"
-            "/pause / /resume — 暫停/恢復同步\n"
+            "/pause / /resume — 暫停/恢復備份\n"
             "/retry_failed — 重試全部失敗任務\n"
             "/tasks — 查看失敗/等待任務\n"
             "/scrub — 手動觸發完整性校驗\n"
@@ -458,7 +458,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "sd_more_problems": "（另有 {n} 條，詳見 WebUI 掃描頁）",
         "sd_manifest": "覆蓋 {coverage} · manifest {digest}",
         "sd_error": "錯誤：{code}",
-        "sd_next": "下一步：開始同步即可下載新內容",
+        "sd_next": "下一步：開始備份即可下載新內容",
         "sd_verified": "🏆 已驗證備份：當前結論「{label}」——範圍、時間點與校驗等級全部達標",
         "dur_sec": "{n} 秒",
         "dur_min_sec": "{m} 分 {s} 秒",
@@ -466,13 +466,13 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "tg_scan_page_line_nocloud": "第 {page} 頁：本頁 {page_items} 項，累計 {total} 項",
         "tg_scan_observed": "發現 {n} 項",
         "tg_scan_problems": "問題 {n} 條",
-        "tg_sync_start": "⇣ 同步開始",
+        "tg_sync_start": "⇣ 備份開始",
         "tg_sync_pending": "待處理 {n}",
-        "tg_sync_progress": "⇣ 同步進行中 · 本次成功 {n}",
+        "tg_sync_progress": "⇣ 備份進行中 · 本次成功 {n}",
         "tg_sync_failed": "失敗 {n}",
         "tg_sync_retry": "重試等待 {n}",
         "tg_sync_downloading": "下載中 {n}",
-        "tg_sync_done": "✅ 同步完成：成功 {ok} · 失敗 {fail}",
+        "tg_sync_done": "✅ 備份完成：成功 {ok} · 失敗 {fail}",
         "tg_sync_auth": " · 需認證 {n}（重新認證後可繼續）",
         "stl_downloading": "下載中",
         "stl_waiting_retry": "等待重試",
@@ -493,7 +493,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "st_asset": "Asset 完全率：{rate}（分母 {n}）",
         "st_resource": "Resource 完全率：{rate}（分母 {n}）",
         "st_queue": "キュー：待機 {p} · 再試行 {r} · 失敗 {f}",
-        "st_sync": "同期：{state}",
+        "st_sync": "バックアップ：{state}",
         "st_bytes": "ダウンロード済み：{have} / {total}",
         "st_last_scan": "最後の成功スキャン：{time}",
         "st_scan_live": "スキャン中：{pages} ページ · 累計 {obs} 件",
@@ -530,8 +530,8 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "scan_no_targets": "⟳ スキャンを開始しましたが、対象ライブラリがありません。",
         "scan_started": "⟳ フルスキャン開始：run {ids}{suffix}。完了時にここへ通知します。",
         "scan_multi": "（計 {n} ライブラリ）",
-        "paused": "⏸ 同期を一時停止しました。/resume で再開します。",
-        "resumed": "▶️ 同期を再開しました。",
+        "paused": "⏸ バックアップを一時停止しました。/resume で再開します。",
+        "resumed": "▶️ バックアップを再開しました。",
         "retried": "↻ 失敗タスク {n} 件を再キューしました。",
         "tasks_none": "✅ 失敗/待ちタスクはありません。",
         "tasks_title": "最近の問題タスク：",
@@ -542,7 +542,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
             "/accounts — アカウント別バックアップ進捗\n"
             "/verify — 完成度と検証レベル概要\n"
             "/scan — フルスキャンを実行\n"
-            "/pause / /resume — 同期の一時停止/再開\n"
+            "/pause / /resume — バックアップの一時停止/再開\n"
             "/retry_failed — 失敗タスクを再試行\n"
             "/tasks — 失敗/待ちタスクを表示\n"
             "/scrub — 整合性チェックを手動実行\n"
@@ -571,7 +571,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "sd_more_problems": "（他 {n} 件は WebUI のスキャンページで確認）",
         "sd_manifest": "カバレッジ {coverage} · manifest {digest}",
         "sd_error": "エラー：{code}",
-        "sd_next": "次：同期を開始すると新規コンテンツをダウンロードします",
+        "sd_next": "次：「バックアップを開始」すると新規コンテンツをダウンロードします",
         "sd_verified": "🏆 検証済みバックアップ：現在の判定「{label}」——範囲・時点・検証レベルすべて達成",
         "dur_sec": "{n} 秒",
         "dur_min_sec": "{m} 分 {s} 秒",
@@ -579,13 +579,13 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "tg_scan_page_line_nocloud": "{page} ページ目：このページ {page_items} 件、累計 {total} 件",
         "tg_scan_observed": "{n} 件検出",
         "tg_scan_problems": "問題 {n} 件",
-        "tg_sync_start": "⇣ 同期開始",
+        "tg_sync_start": "⇣ バックアップ開始",
         "tg_sync_pending": "待機 {n}",
-        "tg_sync_progress": "⇣ 同期中 · 今回成功 {n}",
+        "tg_sync_progress": "⇣ バックアップ中 · 今回成功 {n}",
         "tg_sync_failed": "失敗 {n}",
         "tg_sync_retry": "再試行待ち {n}",
         "tg_sync_downloading": "ダウンロード中 {n}",
-        "tg_sync_done": "✅ 同期完了：成功 {ok} · 失敗 {fail}",
+        "tg_sync_done": "✅ バックアップ完了：成功 {ok} · 失敗 {fail}",
         "tg_sync_auth": " · 要認証 {n}（再認証後に継続可）",
         "stl_downloading": "ダウンロード中",
         "stl_waiting_retry": "再試行待ち",
@@ -606,7 +606,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "st_asset": "Asset 완전도: {rate} (분모 {n})",
         "st_resource": "Resource 완전도: {rate} (분모 {n})",
         "st_queue": "대기열: 대기 {p} · 재시도 {r} · 실패 {f}",
-        "st_sync": "동기화: {state}",
+        "st_sync": "백업: {state}",
         "st_bytes": "다운로드 용량: {have} / {total}",
         "st_last_scan": "마지막 성공 스캔: {time}",
         "st_scan_live": "스캔 진행 중: {pages}페이지 · 누적 {obs}건",
@@ -643,8 +643,8 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "scan_no_targets": "⟳ 스캔이 시작되었으나 현재 백업 범위에 대상 라이브러리가 없습니다.",
         "scan_started": "⟳ 전체 스캔 시작: run {ids}{suffix}. 완료 시 여기로 알려드립니다.",
         "scan_multi": " (총 {n}개 라이브러리)",
-        "paused": "⏸ 동기화가 일시중지되었습니다. /resume 으로 재개하세요.",
-        "resumed": "▶️ 동기화가 재개되었습니다.",
+        "paused": "⏸ 백업이 일시중지되었습니다. /resume 으로 재개하세요.",
+        "resumed": "▶️ 백업이 재개되었습니다.",
         "retried": "↻ 실패한 작업 {n}개를 다시 대기열에 넣었습니다.",
         "tasks_none": "✅ 실패/대기 작업이 없습니다.",
         "tasks_title": "최근 문제 작업:",
@@ -655,7 +655,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
             "/accounts — 계정별 백업 진행 상황\n"
             "/verify — 완성도·검증 수준 요약\n"
             "/scan — 전체 스캔 실행\n"
-            "/pause / /resume — 동기화 일시중지/재개\n"
+            "/pause / /resume — 백업 일시중지/재개\n"
             "/retry_failed — 실패한 작업 모두 재시도\n"
             "/tasks — 실패/대기 작업 보기\n"
             "/scrub — 무결성 검사 수동 실행\n"
@@ -684,7 +684,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "sd_more_problems": "(나머지 {n}건은 WebUI 스캔 페이지 참조)",
         "sd_manifest": "커버리지 {coverage} · manifest {digest}",
         "sd_error": "오류: {code}",
-        "sd_next": "다음: 동기화를 시작하면 새 콘텐츠가 다운로드됩니다",
+        "sd_next": "다음: 「백업 시작」을 누르면 새 콘텐츠가 다운로드됩니다",
         "sd_verified": "🏆 검증된 백업: 현재 판정「{label}」— 범위·시점·검증 수준 모두 충족",
         "dur_sec": "{n}초",
         "dur_min_sec": "{m}분 {s}초",
@@ -692,13 +692,13 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "tg_scan_page_line_nocloud": "{page}페이지: 이번 페이지 {page_items}건, 누적 {total}건",
         "tg_scan_observed": "{n}개 발견",
         "tg_scan_problems": "문제 {n}건",
-        "tg_sync_start": "⇣ 동기화 시작",
+        "tg_sync_start": "⇣ 백업 시작",
         "tg_sync_pending": "대기 {n}",
-        "tg_sync_progress": "⇣ 동기화 중 · 이번 성공 {n}",
+        "tg_sync_progress": "⇣ 백업 중 · 이번 성공 {n}",
         "tg_sync_failed": "실패 {n}",
         "tg_sync_retry": "재시도 대기 {n}",
         "tg_sync_downloading": "다운로드 중 {n}",
-        "tg_sync_done": "✅ 동기화 완료: 성공 {ok} · 실패 {fail}",
+        "tg_sync_done": "✅ 백업 완료: 성공 {ok} · 실패 {fail}",
         "tg_sync_auth": " · 인증 필요 {n}(재인증 후 계속 가능)",
         "stl_downloading": "다운로드 중",
         "stl_waiting_retry": "재시도 대기",
@@ -761,7 +761,7 @@ _CREDENTIAL_KEYWORDS = re.compile(r"(?i)password|passwd|密码|口令")
 # 过程信息流式编辑节流（秒）：间隔内的进度更新直接丢弃（Telegram 无原生流式
 # 消息，「流式」= 同一条消息反复 editMessageText，须自节流避免限频）
 PROCESS_EDIT_INTERVAL_S = 5.0
-# 计为「同步进行中」的任务状态：计数归零 → 队列清空 → 推送完成汇总
+# 计为「备份进行中」的任务状态：计数归零 → 队列清空 → 推送完成汇总
 _ACTIVE_TASK_STATES = {"PENDING", "DOWNLOADING", "VERIFYING", "RETRY_WAIT"}
 
 
@@ -1132,7 +1132,7 @@ class TelegramChannel(InteractiveChannel):
         self._retry_max = retry_max
         self._menu_registered = False
         self.last_inbound_at: str | None = None
-        # ---------- 过程信息流式推送（扫描/同步） ----------
+        # ---------- 过程信息流式推送（扫描/备份） ----------
         # Telegram 无原生流式消息：与各家 LLM bot 一致，用同一条消息反复
         # editMessageText 实现「流式」；编辑间隔节流（PROCESS_EDIT_INTERVAL_S），
         # 避免触发 Bot API 限频（~30 msg/min/chat 量级）。
@@ -1145,7 +1145,7 @@ class TelegramChannel(InteractiveChannel):
         self._chat_tail: dict[int, int] = {}  # chat_id → 最新 message_id（未知 = 不在表里）
         # 流状态（_streams/_stream_text/_chat_tail）跨线程访问：事件线程推送、轮询线程收消息
         self._stream_lock = threading.RLock()
-        # 同步进度统计基线（plan 事件时快照 counts，完成汇总按本次增量）
+        # 备份进度统计基线（plan 事件时快照 counts，完成汇总按本次增量）
         self._sync_active = False
         self._sync_start_counts: dict[str, int] | None = None
 
@@ -1479,7 +1479,7 @@ class TelegramChannel(InteractiveChannel):
         return prefix + (" · ".join(parts) if parts else "").strip()
 
     def _on_sync_start(self, event: dict[str, Any]) -> None:
-        """同步开始（start_sync 显式触发；扫描绝不自动带起同步）。"""
+        """备份开始（start_sync 显式触发；扫描绝不自动带起备份）。"""
         try:
             counts = dict(self.container.queue.counts_by_state())
         except Exception:  # noqa: BLE001 —— 统计失败不阻断推送
@@ -1506,7 +1506,7 @@ class TelegramChannel(InteractiveChannel):
         self._on_sync_progress()
 
     def _on_sync_progress(self) -> None:
-        """同步过程/结果：节流编辑流式摘要；队列清空后原位收尾为完成汇总。
+        """备份过程/结果：节流编辑流式摘要；队列清空后原位收尾为完成汇总。
 
         统计口径：完成/失败按 plan 事件时的计数基线取本次增量（counts 是
         历史累计，直接展示会虚高）。统计失败只告警，不影响逐条推送。

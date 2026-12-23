@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { api } from '../api'
 import Icon from '../components/Icon.vue'
 import ScanDetailsPanel from '../components/ScanDetailsPanel.vue'
@@ -10,6 +10,9 @@ import { tState, useI18n } from '../i18n'
 import { accountLabel, selectedAccountId } from '../accountStore'
 import {
   aggregateDiskUsage,
+  backupQueueBusy,
+  backupStartGate,
+  backupUpToDate,
   canRetryFailed,
   hasVerifiableFiles,
   nothingTracked,
@@ -46,8 +49,12 @@ interface Status {
     }
     empty_library: boolean
     problems: string[]
-    // 判定因子明细（后端 summary().factors；前端目前只消费本地索引计数）
-    factors?: { size_match_only_resources?: number }
+    // 判定因子明细（后端 summary().factors）：本地索引计数 + 「开始备份」门禁的未备份文件数
+    factors?: {
+      size_match_only_resources?: number
+      missing_resources?: number
+      insufficiently_verified_resources?: number
+    }
   }
   sync_paused: boolean
   // 同步是否至少成功启动过一次：区分「暂停中→恢复同步」与「从未启动→开始同步」
@@ -97,7 +104,7 @@ const status = ref<Status | null>(null)
 const lastScan = ref<ScanRunInfo | null>(null)
 const error = ref('')
 const actionNotice = ref('')
-// 「开始同步」loading 态：请求发出至界面反映队列为止按钮转圈禁用
+// 「开始备份」loading 态：请求发出至界面反映队列为止按钮转圈禁用
 const syncStarting = ref(false)
 const timer = ref<number | null>(null)
 // 完成判定最近一次成功刷新的时刻（页面副标题如实展示，不再写死「刚刚」）
@@ -134,10 +141,19 @@ function showNotice(msg: string) {
 
 async function action(path: string, body?: unknown, successKey?: string) {
   try {
-    const r = await api.post<{ planned?: Record<string, number> }>(path, body)
+    const r = await api.post<{
+      planned?: Record<string, number>
+      // 每库计划涉及的文件数（含已在队列中的；旧后端缺失）
+      planned_tasks?: Record<string, number>
+    }>(path, body)
     // 操作成功也要可见：幂等成功（数字不变）时尤其需要反馈；toast 4s 自动消失
     if (path === '/api/v1/sync/start' && r?.planned) {
-      showNotice(t('dash.syncPlanned', { n: Object.keys(r.planned).length }))
+      // 优先报「排了多少个文件」（后端 planned_tasks）；点击瞬间清单刚好追平时如实告知没有新文件。
+      // 旧后端无 planned_tasks → 回退按库数提示。
+      const files = r.planned_tasks ? Object.values(r.planned_tasks).reduce((a, b) => a + b, 0) : null
+      if (files === 0) showNotice(t('dash.syncNothingPlanned'))
+      else if (files !== null) showNotice(t('dash.syncQueued', { n: files }))
+      else showNotice(t('dash.syncPlanned', { n: Object.keys(r.planned).length }))
     } else if (successKey) {
       showNotice(t(successKey))
     }
@@ -158,16 +174,26 @@ async function startSync(accountId: number | null) {
   }
 }
 
-// 同步单按钮状态机：队列有活动（执行中/待执行/重试等待）即视为「同步进行中」，
-// 展示「暂停同步」；否则展示「开始同步」。批间休息（pending>0）仍算进行中。
-// 注意：scan_in_progress 不算同步进行中——扫描时队列必然为空，把它算进去会
-// 在从未同步过的部署上误显示「暂停同步」（2026-12 用户报告的交互错误）。
-const syncRunning = computed(
-  () =>
-    (status.value?.active_tasks ?? 0) > 0 ||
-    (status.value?.queue?.pending ?? 0) > 0 ||
-    (status.value?.queue?.retry_wait ?? 0) > 0,
-)
+// 备份单按钮状态机：队列有活动（执行中/待执行/重试等待）即视为「备份进行中」，
+// 展示「暂停备份」；否则展示「开始备份」。批间休息（pending>0）仍算进行中。
+// 注意：scan_in_progress 不算备份进行中——扫描时队列必然为空，把它算进去会
+// 在从未备份过的部署上误显示「暂停备份」（2026-12 用户报告的交互错误）。
+const syncRunning = computed(() => backupQueueBusy(status.value))
+
+// 「开始备份」门禁：清单里还有文件没在本机才可点（ready）。备份完成（up_to_date）
+// 后禁用，直到一次新扫描再次发现未备份的文件；没有清单（nothing）提示先扫描。
+const startGate = computed(() => backupStartGate(status.value))
+const startHint = computed(() => {
+  if (startGate.value === 'scanning') return t('dash.startSyncAfterScan')
+  if (startGate.value === 'up_to_date') return t('dash.startUpToDate')
+  if (startGate.value === 'nothing') {
+    return status.value?.completion.empty_library ? t('dash.emptyLibrary') : t('dash.startNeedsScan')
+  }
+  return undefined
+})
+
+// 备份完成：队列空闲且最新清单的文件已全部在本机（横幅常驻，解释按钮为何禁用）
+const backupDone = computed(() => backupUpToDate(status.value))
 
 const firstProblemDetail = computed(() => {
   if (!lastScan.value?.error_detail) return ''
@@ -218,6 +244,21 @@ function showScanToast(ev: any) {
   if (scanToastTimer !== null) clearTimeout(scanToastTimer)
   scanToastTimer = window.setTimeout(() => (scanToast.value = ''), 8000)
 }
+
+// ---------- 备份完成 toast：仅在页面打开期间目睹「进行中 → 完成」时弹一次（8s）----------
+// 与常驻横幅互补：横幅说明当前状态，toast 负责在下载面板清空的那一刻提醒用户。
+// 刷新页面 / 再次进入不算事件，不弹（否则每次打开仪表盘都会打扰）。
+const backupToast = ref('')
+let backupToastTimer: number | null = null
+
+watch(syncRunning, (running, wasRunning) => {
+  if (running || !wasRunning || !backupDone.value) return
+  backupToast.value = `✅ ${t('dash.backupDone')}\n${t('dash.backupDoneBody', {
+    n: status.value?.completion.denominators.resources ?? 0,
+  })}`
+  if (backupToastTimer !== null) clearTimeout(backupToastTimer)
+  backupToastTimer = window.setTimeout(() => (backupToast.value = ''), 8000)
+})
 
 // ---------- 进度卡（2026-12 重构：三卡，每卡百分比 + 进度条 + 分子/分母脚注） ----------
 // 同步运行/暂停状态不再单独成卡：操作按钮形态（开始/暂停/恢复）与失败横幅已完整表达
@@ -373,6 +414,7 @@ onMounted(() => {
 })
 onUnmounted(() => {
   if (timer.value) clearInterval(timer.value)
+  if (backupToastTimer !== null) clearTimeout(backupToastTimer)
   unsubscribers.forEach((u) => u())
   unsubscribers = []
   if (fastTimer !== null) clearInterval(fastTimer)
@@ -458,7 +500,7 @@ onUnmounted(() => {
     <h2 class="section">{{ t('dash.actions') }}</h2>
     <div class="actions">
       <!-- 扫描组：只读云端，产出不可变清单，绝不自动下载 -->
-      <!-- 页面唯一 primary 是同步按钮；扫描为常规按钮 -->
+      <!-- 页面唯一 primary 是备份按钮；扫描为常规按钮 -->
       <button
         class="btn"
         type="button"
@@ -467,11 +509,17 @@ onUnmounted(() => {
       >
         <Icon name="scan" :size="15" /> {{ status.scan_in_progress ? t('dash.scanningNow') : t('dash.scanNow') }}
       </button>
-      <!-- 同步组：单按钮多状态（2026-12）。同一时刻只出现一个同步操作：
-           暂停中且曾成功启动过 → 恢复同步；队列有活动（执行中/待执行/重试等待）→ 暂停同步；
-           空闲 → 开始同步（生成差异计划）。开始后下一次轮询自动切为「暂停」。
+      <!-- 备份组：单按钮多状态（2026-12）。同一时刻只出现一个备份操作：
+           暂停中且队列有任务（确有东西可恢复）→ 恢复备份；
+           队列有活动（执行中/待执行/重试等待）→ 暂停备份；
+           队列空闲 → 开始备份（生成差异计划）。开始后下一次轮询自动切为「暂停」。
+           「恢复备份」要求队列有活动：备份设置保存后会自动暂停并清空计划，
+           此时队列已空，恢复是无操作——改由「开始备份」重建计划（它会自动解除暂停）。
            ever_started 缺省（旧后端）时保持旧行为（仅按 paused 判断）。 -->
-      <button v-if="status.sync_paused && status.sync_ever_started !== false" type="button" class="btn primary" @click="action('/api/v1/sync/resume')">
+      <button
+        v-if="status.sync_paused && status.sync_ever_started !== false && (syncRunning || status.sync_ever_started == null)"
+        type="button" class="btn primary" @click="action('/api/v1/sync/resume')"
+      >
         <Icon name="play" :size="15" /> {{ t('dash.resumeSync') }}
       </button>
       <button v-else-if="syncRunning" type="button" class="btn" @click="action('/api/v1/sync/pause')">
@@ -481,8 +529,8 @@ onUnmounted(() => {
         v-else
         type="button"
         class="btn primary"
-        :disabled="syncStarting || status.scan_in_progress"
-        :title="status.scan_in_progress ? t('dash.startSyncAfterScan') : undefined"
+        :disabled="syncStarting || startGate !== 'ready'"
+        :title="startHint"
         @click="startSync(selectedAccountId)"
       >
         <Icon name="download" :size="15" :class="{ spin: syncStarting }" />
@@ -506,6 +554,18 @@ onUnmounted(() => {
       >
         <Icon name="verify" :size="15" /> {{ t('dash.reverify') }}
       </button>
+    </div>
+    <!-- 备份完成：最新清单的文件已全部在本机。明确告知，并说明「开始备份」为何禁用
+         （需先扫描出新文件）。中性玻璃底、不用成功色块——结论色只留给顶部判定徽章。 -->
+    <div v-if="backupDone" class="banner backup-done" role="status">
+      <Icon name="check" :size="20" />
+      <div>
+        <b>{{ t('dash.backupDone') }}</b>
+        <p>
+          {{ t('dash.backupDoneBody', { n: status.completion.denominators.resources }) }}
+          {{ t('dash.backupDoneNext') }}
+        </p>
+      </div>
     </div>
     <div v-if="actionNotice" class="toast-ok">
       <Icon name="check" :size="13" /> {{ actionNotice }}
@@ -626,8 +686,11 @@ onUnmounted(() => {
     </template>
   </template>
 
-  <!-- 扫描完成 toast：固定右下，8s 自动消失；点击任意处不阻断（轻量只读） -->
+  <!-- 扫描 / 备份完成 toast：固定右下，8s 自动消失；点击任意处不阻断（轻量只读） -->
   <div v-if="scanToast" class="scan-toast" role="status">
     <pre>{{ scanToast }}</pre>
+  </div>
+  <div v-if="backupToast" class="scan-toast" role="status">
+    <pre>{{ backupToast }}</pre>
   </div>
 </template>

@@ -180,6 +180,48 @@ def test_scan_does_not_auto_enqueue_and_sync_is_explicit(client):
     assert len(c.get("/api/v1/tasks", headers=headers).json()["items"]) == planned_before
 
 
+def test_sync_start_reports_planned_files_and_zero_when_backup_complete(client):
+    """sync/start 返回每库计划文件数（planned_tasks）：WebUI 据此如实反馈排了多少文件。
+
+    清单已全部在本机后再次启动 → planned_tasks 全为 0（提示「没有需要备份的新文件」）；
+    /status 的判定因子与之同口径：missing + insufficient − size_match_only = 0，
+    前端据此显示「备份完成」并禁用「开始备份」。
+    """
+    import time
+
+    c, container = client
+    headers = login(c)
+    container.adapter.submit_mfa("123456")
+    assert c.post("/api/v1/scans", json={}, headers=headers).status_code == 202
+    r = c.post("/api/v1/sync/start", json={}, headers=headers)
+    assert r.status_code == 202
+    planned_tasks = r.json()["planned_tasks"]
+    assert set(planned_tasks) == set(r.json()["planned"])
+    assert sum(planned_tasks.values()) > 0
+    assert c.get("/api/v1/tasks", headers=headers).json()["total"] == sum(planned_tasks.values())
+    # 跑 worker 直到全部任务到达终态（清单的文件都落盘）；夹具默认不启动 worker
+    container.start_workers()
+    try:
+        for _ in range(150):
+            tasks = c.get("/api/v1/tasks?limit=200", headers=headers).json()
+            if {t["state"] for t in tasks["items"]} <= {"VERIFIED", "FAILED", "CANCELLED"}:
+                break
+            time.sleep(0.1)
+    finally:
+        container.stop_workers()
+    assert {t["state"] for t in tasks["items"]} == {"VERIFIED"}
+    factors = c.get("/api/v1/status", headers=headers).json()["completion"]["factors"]
+    assert (
+        factors["missing_resources"]
+        + factors["insufficiently_verified_resources"]
+        - factors["size_match_only_resources"]
+        == 0
+    )
+    r = c.post("/api/v1/sync/start", json={}, headers=headers)
+    assert r.status_code == 202
+    assert sum(r.json()["planned_tasks"].values()) == 0
+
+
 def test_sync_start_without_successful_scan_conflicts(client):
     c, _ = client
     headers = login(c)

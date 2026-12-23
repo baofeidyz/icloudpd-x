@@ -150,7 +150,7 @@ def test_happy_path_verifies_and_commits(env):
 def test_pause_aborts_download_and_releases_task(env):
     """暂停中断：下载中触发暂停检查 → 任务无损退回 PENDING（不消耗尝试次数），无 .part 残留。"""
     adapter, queue, downloader = make_pipeline(env)
-    # 暂停开关：首次下载的第一个 chunk 触发一次，模拟用户中途点「暂停同步」
+    # 暂停开关：首次下载的第一个 chunk 触发一次，模拟用户中途点「暂停备份」
     paused = {"flag": False, "fired": False}
 
     def pause_check() -> bool:

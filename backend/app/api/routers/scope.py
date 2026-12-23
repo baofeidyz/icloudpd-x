@@ -179,7 +179,7 @@ def register(app, ctx: ApiContext):
         changed = config != before
         # 计划清空：旧范围入队的任务会被 worker 照常下载，与用户意图矛盾
         cancelled = container.cancel_pending_tasks(runtime.account_id) if changed else 0
-        # 范围变更 → 同步自动暂停：旧计划已清空，重新扫描后由用户显式「开始同步」
+        # 范围变更 → 同步自动暂停：旧计划已清空，重新扫描后由用户显式「开始备份」
         # 恢复（sync/start 会自动解除暂停，不会出现点了开始却没反应的死锁）
         if changed:
             container.sync_control.set_paused(True)

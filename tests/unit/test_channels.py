@@ -88,8 +88,8 @@ def test_command_replies_follow_ui_language(bot, monkeypatch):
     from backend.app.channel import telegram as tg
 
     monkeypatch.setattr(tg, "resolve_ui_language", lambda c: "en")
-    assert bot.handle_command("/pause", "42") == "⏸ Sync paused. Send /resume to continue."
-    assert bot.handle_command("/resume", "42") == "▶️ Sync resumed."
+    assert bot.handle_command("/pause", "42") == "⏸ Backup paused. Send /resume to continue."
+    assert bot.handle_command("/resume", "42") == "▶️ Backup resumed."
     assert bot.handle_command("/nonsense", "42") is not None
     assert "Unknown command" in bot.handle_command("/nonsense", "42")
     assert "/status — backup status & completeness" in bot.handle_command("/help", "42")
@@ -149,7 +149,7 @@ def test_scan_progress_streams_via_single_message(bot):
 def test_sync_start_and_progress_stream(bot, container):
     container.queue.counts_by_state.return_value = {"PENDING": 10, "VERIFIED": 5}
     bot.on_event({"type": "plan", "scan_run_id": 3, "library": "primary"})
-    assert len(bot._sent) == 1 and "同步开始" in bot._sent[0][1] and "待处理 10" in bot._sent[0][1]
+    assert len(bot._sent) == 1 and "备份开始" in bot._sent[0][1] and "待处理 10" in bot._sent[0][1]
     # 过程：编辑同一条消息；成功不逐条推送
     container.queue.counts_by_state.return_value = {"PENDING": 9, "VERIFIED": 6}
     _unthrottle(bot)
@@ -171,7 +171,7 @@ def test_sync_completion_edits_stream_to_final_summary(bot, container):
     # 完成汇总原位编辑流消息（不受节流限制），不再发新消息
     assert bot._streams.get("sync") is None
     assert len(bot._sent) == 1
-    assert len(bot._edits) == 1 and "同步完成" in bot._edits[0][2]
+    assert len(bot._edits) == 1 and "备份完成" in bot._edits[0][2]
     assert "成功 10" in bot._edits[0][2]  # 增量 15-5，不把历史累计算进本次
 
 
@@ -182,7 +182,7 @@ def test_sync_without_explicit_start_uses_honest_baseline(bot, container):
     container.queue.counts_by_state.return_value = {"VERIFIED": 1, "FAILED": 7}
     bot.on_event({"type": "task", "task_id": 2, "state": "VERIFIED"})
     final = bot._edits[-1][2]
-    assert "同步完成" in final and "成功 1" in final and "失败 0" in final
+    assert "备份完成" in final and "成功 1" in final and "失败 0" in final
 
 
 # ---------- 进度始终在最新消息里（用户发言 / bot 回复后重发流式进度） ----------
@@ -227,13 +227,13 @@ def test_progress_resent_as_latest_after_user_message(chat_bot, container):
     container.queue.counts_by_state.return_value = {"PENDING": 10, "VERIFIED": 5}
     bot.on_event({"type": "plan", "scan_run_id": 3, "library": "primary"})
     progress_mid = bot.transport.sent[-1][1]
-    assert "同步开始" in bot.transport.sent[-1][2]
+    assert "备份开始" in bot.transport.sent[-1][2]
 
     # 用户发言（message_id 在进度之后）+ bot 回复 → 进度立即重发到最下面
     _user_says(bot, progress_mid + 1)
     resent = bot.transport.sent[-1]
     assert resent[0] == 42 and resent[1] == progress_mid + 2
-    assert "同步开始" in resent[2] and "待处理 10" in resent[2]
+    assert "备份开始" in resent[2] and "待处理 10" in resent[2]
 
     # 后续进度只编辑新消息；旧消息不再被编辑，也不再新增消息
     container.queue.counts_by_state.return_value = {"PENDING": 9, "VERIFIED": 6}
@@ -255,7 +255,7 @@ def test_progress_resent_without_bot_reply(chat_bot, container):
     _user_says(bot, progress_mid + 1)
 
     # 没有 bot 回复：重发的进度直接排在用户消息之后
-    assert [(m, "同步开始" in t) for _, m, t in bot.transport.sent] == [(progress_mid, True), (progress_mid + 1, True)]
+    assert [(m, "备份开始" in t) for _, m, t in bot.transport.sent] == [(progress_mid, True), (progress_mid + 1, True)]
 
 
 def test_bot_notice_buries_progress_and_progress_follows(chat_bot, container):
@@ -290,7 +290,7 @@ def test_final_summary_lands_on_latest_message(chat_bot, container):
     bot.on_event({"type": "task", "task_id": 1, "state": "VERIFIED"})
 
     last = bot.transport.sent[-1]
-    assert last[1] == progress_mid + 4 and "同步完成" in last[2]
+    assert last[1] == progress_mid + 4 and "备份完成" in last[2]
     assert bot._streams.get("sync") is None
 
 
@@ -305,7 +305,7 @@ def test_progress_resend_is_per_chat(chat_bot, container):
     _user_says(bot, 2, chat_id=42)
 
     assert [(c, m) for c, m, _ in transport.sent] == [(42, 1), (43, 1), (42, 2), (42, 3)]
-    assert "同步开始" in transport.sent[-1][2]  # 42：重发的进度在最下面
+    assert "备份开始" in transport.sent[-1][2]  # 42：重发的进度在最下面
     container.queue.counts_by_state.return_value = {"PENDING": 9, "VERIFIED": 6}
     _unthrottle(bot)
     bot.on_event({"type": "task", "task_id": 1, "state": "VERIFIED"})

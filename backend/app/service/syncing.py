@@ -27,7 +27,10 @@ class SyncingMixin:
 
         与扫描彻底解耦：扫描只产出不可变清单；下载必须显式触发本方法。
         account_id=None → 对全部已装配账号逐库同步（与 start_scan 同一选库语义）。
-        返回 {account_id:library: scan_run_id}；无成功扫描记 -1，扫描未完成记 -2。
+        返回 ({account_id:library: scan_run_id}, {account_id:library: 计划文件数})；
+        无成功扫描记 -1，扫描未完成记 -2（此时无计划文件数条目）。
+        计划文件数 = 差异判定中会生成下载任务的资源数（含已在队列中的），
+        供 WebUI 如实反馈「排了多少个文件」/「没有需要备份的新文件」。
         """
         targets: list[AccountRuntime]
         if account_id is not None:
@@ -36,6 +39,7 @@ class SyncingMixin:
         else:
             targets = [self.account_runtimes[a] for a in self.account_order]
         results: dict[str, int] = {}
+        planned_counts: dict[str, int] = {}
         for runtime in targets:
             for target in self.selected_scopes(runtime.account_id):
                 key = f"{runtime.account_id}:{target.external_library_id}"
@@ -45,10 +49,12 @@ class SyncingMixin:
                     results[key] = -1  # 该库从未成功扫描过，无可同步清单
                     continue
                 try:
-                    self.reconciler.build_plan(run_id)  # 内部拒绝非 COMPLETE 扫描（ValueError）
+                    # 内部拒绝非 COMPLETE 扫描（ValueError）
+                    plan = self.reconciler.build_plan(run_id)
                 except ValueError:
                     results[key] = -2
                     continue
+                planned_counts[key] = len(plan.task_resource_ids)
                 with self.session_factory() as session:
 
                     run = session.get(ScanRun, run_id)
@@ -59,14 +65,14 @@ class SyncingMixin:
                         "state": run.state if run is not None else None,
                     })
                 results[key] = run_id
-        return results
+        return results, planned_counts
 
 
     def mark_sync_started(self) -> None:
         """显式同步成功启动后调用：持久化 ever_started（幂等，跨重启诚实）。
 
         仅在 sync/start 的计划非空检查通过后调用 —— 409 NO_SUCCESSFUL_SCAN
-        不置位（从未成功同步过的部署保持「开始同步」语义）。
+        不置位（从未成功同步过的部署保持「开始备份」语义）。
         """
         self.sync_control.mark_started()
         with self.session_factory() as session, session.begin():

@@ -1,0 +1,242 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createApp, nextTick, type App } from 'vue'
+import { setLocale } from '../i18n'
+
+// 仪表盘「开始备份」门禁与「备份完成」提示的视图级测试：用 createApp 直接挂载
+// （仓库未引入 @vue/test-utils），只替换 API / SSE / 扫描详情子组件，模板逻辑走真实渲染。
+const { getMock, refreshFns } = vi.hoisted(() => ({
+  getMock: vi.fn(),
+  refreshFns: [] as Array<() => void>,
+}))
+vi.mock('../api', () => ({
+  api: { get: (url: string) => getMock(url), post: vi.fn(), patch: async () => ({}) },
+}))
+vi.mock('../events', () => ({
+  SSE_FALLBACK_POLL_MS: 30000,
+  // 不节流：把 refresh 交出来，测试里手动触发一次状态刷新（模拟轮询看到队列清空）
+  createThrottled: (fn: () => void) => {
+    refreshFns.push(fn)
+    return { call: fn, cancel: () => {} }
+  },
+  subscribeEvents: () => () => {},
+}))
+vi.mock('../components/ScanDetailsPanel.vue', () => ({
+  default: { name: 'ScanDetailsPanel', render: () => null },
+}))
+import DashboardView from './DashboardView.vue'
+
+type AnyStatus = Record<string, any>
+
+function makeStatus(over: AnyStatus = {}, factors: AnyStatus = {}): AnyStatus {
+  return {
+    completion: {
+      complete: true,
+      state_label: '已验证备份',
+      asset_rate: 1,
+      resource_rate: 1,
+      asset_complete: 16575,
+      resource_complete: 22780,
+      asset_on_disk: 16575,
+      resource_on_disk: 22780,
+      denominators: { assets: 16575, resources: 22780 },
+      byte_progress: { bytes: 2 ** 40, expected_bytes: 2 ** 40, known_resources: 22780, unknown_resources: 0 },
+      empty_library: false,
+      problems: [],
+      factors: {
+        missing_resources: 0,
+        insufficiently_verified_resources: 0,
+        size_match_only_resources: 0,
+        ...factors,
+      },
+      ...(over.completion ?? {}),
+    },
+    sync_paused: false,
+    sync_ever_started: true,
+    verify_running: false,
+    verify_pending: 0,
+    queue: { pending: 0, retry_wait: 0 },
+    failed_tasks: 0,
+    scan_in_progress: false,
+    active_tasks: 0,
+    last_scan_run_id: 7,
+    ...over,
+  }
+}
+
+let current: AnyStatus
+let app: App | null = null
+let el: HTMLElement | null = null
+
+async function flush(): Promise<void> {
+  for (let i = 0; i < 6; i++) await Promise.resolve()
+  await nextTick()
+  for (let i = 0; i < 6; i++) await Promise.resolve()
+  await nextTick()
+}
+
+async function mount(): Promise<HTMLElement> {
+  el = document.createElement('div')
+  document.body.appendChild(el)
+  app = createApp(DashboardView)
+  app.mount(el)
+  await flush()
+  return el
+}
+
+function actionButton(label: string): HTMLButtonElement | undefined {
+  return Array.from(el!.querySelectorAll<HTMLButtonElement>('.actions button')).find((b) =>
+    b.textContent?.includes(label),
+  )
+}
+const labels = () => Array.from(el!.querySelectorAll('.actions button')).map((b) => b.textContent?.trim())
+const banner = () => el!.querySelector('.backup-done')?.textContent ?? ''
+
+beforeEach(() => {
+  localStorage.setItem('icloudx-locale', 'zh-Hans')
+  setLocale('zh-Hans')
+  refreshFns.length = 0
+  getMock.mockReset()
+  current = makeStatus()
+  getMock.mockImplementation(async (url: string) =>
+    url === '/api/v1/status' ? current : { id: 7, state: 'COMPLETE', error_code: null, error_detail: null },
+  )
+})
+afterEach(() => {
+  app?.unmount()
+  app = null
+  el?.remove()
+  el = null
+  document.body.innerHTML = ''
+})
+
+describe('仪表盘「开始备份」按钮', () => {
+  it('按钮文案是「开始备份」，不再出现「同步」', async () => {
+    await mount()
+    expect(labels()).toEqual(['立即扫描', '开始备份', '重试全部失败', '重新校验'])
+    expect(el!.textContent).not.toContain('同步')
+  })
+
+  it('清单里还有文件没在本机 → 可点击，无「备份完成」横幅', async () => {
+    current = makeStatus({}, { missing_resources: 12 })
+    await mount()
+    const btn = actionButton('开始备份')!
+    expect(btn.disabled).toBe(false)
+    expect(banner()).toBe('')
+  })
+
+  it('备份完成（文件已全部在本机、队列空闲）→ 明确提示，且不允许再点「开始备份」', async () => {
+    await mount()
+    const btn = actionButton('开始备份')!
+    expect(btn.disabled).toBe(true)
+    expect(btn.title).toBe('备份已完成：扫描发现新文件后才能再次备份')
+    expect(banner()).toContain('备份完成')
+    expect(banner()).toContain('最新扫描清单中的 22780 个文件已全部在本机。')
+    expect(banner()).toContain('之后新增的照片需先「立即扫描」才会加入备份。')
+  })
+
+  it('本地索引命中、等待后台核验的文件算作已在本机（不重下）→ 仍是备份完成', async () => {
+    current = makeStatus(
+      {},
+      { insufficiently_verified_resources: 30, size_match_only_resources: 30 },
+    )
+    await mount()
+    expect(actionButton('开始备份')!.disabled).toBe(true)
+    expect(banner()).toContain('备份完成')
+  })
+
+  it('备份进行中（队列有活动）→ 显示「暂停备份」；完成后自动切为禁用的「开始备份」+ 横幅', async () => {
+    current = makeStatus({ active_tasks: 1, queue: { pending: 200, retry_wait: 0 } }, { missing_resources: 201 })
+    await mount()
+    expect(labels()).toEqual(['立即扫描', '暂停备份', '重试全部失败', '重新校验'])
+    expect(banner()).toBe('')
+    // 轮询：队列清空、文件全部落盘
+    current = makeStatus()
+    refreshFns[0]()
+    await flush()
+    expect(actionButton('暂停备份')).toBeUndefined()
+    expect(actionButton('开始备份')!.disabled).toBe(true)
+    expect(banner()).toContain('备份完成')
+  })
+
+  it('暂停中且队列有任务 → 「恢复备份」；暂停但队列已空且备份完成 → 不再给无操作的「恢复备份」', async () => {
+    current = makeStatus({ sync_paused: true, queue: { pending: 5, retry_wait: 0 } }, { missing_resources: 5 })
+    await mount()
+    expect(actionButton('恢复备份')).toBeDefined()
+    expect(actionButton('开始备份')).toBeUndefined()
+
+    app!.unmount()
+    app = null
+    el!.remove()
+    current = makeStatus({ sync_paused: true })
+    await mount()
+    expect(actionButton('恢复备份')).toBeUndefined()
+    expect(actionButton('开始备份')!.disabled).toBe(true)
+    expect(banner()).toContain('备份完成')
+  })
+
+  it('扫描进行中 → 禁用并说明等扫描完成', async () => {
+    current = makeStatus({ scan_in_progress: true }, { missing_resources: 12 })
+    await mount()
+    const btn = actionButton('开始备份')!
+    expect(btn.disabled).toBe(true)
+    expect(btn.title).toBe('扫描进行中，完成后即可开始备份')
+    expect(banner()).toBe('')
+  })
+
+  it('从未扫描 / 空图库 → 没有可备份的清单：禁用并提示先扫描，不构成「备份完成」', async () => {
+    current = makeStatus({
+      last_scan_run_id: null,
+      completion: { state_label: '未开始', denominators: { assets: 0, resources: 0 }, factors: {} },
+    })
+    await mount()
+    let btn = actionButton('开始备份')!
+    expect(btn.disabled).toBe(true)
+    expect(btn.title).toBe('还没有可备份的文件：请先「立即扫描」')
+    expect(banner()).toBe('')
+
+    app!.unmount()
+    app = null
+    el!.remove()
+    current = makeStatus({
+      completion: { state_label: '空图库', denominators: { assets: 0, resources: 0 }, empty_library: true, factors: {} },
+    })
+    await mount()
+    btn = actionButton('开始备份')!
+    expect(btn.disabled).toBe(true)
+    expect(btn.title).toBe('空图库：云端未观察到任何照片。')
+    expect(banner()).toBe('')
+  })
+
+  it('旧后端缺 factors → 保持旧行为：按钮可点', async () => {
+    current = makeStatus({ completion: { state_label: '已验证备份', denominators: { assets: 16575, resources: 22780 } } })
+    await mount()
+    expect(actionButton('开始备份')!.disabled).toBe(false)
+    expect(banner()).toBe('')
+  })
+})
+
+describe('备份完成 toast', () => {
+  it('页面打开期间目睹「进行中 → 完成」→ 右下角提示一次', async () => {
+    current = makeStatus({ active_tasks: 1 }, { missing_resources: 1 })
+    await mount()
+    expect(document.body.textContent).not.toContain('✅ 备份完成')
+    current = makeStatus()
+    refreshFns[0]()
+    await flush()
+    expect(document.body.textContent).toContain('✅ 备份完成')
+    expect(document.body.textContent).toContain('最新扫描清单中的 22780 个文件已全部在本机。')
+  })
+
+  it('打开页面时早已完成 / 队列清空但有失败文件 → 不弹 toast（只有常驻横幅或失败提示）', async () => {
+    await mount()
+    expect(document.body.textContent).not.toContain('✅ 备份完成')
+
+    app!.unmount()
+    app = null
+    el!.remove()
+    current = makeStatus({ failed_tasks: 2 }, { missing_resources: 2 })
+    await mount()
+    expect(document.body.textContent).not.toContain('✅ 备份完成')
+    expect(banner()).toBe('')
+  })
+})

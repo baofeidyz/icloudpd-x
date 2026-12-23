@@ -65,7 +65,7 @@ class ServiceContainer(AccountsMixin, ScanningMixin, SyncingMixin, PacingMixin):
         )
         self.hub = EventHub()
         self.sync_control = SyncControl()
-        # ever_started 跨重启恢复（KV）：从未显式启动过同步的部署不显示「恢复同步」
+        # ever_started 跨重启恢复（KV）：从未显式启动过同步的部署不显示「恢复备份」
         from backend.app.persistence.models import Setting
         from backend.app.service.runtime import SYNC_EVER_STARTED_KEY
 
@@ -102,7 +102,7 @@ class ServiceContainer(AccountsMixin, ScanningMixin, SyncingMixin, PacingMixin):
             layout_prefix_resolver=self._download_relative_prefix,
         )
         self.worker = DownloadWorker(self.session_factory, self.queue, self.downloader)
-        # 暂停检查注入：用户点「暂停同步」后，进行中的流式下载立即中断（chunk 级）
+        # 暂停检查注入：用户点「暂停备份」后，进行中的流式下载立即中断（chunk 级）
         pause_setter = getattr(self.downloader, "set_pause_check", None)
         if callable(pause_setter):
             pause_setter(self.sync_control.is_paused)

@@ -260,7 +260,7 @@ def test_storage_layout_get_put(client):
 
 
 def test_scope_save_auto_pauses_and_start_resumes(client):
-    """备份设置真实变更 → 同步自动暂停；显式「开始同步」自动恢复（不会死锁）。"""
+    """备份设置真实变更 → 同步自动暂停；显式「开始备份」自动恢复（不会死锁）。"""
     c, container, _adapter = client
     headers = login(c)
     # 范围真实变更 → 自动暂停
@@ -481,7 +481,7 @@ def test_out_of_scope_marking_keeps_files(client):
 
 def test_ever_started_persistence_and_label_semantics(client):
     """ever_started：从未启动同步时 status 报 sync_ever_started=false ——
-    前端据此显示「开始同步」而非「恢复同步」（即使自动暂停已置位）；
+    前端据此显示「开始备份」而非「恢复备份」（即使自动暂停已置位）；
     sync/start 成功（计划非空）才置位并跨重启持久；409 路径不置位。"""
     c, container, _adapter = client
     headers = login(c)

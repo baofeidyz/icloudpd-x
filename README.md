@@ -109,7 +109,9 @@ Open `http://127.0.0.1:7788`. **For Unraid deployment see [docs/deployment-unrai
    - Login requires the **primary Apple ID password** with two-factor authentication (2FA) enabled;
      **app-specific passwords do not work for iCloud Photos** (upstream icloudpd doesn't support
      them either, see [issue #948](https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues/948))
-3. Dashboard → Scan now → download tasks are generated automatically and syncing starts.
+3. Dashboard → **Scan now**, then **Start backup**. Scanning only builds the inventory; downloading
+   begins only when you press Start backup. Once the backup is complete the button is disabled until
+   a new scan finds files that are not on disk yet.
    Scanning also indexes **files already on disk** in the backup directory: matches (by
    filename + size) count toward the completion rates and are hash-verified automatically
    in the background — pre-existing files are not re-downloaded; ones that fail verification

@@ -135,7 +135,7 @@ class ScanningMixin:
                             })
 
                     # 注意：扫描到此为止——只产出不可变清单，绝不自动生成同步计划/入队。
-                    # 下载必须显式调用 start_sync（WebUI「开始同步」或 POST /api/v1/sync/start）。
+                    # 下载必须显式调用 start_sync（WebUI「开始备份」或 POST /api/v1/sync/start）。
                 # 范围外标记：不在最新目标集里的本地文件标记 OUT_OF_SCOPE（文件保留，绝不删除）
                 self._mark_out_of_scope(runtime)
             # 本地索引命中的文件默认后台自动哈希核验（无需手动点「重新校验」）
