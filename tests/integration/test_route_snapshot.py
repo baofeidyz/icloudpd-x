@@ -20,6 +20,7 @@ from backend.app.service import ServiceContainer
 
 ROUTE_SNAPSHOT = [
  ["GET", "/api/v1/cleanup", []],
+ ["GET", "/api/v1/cleanup/preview", []],
  ["POST", "/api/v1/cleanup", []],
  [
   "GET",

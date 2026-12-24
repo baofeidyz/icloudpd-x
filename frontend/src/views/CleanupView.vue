@@ -16,6 +16,7 @@ interface Item extends Part {
   asset_id: number
   resource_id: number
   scope: string
+  local_preview: boolean
   backed_up: boolean
   can_delete: boolean
   components: Part[]
@@ -57,7 +58,37 @@ const confirmed = computed(() => !problem.value && !submitting.value && target.v
 let revision = 0
 let timer: number | undefined
 
+const viewer = ref<HTMLDialogElement>()
+const preview = ref<{ name: string, url: string, video: boolean }>()
+const variants = ref<string[]>([])
+const previewFailed = computed(() => variants.value.length === 0)
+const mediaUrl = computed(() => preview.value?.url + '&variant=' + variants.value[0])
+
+function nextVersion() {
+  variants.value.shift()
+}
+
+function showPreview(item: Item) {
+  if (!accountId.value) return
+  const params = new URLSearchParams({
+    account_id: String(accountId.value), scan_id: String(item.scan_id),
+    asset_id: String(item.asset_id), resource_id: String(item.resource_id),
+  })
+  variants.value = item.local_preview ? ['local', 'rendition', 'original'] : ['rendition', 'original']
+  preview.value = {
+    name: item.filename, url: `${endpoint}/preview?${params}`,
+    video: ['original_video', 'edited_video', 'live_motion'].includes(item.role) || /\.(mov|mp4|m4v|webm)$/i.test(item.filename),
+  }
+  viewer.value?.showModal()
+}
+
+function closePreview() {
+  viewer.value?.close()
+  preview.value = undefined
+}
+
 function close() {
+  closePreview()
   dialog.value?.close()
   target.value = undefined
   confirmation.value = ''
@@ -186,7 +217,9 @@ function dismiss() {
         <ul class="glass list-wrap files">
           <li v-for="item in inventory.items" :key="[item.scan_id, item.asset_id, item.resource_id].join('-')">
             <div class="name">
-              <bdi>{{ item.filename }}</bdi>
+              <button class="preview-link" @click="showPreview(item)">
+                <bdi>{{ item.filename }}</bdi>
+              </button>
               <div class="meta">
                 {{ item.scope === 'shared_library' ? t('scope.sharedLibs') : t('scope.personal') }}
                 · #{{ item.scan_id }}/{{ item.asset_id }}
@@ -246,9 +279,33 @@ function dismiss() {
       </div>
     </section>
   </dialog>
+  <dialog ref="viewer" class="viewer" aria-labelledby="media-title" @cancel.prevent="closePreview">
+    <section v-if="preview">
+      <div class="summary">
+        <h2 id="media-title"><bdi>{{ preview.name }}</bdi></h2>
+        <button class="btn" @click="closePreview">{{ t('v.cleanup.close') }}</button>
+      </div>
+      <p v-if="previewFailed" role="alert" class="ops-bad">{{ t('v.cleanup.mediaError') }}</p>
+      <video v-else-if="preview.video" :key="mediaUrl" :src="mediaUrl" controls playsinline preload="metadata"
+        @error="nextVersion" />
+      <img v-else :key="mediaUrl" :src="mediaUrl" :alt="preview.name" @error="nextVersion" />
+    </section>
+  </dialog>
 </template>
 
 <style scoped>
+.files .preview-link {
+  padding: 0; background: none; border: 0; color: var(--accent); font: inherit;
+  cursor: pointer; text-align: start; overflow-wrap: anywhere;
+}
+.preview-link:hover { text-decoration: underline; }
+.viewer { width: min(62rem, 94vw); }
+.viewer .summary { margin: 0; align-items: center; }
+.viewer button { flex-shrink: 0; }
+.viewer video, .viewer img {
+  width: 100%; max-height: 70dvh; object-fit: contain; border-radius: .75rem;
+}
+.viewer video { background: black; }
 .page-sub { line-height: 1.65; }
 .notice, .filters, .pager { margin: 1rem 0; }
 .safety { display: flex; gap: .65rem; align-items: center; color: var(--text); }

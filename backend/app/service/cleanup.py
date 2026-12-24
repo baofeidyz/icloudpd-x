@@ -248,6 +248,7 @@ def inventory(container, account_id, page, page_size, order, q, min_bytes):
                     "resource_id": rid,
                     "scope": scans[run][1],
                     "backed_up": backed,
+                    "local_preview": rid in copies,
                     "can_delete": backed and supported,
                     "components": [
                         _file(r) for r in parts if r.library_id == assets[aid].library_id
@@ -257,22 +258,36 @@ def inventory(container, account_id, page, page_size, order, q, min_bytes):
         return {"total": total, "items": items}
 
 
+def _lookup(container, session, account_id, scan_id, asset_id, resource_id):
+    runtime = container.runtime_for(account_id)
+    account = session.get(Account, account_id)
+    if not runtime or not account or account.opaque_account_key != runtime.account_key:
+        raise CleanupError("STALE_SNAPSHOT")
+    scans = _snapshots(container, session, account_id)
+    row = session.execute(
+        _members(scans).where(
+            Member.scan_id == scan_id,
+            Member.asset_id == asset_id,
+            Member.resource_id == resource_id,
+        )
+    ).one_or_none()
+    if row is None:
+        raise CleanupError("STALE_SNAPSHOT")
+    return runtime, scans, row
+
+
+def preview_source(container, account_id, scan_id, asset_id, resource_id):
+    with container.session_factory() as session:
+        runtime, scans, _ = _lookup(container, session, account_id, scan_id, asset_id, resource_id)
+        resource = session.get(CloudResource, resource_id)
+        copy = _copies(session, {resource_id: resource}).get(resource_id)
+        session.expunge(resource)
+        return runtime.adapter, resource, copy, scans[scan_id][0], session.get(CloudAsset, asset_id).external_asset_id
+
+
 def _target(container, account_id, scan_id, asset_id, resource_id, *, claim_for=None):
     with container.session_factory() as session, session.begin():
-        runtime = container.runtime_for(account_id)
-        account = session.get(Account, account_id)
-        if not runtime or not account or account.opaque_account_key != runtime.account_key:
-            raise CleanupError("STALE_SNAPSHOT")
-        scans = _snapshots(container, session, account_id)
-        row = session.execute(
-            _members(scans).where(
-                Member.scan_id == scan_id,
-                Member.asset_id == asset_id,
-                Member.resource_id == resource_id,
-            )
-        ).one_or_none()
-        if row is None:
-            raise CleanupError("STALE_SNAPSHOT")
+        runtime, scans, row = _lookup(container, session, account_id, scan_id, asset_id, resource_id)
         assets, groups, copies = _components(session, [row])
         asset = assets[asset_id]
         evidence = _evidence(asset, groups[scan_id, asset_id], copies)

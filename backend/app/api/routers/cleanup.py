@@ -52,6 +52,25 @@ def register(app, ctx: ApiContext):
             **inventory(ctx.container, account_id, page, page_size, order, q, min_bytes),
         }
 
+    @router.get("/preview")
+    def preview(
+        request: Request,
+        account_id: RecordId,
+        scan_id: RecordId,
+        asset_id: RecordId,
+        resource_id: RecordId,
+        variant: Literal["local", "rendition", "original"] = "local",
+    ):
+        from backend.app.api.preview import media_response
+        from backend.app.service.cleanup import preview_source
+
+        ctx.require_admin(request)
+        try:
+            source = preview_source(ctx.container, account_id, scan_id, asset_id, resource_id)
+        except CleanupError as exc:
+            raise ApiError(404, exc.code, str(exc)) from exc
+        return media_response(request.headers.get("range"), *source, variant=variant)
+
     @router.post("")
     def move(request: Request, body: Removal):
         ctx.require_admin(request)

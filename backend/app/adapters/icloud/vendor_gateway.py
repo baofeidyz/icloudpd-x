@@ -514,3 +514,33 @@ def move_to_recently_deleted(
         _require_cleanup(result["fields"]["isDeleted"]["value"] == 1)
     except Exception:
         raise AdapterError("CLEANUP_UNCERTAIN", "cloud removal not confirmed") from None
+
+
+def preview_version(photos, route, asset_id, resource_key, video):
+    """Read a display rendition from this asset's zone, independent of backup policy.
+
+    An edited asset carries renditions of the adjustment while its master carries
+    renditions of the original. Each row is shown from its own version first, then
+    from the other one. PNG and similar masters have no medium rendition; Apple
+    serves a large one for them, which is still far better than the thumbnail.
+    """
+    master_id = resource_key.split(":", 1)[0].split("@", 1)[0]
+    asset, master = _cleanup_pair(_cleanup_library(photos, route), asset_id, master_id)
+    prefixes = ("resVidMed", "resVidSmall") if video else ("resJPEGMed", "resJPEGLarge", "resJPEGThumb")
+    segments = resource_key.split(":")
+    records = (master, asset)
+    if len(segments) >= 3 and segments[-2].startswith("edited_"):
+        records = (asset, master)
+    for record in records:
+        for prefix in prefixes:
+            fields = record["fields"]
+            data = fields.get(prefix + "Res", {}).get("value") or {}
+            size, url = data.get("size"), data.get("downloadURL")
+            if not isinstance(size, int) or size <= 0 or not isinstance(url, str) or not url.startswith("https://"):
+                continue
+            mime = "image/jpeg"
+            if video:
+                kind = fields.get(prefix + "FileType", {}).get("value")
+                mime = "video/quicktime" if kind == "com.apple.quicktime-movie" else "video/mp4"
+            return url, size, mime
+    return None

@@ -236,3 +236,90 @@ def test_recheck_after_remote_verification(setup, tmp_path, issue):
         assert code == ("BACKUP_REQUIRED" if issue == "file" else "STALE_SNAPSHOT")
         assert not writes
     assert not service.scan_in_progress()
+
+
+def test_media_preview(setup, monkeypatch, tmp_path):
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    client, service, writes = setup
+    path = URL + "/preview"
+    params = dict(account_id=1, scan_id=2, asset_id=1, resource_id=2)
+
+    def get(value, **changes):
+        return client.get(path, params=params | changes, headers={"Range": value})
+
+    result = get("bytes=1-3")
+    assert result.status_code == 206 and result.content == b"ovi"
+    assert result.headers["content-range"] == "bytes 1-3/5"
+    assert result.headers["content-type"] == "video/quicktime"
+    assert get("bytes=-2").content == b"ie"
+    assert get("bytes=5-").status_code == 416
+    assert get("bytes=0-", scan_id=1).status_code == 404
+    assert get("bytes=0-", account_id=2).status_code == 404
+    assert get("bytes=0-", resource_id=1).content == b"pic"
+    def rendition(route, asset, key, video):
+        assert (asset, key, video) == ("live", "b.mov", True)
+        def fetch(start, end):
+            assert (start, end) == (1, 2)
+            data = BytesIO(b"bc")
+            return SimpleNamespace(status_code=206, headers={"Content-Range": "bytes 1-2/3"},
+                                   raw=data, close=data.close)
+        return 3, "video/mp4", fetch
+
+    monkeypatch.setattr(service.adapter, "preview_version", rendition, raising=False)
+    preview = get("bytes=1-", variant="rendition")
+    assert preview.content == b"bc" and preview.headers["content-type"] == "video/mp4"
+    assert preview.headers["content-range"] == "bytes 1-2/3"
+    (tmp_path / "b.mov").unlink()
+    raw = BytesIO(b"vie")
+
+    def remote(key, version, start, end):
+        assert (key, version, start, end) == ("b.mov", "v1", 2, 4)
+        return SimpleNamespace(status_code=206, headers={"Content-Range": "bytes 2-4/5"},
+                               raw=raw, close=raw.close)
+
+    monkeypatch.setattr(service.adapter, "open_preview", remote, raising=False)
+    assert get("bytes=2-", variant="original").content == b"vie"
+    assert raw.closed and not writes
+    client.cookies.clear()
+    assert get("bytes=0-").status_code == 401
+
+
+def test_cloud_preview_refresh_preserves_range():
+    from unittest.mock import Mock
+
+    from backend.app.adapters.icloud.real import RealICloudAdapter
+
+    adapter = Mock()
+    adapter.build_download.return_value.download_url = "expired"
+    adapter.refresh_download_url.return_value = "fresh"
+    get = adapter._require_service.return_value.session.get
+    gone, partial = Mock(status_code=410), Mock(status_code=206)
+    get.side_effect = [gone, partial]
+    assert RealICloudAdapter.open_preview(adapter, "movie", "v1", 5, 9) is partial
+    gone.close.assert_called_once()
+    adapter.refresh_download_url.assert_called_once_with("movie", "v1")
+    assert get.call_args.args == ("fresh",)
+    assert get.call_args.kwargs["headers"]["Range"] == "bytes=5-9"
+
+
+async def test_interrupted_preview_releases_the_cloud_stream():
+    from io import BytesIO
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from backend.app.api.preview import MediaStream
+
+    source = SimpleNamespace(close=Mock())
+    stream = MediaStream(source, BytesIO(b"vie"), 3, status_code=206, media_type="video/quicktime")
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(_message):
+        pass
+
+    # Starlette cancels the response task instead of raising, so only the cleanup is observable.
+    await stream({"type": "http", "method": "GET", "headers": []}, receive, send)
+    source.close.assert_called_once()

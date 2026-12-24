@@ -1296,6 +1296,42 @@ class RealICloudAdapter:
             resource=resource, download_url=url, range_resume_supported=False
         )
 
+    def preview_version(self, route, asset_id, resource_key, video):
+        self.ensure_authenticated()
+        service = self._require_service("download")
+        version = vendor_gateway.preview_version(service.photos, route, asset_id, resource_key, video)
+        if not version:
+            return None
+        url, size, mime = version
+
+        def fetch(start, end):
+            headers = {"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
+            return service.session.get(url, headers=headers, stream=True, timeout=30)
+
+        return size, mime, fetch
+
+    def open_preview(self, key: str, version: str, start: int, end: int):
+        instruction = self.build_download(key, version)
+        session = self._require_service("download").session
+        headers = {"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
+
+        def fetch(url):
+            return session.get(url, headers=headers, stream=True, timeout=30)
+
+        try:
+            response = fetch(instruction.download_url)
+        except Exception as exc:
+            if str(getattr(exc, "code", "")) != "410":
+                raise
+        else:
+            if response.status_code != 410:
+                return response
+            response.close()
+        fresh = self.refresh_download_url(key, version)
+        if not fresh:
+            raise AdapterError("URL_EXPIRED", "Preview URL expired")
+        return fetch(fresh)
+
     def stream_download(self, instruction: Any, write_chunk: Callable[[bytes], None]) -> DownloadOutcome:
         """流式下载：经 vendor download_asset 走已认证会话；v0.1 不续传（ADR-0003）。"""
         ensure_vendor_on_path()

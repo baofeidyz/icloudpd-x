@@ -126,6 +126,7 @@ Open `http://127.0.0.1:7788`. **For Unraid deployment see [docs/deployment-unrai
 
 Select an account and sort files by size in the cleanup tab. The list comes from the latest complete scan and may differ from the current iCloud library.
 
+- Click a filename to view an image or play and seek through a video. Preview uses a verified local copy when available. If the local file is missing or fails to play, the viewer requests an iCloud preview of that file, edited or original as listed (medium, or large or small when no medium exists), then tries the original cloud resource if needed. This uses network data. Files are served without transcoding, so HEIC and HEVC support depends on your browser and device.
 - **Each action affects one entire photo or video.** Selecting the MOV component of a Live Photo also affects its paired image. Changes to a shared library may affect other members.
 - Review the affected files in the dialog. Type the exact phrase shown in your interface language, then confirm.
 - The server rechecks the local backups and streams the associated files from iCloud to compare their contents. Large files can take time and consume download bandwidth. A matching filename and size alone are insufficient. If a backup is incomplete or cannot be verified, cleanup is blocked. To proceed independently, use your Apple device.

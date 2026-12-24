@@ -15,7 +15,7 @@ const item = {
 const response = { phrase: '我已完成确认删除', total: 1, items: [item] }
 let app: App
 const el = document.createElement('div')
-const row = () => el.querySelector<HTMLButtonElement>('.files button')!
+const row = () => el.querySelector<HTMLButtonElement>('.files button.btn')!
 const dialog = () => el.querySelector('dialog')!
 const confirm = () => el.querySelector<HTMLButtonElement>('dialog .danger')
 const input = () => el.querySelector<HTMLInputElement>('dialog input')!
@@ -54,6 +54,39 @@ afterEach(() => {
 })
 
 describe('cleanup', () => {
+  it('previews even a locked video and releases it on close', async () => {
+    const movie = { ...item, filename: 'a.MOV', backed_up: false, can_delete: false }
+    vi.mocked(api.get).mockResolvedValue({ ...response, items: [movie] })
+    await mount()
+    el.querySelector<HTMLButtonElement>('.preview-link')!.click()
+    await flush()
+    const video = el.querySelector('video')!
+    expect(video.controls).toBe(true)
+    expect(video.src).toContain('variant=rendition')
+    video.dispatchEvent(new Event('error'))
+    await flush()
+    expect(el.querySelector('video')!.src).toContain('variant=original')
+    expect(video.src).toContain('/cleanup/preview?account_id=7&scan_id=11&asset_id=12&resource_id=13')
+    el.querySelector<HTMLButtonElement>('.viewer button')!.click()
+    await flush()
+    expect(el.querySelector('video')).toBeNull()
+    expect(api.postOnce).not.toHaveBeenCalled()
+  })
+
+  it('closes the preview when the selected account changes', async () => {
+    accounts.value.push({ ...account, account_id: 8 })
+    selectedAccountId.value = 7
+    await mount()
+    el.querySelector<HTMLButtonElement>('.preview-link')!.click()
+    await flush()
+    expect(el.querySelector<HTMLDialogElement>('dialog.viewer')!.open).toBe(true)
+    selectedAccountId.value = 8
+    await flush()
+    const viewer = el.querySelector<HTMLDialogElement>('dialog.viewer')!
+    expect(viewer.open).toBe(false)
+    expect(viewer.querySelector('video, img')).toBeNull()
+  })
+
   it('requires an explicit account in a multi-account installation and ignores stale responses', async () => {
     accounts.value.push({ ...account, account_id: 8 })
     let resolve!: (value: unknown) => void

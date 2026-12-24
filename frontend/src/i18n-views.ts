@@ -4,6 +4,8 @@ export type Locale = 'zh-Hans' | 'zh-Hant' | 'en' | 'ja' | 'ko'
 
 export const viewDicts: Record<Locale, Record<string, string>> = {
   'zh-Hans': {
+    'v.cleanup.close': '关闭',
+    'v.cleanup.mediaError': '预览失败，请检查本地备份、iCloud 连接或浏览器是否支持该格式。',
     'v.cleanup.intro': '按文件大小查看最近一次完整扫描的结果。删除会将整张照片或整个视频移到 iCloud「最近删除」，保留本地备份。',
     'v.cleanup.select': '请先在顶部选择一个账号。',
     'v.cleanup.guard': '只有全部关联文件均已备份并通过校验，才能在这里删除。未完成备份的项目只能在 Apple 设备上手动删除。',
@@ -315,6 +317,8 @@ export const viewDicts: Record<Locale, Record<string, string>> = {
     'v.tg.testFailed': '测试消息发送失败（chat：{chats}）。请检查上方连接状态。',
   },
   'zh-Hant': {
+    'v.cleanup.close': '關閉',
+    'v.cleanup.mediaError': '預覽失敗，請檢查本機備份、iCloud 連線或瀏覽器是否支援此格式。',
     'v.cleanup.intro': '依檔案大小查看最近一次完整掃描結果。刪除會將整張照片或整部影片移到 iCloud「最近刪除」，保留本機備份。',
     'v.cleanup.select': '請先在上方選擇一個帳號。',
     'v.cleanup.guard': '只有所有關聯檔案都已備份並通過驗證，才能在這裡刪除。尚未完成備份的項目只能在 Apple 裝置上手動刪除。',
@@ -626,6 +630,8 @@ export const viewDicts: Record<Locale, Record<string, string>> = {
     'v.tg.testFailed': '測試訊息傳送失敗（chat：{chats}）。請檢查上方連線狀態。',
   },
   en: {
+    'v.cleanup.close': 'Close',
+    'v.cleanup.mediaError': 'Preview failed. Check the local backup, iCloud connection and browser format support.',
     'v.cleanup.intro': 'Browse files by size from the latest complete scan. Deleting moves the entire photo or video to Recently Deleted in iCloud. Local backups stay intact.',
     'v.cleanup.select': 'Select one account at the top to continue.',
     'v.cleanup.guard': 'Every related file must be backed up and verified. You can only delete items with incomplete backups manually on an Apple device.',
@@ -939,6 +945,8 @@ export const viewDicts: Record<Locale, Record<string, string>> = {
     'v.tg.testFailed': 'Test message failed for chat(s): {chats}. Check the connection status above.',
   },
   ja: {
+    'v.cleanup.close': '閉じる',
+    'v.cleanup.mediaError': 'プレビューできません。バックアップ、iCloud 接続、ブラウザの対応形式を確認してください。',
     'v.cleanup.intro': '直近の完全なスキャン結果をサイズ順に表示します。削除すると写真やビデオ全体が iCloud の「最近削除した項目」に移り、ローカルのバックアップは残ります。',
     'v.cleanup.select': '上部でアカウントを 1 つ選んでください。',
     'v.cleanup.guard': '関連ファイルすべてのバックアップと検証が必要です。バックアップが未完了の項目は Apple デバイスでのみ手動で削除できます。',
@@ -1253,6 +1261,8 @@ export const viewDicts: Record<Locale, Record<string, string>> = {
     'v.tg.testFailed': 'テストメッセージの送信に失敗しました（chat: {chats}）。上の接続状態を確認してください。',
   },
   ko: {
+    'v.cleanup.close': '닫기',
+    'v.cleanup.mediaError': '미리보기 실패. 백업, iCloud 연결 및 브라우저의 지원 형식을 확인하세요.',
     'v.cleanup.intro': '최근 완료된 스캔의 파일을 크기순으로 표시합니다. 삭제하면 사진이나 비디오 전체가 iCloud의 ‘최근 삭제된 항목’으로 이동합니다. 로컬 백업은 유지됩니다.',
     'v.cleanup.select': '상단에서 계정 하나를 선택하세요.',
     'v.cleanup.guard': '관련 파일을 모두 백업하고 검증해야 합니다. 백업이 완료되지 않은 항목은 Apple 기기에서만 직접 삭제할 수 있습니다.',

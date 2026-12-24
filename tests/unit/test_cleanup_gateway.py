@@ -87,6 +87,7 @@ def cloud(tmp_path):
         before_write=MagicMock(),
     )
     return SimpleNamespace(
+        adapter=adapter,
         run=lambda: adapter.move_to_recently_deleted(**args),
         args=args,
         writes=writes,
@@ -190,3 +191,60 @@ def test_ambiguous_cloud_reply_never_retries(cloud):
         cloud.run()
     assert exc.value.code == "CLEANUP_UNCERTAIN"
     assert len(cloud.writes) == 1
+
+
+@pytest.mark.parametrize("video,prefix,mime", [
+    (True, "resVidMed", "video/mp4"),
+    (True, "resVidSmall", "video/mp4"),
+    (False, "resJPEGMed", "image/jpeg"),
+    (False, "resJPEGLarge", "image/jpeg"),
+    (False, "resJPEGThumb", "image/jpeg"),
+])
+def test_preview_rendition(cloud, video, prefix, mime):
+    cloud.master["fields"].update(media(prefix))
+    if prefix.endswith("Med"):
+        cloud.asset["fields"].update(media("resVidSmall" if video else "resJPEGThumb"))
+    size, kind, fetch = cloud.adapter.preview_version("library", "a", "m:original_image:original", video)
+    assert (size, kind) == (3, mime)
+    fetch(1, 2)
+    assert cloud.session.get.call_args.args == ("https://media.invalid/" + prefix,)
+    assert cloud.session.get.call_args.kwargs["headers"]["Range"] == "bytes=1-2"
+    assert not cloud.writes
+
+
+@pytest.mark.parametrize("key,video,prefix,record", [
+    ("m:original_image:original", False, "resJPEGMed", "master"),
+    ("m@a:edited_image:adjusted", False, "resJPEGMed", "asset"),
+    ("m:original_video:original", True, "resVidMed", "master"),
+    ("m@a:edited_video:adjusted", True, "resVidMed", "asset"),
+    ("m:live_motion:live_motion_original", True, "resVidMed", "master"),
+])
+def test_preview_rendition_shows_the_version_in_the_row(cloud, key, video, prefix, record):
+    # An edited asset and its master each carry a rendition: the adjustment and the original.
+    for name in ("master", "asset"):
+        getattr(cloud, name)["fields"].update(media(prefix))
+        getattr(cloud, name)["fields"][prefix + "Res"]["value"]["downloadURL"] = "https://media.invalid/" + name
+    assert rendition_url(cloud, key, video) == "https://media.invalid/" + record
+    assert not cloud.writes
+
+
+def rendition_url(cloud, key, video=False):
+    cloud.adapter.preview_version("library", "a", key, video)[2](0, 0)
+    return cloud.session.get.call_args.args[0]
+
+
+def test_preview_rendition_keeps_an_edited_thumbnail_before_the_original(cloud):
+    cloud.master["fields"].update(media("resJPEGMed"))
+    cloud.asset["fields"].update(media("resJPEGThumb"))
+    key = "m@a:edited_image:adjusted"
+    assert rendition_url(cloud, key) == "https://media.invalid/resJPEGThumb"
+    cloud.asset["fields"].pop("resJPEGThumbRes")
+    assert rendition_url(cloud, key) == "https://media.invalid/resJPEGMed"
+    assert not cloud.writes
+
+
+def test_preview_rendition_skips_unusable_fields(cloud):
+    cloud.master["fields"].update(media("resJPEGMed"))
+    cloud.master["fields"]["resJPEGMedRes"]["value"]["size"] = 0
+    cloud.asset["fields"].update(media("resJPEGLarge"))
+    assert rendition_url(cloud, "m:original_image:original") == "https://media.invalid/resJPEGLarge"
