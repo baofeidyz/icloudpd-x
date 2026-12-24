@@ -29,6 +29,12 @@ afterEach(() => {
 })
 
 describe('api CSRF 重试', () => {
+  it('清理接口 CSRF 失败也不会自动重放删除请求', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(403, { error: { code: 'CSRF' } }))
+    await expect(api.postOnce('/api/v1/cleanup', {})).rejects.toMatchObject({ code: 'CSRF' })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
   it('403 CSRF → 重取 token → 原请求以新 token 重放成功', async () => {
     fetchMock
       .mockResolvedValueOnce(

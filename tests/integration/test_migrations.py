@@ -24,7 +24,7 @@ def test_alembic_upgrade_head_fresh_db(tmp_path, monkeypatch):
     engine = sa.create_engine(f"sqlite+pysqlite:///{db}")
     tables = set(sa.inspect(engine).get_table_names())
     engine.dispose()
-    for expected in ("scan_run", "cloud_asset", "cloud_resource", "sync_task", "local_file"):
+    for expected in ("scan_run", "cloud_asset", "cloud_resource", "sync_task", "local_file", "cleanup_claim"):
         assert expected in tables
 
 

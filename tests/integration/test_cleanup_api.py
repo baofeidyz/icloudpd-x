@@ -1,0 +1,238 @@
+"""Cloud cleanup: only temporary files, an isolated DB and simulated remote writes."""
+
+import hashlib
+from datetime import UTC, datetime
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from backend.app.adapters.base import AdapterError
+from backend.app.api.app import create_app
+from backend.app.persistence.models import (
+    CloudAsset,
+    CloudResource,
+    Library,
+    LocalFile,
+    ScanAsset,
+    ScanAssetResource,
+    ScanRun,
+    SyncTask,
+)
+from backend.app.service import ServiceContainer
+
+URL = "/api/v1/cleanup"
+PARAMS = {"account_id": 1, "locale": "zh-Hans"}
+BODY = dict(PARAMS, asset_id=1, resource_id=1, scan_id=2, confirmation="我已完成确认删除")
+
+
+@pytest.fixture()
+def setup(tmp_path, monkeypatch):
+    service = ServiceContainer(
+        db_url=f"sqlite+pysqlite:///{tmp_path / 'db'}", storage_root_path=str(tmp_path)
+    )
+    service.bootstrap_account()
+    writes = []
+
+    def move(route, external_id, resources, *, account_key, before_write):
+        before_write()
+        writes.append((route, external_id, resources, account_key))
+
+    monkeypatch.setattr(service.adapter, "move_to_recently_deleted", move, raising=False)
+    with service.session_factory() as db, db.begin():
+        library = db.scalar(select(Library))
+        asset = CloudAsset(
+            library_id=library.id,
+            external_asset_id="live",
+            expected_roles_json='["original_image", "live_motion"]',
+        )
+        db.add(asset)
+        db.flush()
+        for run_id in (1, 2, 3):
+            db.add(
+                ScanRun(
+                    id=run_id,
+                    library_id=library.id,
+                    policy_version="p",
+                    state="SCANNING" if run_id == 3 else "COMPLETE",
+                    coverage_state="COMPLETE_OBSERVED" if run_id < 3 else None,
+                )
+            )
+            db.flush()
+            db.add(ScanAsset(scan_id=run_id, asset_id=asset.id))
+        for rid, (name, role, data) in enumerate(
+            [
+                ("a.heic", "original_image", b"pic"),
+                ("b.mov", "live_motion", b"movie"),
+            ],
+            1,
+        ):
+            db.add(
+                CloudResource(
+                    id=rid,
+                    library_id=library.id,
+                    external_resource_key=name,
+                    version_key="v1",
+                    role=role,
+                    expected_size=len(data),
+                    original_filename=name,
+                )
+            )
+            db.flush()
+            for run_id in (1, 2, 3):
+                db.add(ScanAssetResource(scan_id=run_id, asset_id=asset.id, resource_id=rid))
+            (tmp_path / name).write_bytes(data)
+            db.add(
+                LocalFile(
+                    resource_id=rid,
+                    storage_root_id=1,
+                    relative_path=name,
+                    size_bytes=len(data),
+                    sha256=hashlib.sha256(data).hexdigest(),
+                    verify_level="TRANSFER_VERIFIED",
+                    verified_at=datetime.now(UTC),
+                )
+            )
+    app = create_app(service, config_dir=str(tmp_path / "config"))
+    with TestClient(app) as client:
+        assert client.get(URL, params=PARAMS).status_code == 401
+        assert client.post(URL, json=BODY).status_code == 401
+        response = client.post("/api/v1/auth/setup", json={"password": "correct horse"})
+        assert client.post(URL, json=BODY).status_code == 403
+        client.headers["X-CSRF-Token"] = response.json()["csrf_token"]
+        yield client, service, writes
+
+
+def test_inventory_and_confirmation(setup):
+    client, service, writes = setup
+    result = client.get(URL, params=dict(PARAMS, page_size=1)).json()
+    assert result["total"] == 2
+    assert result["phrase"] == BODY["confirmation"]
+    (item,) = result["items"]
+    assert item["filename"] == "b.mov" and item["scan_id"] == 2 and item["can_delete"]
+    assert len(item["components"]) == 2
+    assert client.get(URL, params=dict(PARAMS, order="asc")).json()["items"][0]["size_bytes"] == 3
+    assert client.get(URL, params=dict(PARAMS, min_bytes=4)).json()["total"] == 1
+    assert client.get(URL, params=dict(PARAMS, q=".HEIC")).json()["total"] == 1
+    assert client.get(URL, params=dict(PARAMS, q="%")).json()["total"] == 0
+    assert client.get(URL, params=dict(PARAMS, account_id=77)).status_code == 404
+    for change in [
+        {"confirmation": ""},
+        {"confirmation": BODY["confirmation"] + " "},
+        {"scan_id": 1},
+        {"scan_id": 3},
+        {"account_id": 88},
+        {"resource_id": 77},
+        {"asset_id": 77},
+        {"locale": "xx"},
+        {"force": True},
+        {"asset_id": True},
+    ]:
+        assert 400 <= client.post(URL, json={**BODY, **change}).status_code < 500
+    phrases = set()
+    for locale in ("zh-Hant", "ja", "ko", "en"):
+        phrase = client.get(URL, params=dict(PARAMS, locale=locale)).json()["phrase"]
+        phrases.add(phrase)
+        assert client.post(URL, json=dict(BODY, locale=locale)).status_code == 400
+    assert len(phrases) == 4 and not writes
+    other = service.add_account("other")
+    assert client.get(URL, params=dict(PARAMS, account_id=other)).json()["total"] == 0
+    assert client.post(URL, json=dict(BODY, account_id=other)).status_code == 409
+    assert not writes
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_soft_delete_once_and_keep_backup(setup, tmp_path, shared):
+    client, service, writes = setup
+    if shared:
+        with service.session_factory() as db, db.begin():
+            library = db.get(Library, 1)
+            library.scope = "shared_library"
+            library.external_library_id = "shared-lib:zone"
+        service.set_scope_config(1, {"personal_mode": "none", "shared_libraries": ["zone"]})
+    phrase = client.get(URL, params=dict(PARAMS, locale="en")).json()["phrase"]
+    response = client.post(URL, json=dict(BODY, locale="en", confirmation=phrase))
+    assert response.json() == {"status": "moved"}
+    assert client.get(URL, params=PARAMS).json()["total"] == 0
+    assert client.post(URL, json=dict(BODY, resource_id=2)).status_code == 409
+    assert (tmp_path / "a.heic").read_bytes() == b"pic"
+    assert (tmp_path / "b.mov").read_bytes() == b"movie"
+    assert writes == [
+        (
+            "shared-lib:zone" if shared else "library",
+            "live",
+            {
+                "a.heic": (3, hashlib.sha256(b"pic").hexdigest()),
+                "b.mov": (5, hashlib.sha256(b"movie").hexdigest()),
+            },
+            "local",
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "issue", ["missing", "size", "weak", "corrupt", "task", "roles", "optional"]
+)
+def test_incomplete_sibling_blocks_entire_asset(setup, issue):
+    client, service, writes = setup
+    with service.session_factory() as db, db.begin():
+        local = db.get(LocalFile, 2)
+        if issue == "missing":
+            local.state = "MISSING"
+        elif issue == "size":
+            local.size_bytes = 1
+        elif issue == "weak":
+            local.verify_level = "SIZE_MATCH"
+        elif issue == "corrupt":
+            local.verify_level = "CORRUPT"
+        elif issue == "task":
+            db.add(SyncTask(resource_id=2, state="FAILED"))
+        elif issue == "roles":
+            db.delete(db.get(ScanAssetResource, (2, 1, 2)))
+        elif issue == "optional":
+            db.get(ScanAssetResource, (2, 1, 2)).required = False
+            db.delete(local)
+    (item,) = client.get(URL, params=dict(PARAMS, q=".heic")).json()["items"]
+    assert not item["backed_up"] and not item["can_delete"]
+    assert client.post(URL, json=BODY).json()["error"]["code"] == "BACKUP_REQUIRED"
+    assert not writes
+
+
+def test_local_disk_recheck(setup, tmp_path):
+    client, service, writes = setup
+    file = tmp_path / "b.mov"
+    file.write_bytes(b"other")
+    assert client.post(URL, json=BODY).status_code == 409
+    file.unlink()
+    assert client.post(URL, json=BODY).status_code == 409
+    (tmp_path / "target").write_bytes(b"movie")
+    file.symlink_to(tmp_path / "target")
+    assert client.post(URL, json=BODY).status_code == 409
+    assert not writes
+
+
+@pytest.mark.parametrize("issue", ["file", "scan", "timeout"])
+def test_recheck_after_remote_verification(setup, tmp_path, issue):
+    client, service, writes = setup
+
+    def move(*args, before_write, **kwargs):
+        if issue == "file":
+            (tmp_path / "b.mov").unlink()
+        elif issue == "scan":
+            with service.session_factory() as db, db.begin():
+                scan = db.get(ScanRun, 3)
+                scan.state, scan.coverage_state = "COMPLETE", "COMPLETE_OBSERVED"
+        before_write()
+        writes.append(args)
+        raise AdapterError("CLEANUP_UNCERTAIN", "timeout")
+
+    service.adapter.move_to_recently_deleted = move
+    code = client.post(URL, json=BODY).json()["error"]["code"]
+    if issue == "timeout":
+        assert code == "CLEANUP_UNCERTAIN"
+        assert client.post(URL, json=BODY).status_code == 409
+        assert len(writes) == 1
+    else:
+        assert code == ("BACKUP_REQUIRED" if issue == "file" else "STALE_SNAPSHOT")
+        assert not writes
+    assert not service.scan_in_progress()

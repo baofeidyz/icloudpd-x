@@ -1340,3 +1340,29 @@ class RealICloudAdapter:
             content_type=content_type,
             complete_transfer=True,
         )
+
+    def move_to_recently_deleted(
+        self,
+        library_id: str,
+        asset_id: str,
+        resources: dict[str, tuple[int, str]],
+        *,
+        account_key: str,
+        before_write: Callable[[], None],
+    ) -> None:
+        self.ensure_authenticated()
+        service = self._service
+
+        def check_session() -> None:
+            self.ensure_authenticated()
+            if self._service is not service:
+                raise AdapterError("CLEANUP_REJECTED", "cloud session changed")
+
+        def revalidate() -> None:
+            check_session()
+            before_write()
+            check_session()
+
+        vendor_gateway.move_to_recently_deleted(
+            service, library_id, asset_id, resources, account_key=account_key, before_write=revalidate
+        )

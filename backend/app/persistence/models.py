@@ -289,3 +289,14 @@ class Setting(Base):
     updated_at: Mapped[datetime] = mapped_column(
         UTCDateTime(), server_default=func.now(), onupdate=func.now()
     )
+
+
+class CleanupClaim(Base):
+    """One cloud removal attempt per snapshot/asset, including lost responses."""
+
+    __tablename__ = "cleanup_claim"
+    scan_id: Mapped[int] = mapped_column(
+        ForeignKey("scan_run.id", ondelete="CASCADE"), primary_key=True
+    )
+    asset_id: Mapped[int] = mapped_column(ForeignKey("cloud_asset.id"), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), server_default=func.now())

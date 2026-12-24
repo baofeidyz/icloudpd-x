@@ -171,6 +171,10 @@ body {
   color: var(--text-dim); text-decoration: none;
   transition: transform 0.18s ease, background 0.2s, color 0.2s;
 }
+@media (max-width: 500px) {
+  .dock { max-width: calc(100vw - 12px); gap: 0; padding: 4px; }
+  .dock a { min-width: 0; border-radius: 12px; }
+}
 .dock a:hover {
   transform: translateY(-6px) scale(1.08);
   background: var(--glass-press); color: var(--text);

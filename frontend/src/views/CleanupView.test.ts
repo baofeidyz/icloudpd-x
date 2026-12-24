@@ -1,0 +1,161 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createApp, nextTick, type App } from 'vue'
+import { accounts, selectedAccountId } from '../accountStore'
+import { api, ApiError } from '../api'
+import { locale } from '../i18n'
+import CleanupView from './CleanupView.vue'
+
+const account = { account_id: 7, display_name: 'a@example.com', auth_state: 'AUTHENTICATED' }
+const part = { filename: 'IMG_01.HEIC', size_bytes: 1000, role: 'original_image' }
+const item = {
+  ...part, scan_id: 11, asset_id: 12, resource_id: 13, scope: 'shared_library',
+  backed_up: true, can_delete: true,
+  components: [part, { filename: 'IMG_01.MOV', size_bytes: 12000, role: 'live_motion' }],
+}
+const response = { phrase: '我已完成确认删除', total: 1, items: [item] }
+let app: App
+const el = document.createElement('div')
+const row = () => el.querySelector<HTMLButtonElement>('.files button')!
+const dialog = () => el.querySelector('dialog')!
+const confirm = () => el.querySelector<HTMLButtonElement>('dialog .danger')
+const input = () => el.querySelector<HTMLInputElement>('dialog input')!
+async function type(value: string) {
+  input().value = value
+  input().dispatchEvent(new Event('input'))
+  await nextTick()
+}
+async function flush() {
+  await nextTick()
+  await Promise.resolve()
+  await nextTick()
+}
+async function mount() {
+  document.body.appendChild(el)
+  app = createApp(CleanupView)
+  app.mount(el)
+  await flush()
+}
+beforeEach(() => {
+  // jsdom does not implement the native dialog top layer.
+  Object.defineProperties(HTMLDialogElement.prototype, {
+    showModal: { configurable: true, value(this: HTMLDialogElement) { this.open = true } },
+    close: { configurable: true, value(this: HTMLDialogElement) { this.open = false } },
+  })
+  locale.value = 'zh-Hans'
+  accounts.value = [account]
+  selectedAccountId.value = null
+  vi.spyOn(api, 'get').mockResolvedValue(response)
+  vi.spyOn(api, 'postOnce').mockResolvedValue({ status: 'moved' })
+})
+afterEach(() => {
+  app.unmount()
+  el.remove()
+  vi.restoreAllMocks()
+})
+
+describe('cleanup', () => {
+  it('requires an explicit account in a multi-account installation and ignores stale responses', async () => {
+    accounts.value.push({ ...account, account_id: 8 })
+    let resolve!: (value: unknown) => void
+    vi.mocked(api.get).mockReturnValueOnce(new Promise(r => { resolve = r }))
+    await mount()
+    expect(api.get).not.toHaveBeenCalled()
+    selectedAccountId.value = 7
+    await flush()
+    selectedAccountId.value = 8
+    await flush()
+    resolve({ ...response, items: [] })
+    await flush()
+    expect(row()).toBeTruthy()
+    expect(api.get).toHaveBeenLastCalledWith(expect.stringContaining('account_id=8'))
+  })
+
+  it('requests size sorting, thresholds and pagination from the server', async () => {
+    vi.mocked(api.get).mockResolvedValue({ ...response, total: 51 })
+    await mount()
+    expect(api.get).toHaveBeenCalledWith(expect.stringContaining('order=desc'))
+    el.querySelector<HTMLButtonElement>('.pager button:last-child')!.click()
+    await flush()
+    expect(api.get).toHaveBeenLastCalledWith(expect.stringContaining('page=2'))
+    el.querySelector<HTMLButtonElement>('.filters button')!.click()
+    await flush()
+    expect(api.get).toHaveBeenLastCalledWith(expect.stringMatching(/page=1.*order=asc/))
+    const select = el.querySelector('select')!
+    select.selectedIndex = 5
+    select.dispatchEvent(new Event('change'))
+    await flush()
+    expect(api.get).toHaveBeenLastCalledWith(expect.stringContaining('min_bytes=5368709120'))
+  })
+
+  it.each([{ backed_up: false }, { can_delete: false }, { components: [] }])('blocks unsafe rows %o', async overrides => {
+    vi.mocked(api.get).mockResolvedValue({ ...response, items: [{ ...item, ...overrides }] })
+    await mount()
+    expect(el.textContent).toContain('Apple 设备上手动删除')
+    expect(row().disabled).toBe(true)
+    row().click()
+    expect(dialog().open).toBe(false)
+    expect(api.postOnce).not.toHaveBeenCalled()
+  })
+
+  it('shows all parts and shared scope, prevents paste and requires exact manual entry before one POST', async () => {
+    await mount()
+    row().click()
+    await nextTick()
+    expect(dialog().open).toBe(true)
+    expect(dialog().textContent).toContain('IMG_01.MOV')
+    expect(dialog().textContent).toContain('共享图库的所有成员')
+    expect(input().dispatchEvent(new Event('paste', { cancelable: true }))).toBe(false)
+    await type(response.phrase + ' ')
+    expect(confirm()?.disabled).toBe(true)
+    await type(response.phrase)
+    expect(confirm()?.disabled).toBe(false)
+    const button = confirm()!
+    button.click()
+    button.click()
+    await flush()
+    expect(api.postOnce).toHaveBeenCalledTimes(1)
+    expect(api.postOnce).toHaveBeenCalledWith('/api/v1/cleanup', {
+      account_id: 7, scan_id: 11, asset_id: 12, resource_id: 13, locale: 'zh-Hans', confirmation: response.phrase,
+    })
+    expect(dialog().open).toBe(false)
+    expect(el.textContent).toContain('已移到')
+    expect(api.get).toHaveBeenCalledTimes(2)
+  })
+
+  it('clears old confirmations on cancellation and locale changes', async () => {
+    await mount()
+    row().click()
+    await nextTick()
+    await type(response.phrase)
+    dialog().dispatchEvent(new Event('cancel', { cancelable: true }))
+    await nextTick()
+    row().click()
+    await nextTick()
+    expect(input().value).toBe('')
+    vi.mocked(api.get).mockResolvedValue({ ...response, phrase: 'I confirm deletion' })
+    locale.value = 'en'
+    await flush()
+    expect(dialog().open).toBe(false)
+    row().click()
+    await nextTick()
+    expect(dialog().textContent).toContain('I confirm deletion')
+    await type(response.phrase)
+    expect(confirm()?.disabled).toBe(true)
+    await type('I confirm deletion')
+    expect(confirm()?.disabled).toBe(false)
+    expect(api.postOnce).not.toHaveBeenCalled()
+  })
+
+  it('reports a failed backup recheck inside the modal and disallows resubmission', async () => {
+    vi.mocked(api.postOnce).mockRejectedValue(new ApiError(409, 'BACKUP_REQUIRED', ''))
+    await mount()
+    row().click()
+    await nextTick()
+    await type(response.phrase)
+    confirm()!.click()
+    await flush()
+    expect(dialog().querySelector('[role=alert]')?.textContent).toContain('Apple 设备上手动删除')
+    expect(confirm()).toBeNull()
+    expect(api.postOnce).toHaveBeenCalledTimes(1)
+  })
+})

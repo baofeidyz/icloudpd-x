@@ -30,6 +30,7 @@ const links = computed(() => {
     { path: '/icloud-auth', key: 'nav.auth', icon: 'key' },
     { path: '/scans', key: 'nav.scans', icon: 'scan' },
     { path: '/verify', key: 'nav.verify', icon: 'verify' },
+    { path: '/cleanup', key: 'nav.cleanup', icon: 'trash' },
     { path: '/security', key: 'nav.security', icon: 'lock' },
   ]
   if (tsSupported.value) {

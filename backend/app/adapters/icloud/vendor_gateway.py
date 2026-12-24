@@ -19,10 +19,12 @@ vendor 升级结构漂移后会**静默产出空数据**（零资源纳管 → �
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import logging
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -359,3 +361,156 @@ def lookup_master_versions(
             logger.debug("download url refresh lookup failed in one zone", exc_info=True)
             continue
     return out
+
+
+def _require_cleanup(condition: bool) -> None:
+    if not condition:
+        raise AdapterError("CLEANUP_REJECTED", "cloud backup evidence unavailable or stale")
+
+
+def _cleanup_library(photos: Any, route: str) -> Any:
+    """解析单个 zone，不允许全库搜索或将共享库请求落到主库。"""
+    private = photos.private_libraries
+    if route in ("library", "primary-library"):
+        # Match _get_primary_album but reject an ambiguous ordering.
+        library = next(iter(private.values()))
+        _require_cleanup(library is photos and library.zone_id["zoneName"].startswith("PrimarySync"))
+    else:
+        prefix, _, name = route.partition(":")
+        _require_cleanup(prefix == "shared-lib" and bool(name))
+        shared = photos.shared_libraries
+        _require_cleanup(name in shared or name.startswith("SharedSync-"))
+        candidates = [libs[name] for libs in (shared, private) if name in libs]
+        _require_cleanup(len(candidates) == 1)
+        library = candidates[0]
+        _require_cleanup(library.zone_id["zoneName"] == name and not name.startswith("PrimarySync"))
+    return library
+
+
+def _cleanup_records(library: Any, operation: str, data: dict[str, Any]) -> list[dict]:
+    endpoint = library.service_endpoint
+    _require_cleanup(endpoint.startswith("https://"))
+    response = library.session.post(
+        f"{endpoint}/records/{operation}?{urlencode(library.params)}",
+        data=json.dumps({**data, "zoneID": library.zone_id}),
+        headers={"Content-Type": "application/json"},
+        timeout=60,
+        allow_redirects=False,
+    )
+    _require_cleanup(response.status_code == 200)
+    body = response.json()
+    _require_cleanup(not (body.get("hasError") or body.get("serverErrorCode") or body.get("error")))
+    records = body["records"]
+    for record in records:
+        _require_cleanup(not (record.get("serverErrorCode") or record.get("deleted") or record.get("error")))
+        if "zoneID" in record:
+            _require_cleanup(record["zoneID"]["zoneName"] == library.zone_id["zoneName"])
+    return records
+
+
+def _cleanup_pair(library: Any, asset_id: str, master_id: str) -> tuple[dict, dict]:
+    requested = [
+        {"recordName": asset_id, "recordType": "CPLAsset"},
+        {"recordName": master_id, "recordType": "CPLMaster"},
+    ]
+    records = _cleanup_records(library, "lookup", {"records": requested})
+    _require_cleanup(len(records) == 2)
+    by_type = {r["recordType"]: r for r in records}
+    for target in requested:
+        record = by_type[target["recordType"]]
+        _require_cleanup(record["recordName"] == target["recordName"])
+        tag = record["recordChangeTag"]
+        _require_cleanup(isinstance(tag, str) and bool(tag))
+    fields = by_type["CPLAsset"]["fields"]
+    _require_cleanup(fields["masterRef"]["value"]["recordName"] == master_id)
+    for flag in ("isDeleted", "isExpunged"):
+        _require_cleanup(flag not in fields or fields[flag]["value"] == 0)
+    return by_type["CPLAsset"], by_type["CPLMaster"]
+
+
+def _verify_cleanup_bytes(
+    library: Any, asset: dict, master: dict, resources: dict[str, tuple[int, str]]
+) -> None:
+    """不信任推断的 size 版本键或未知算法的 fileChecksum。逐个比对当前云端字节。"""
+    ensure_vendor_on_path()
+    from pyicloud_ipd.services.photos import AssetItemType
+
+    photo = new_photo_asset(master, asset)
+    _require_cleanup(photo.item_type in (AssetItemType.IMAGE, AssetItemType.MOVIE))
+    versions = backup_versions(
+        photo,
+        is_video=photo.item_type == AssetItemType.MOVIE,
+        config_sizes=frozenset(spec.role_key for spec in VERSION_SPECS),
+    )
+    remote = {f"{photo.id}:{v.role.value}:{v.size_key}": v for v in versions}
+    roles = {v.role for v in versions}
+    _require_cleanup(bool(roles & {ResourceRole.ORIGINAL_IMAGE, ResourceRole.ORIGINAL_VIDEO}))
+    # 即使扫描偏好关闭 Live Photo 或备选原片，也不能遗漏；字段残缺同样拒绝。
+    for record in (master, asset):
+        fields = record["fields"]
+        if has_companion_video(fields):
+            _require_cleanup(ResourceRole.LIVE_MOTION in roles)
+        if any(key.startswith("resOriginalAlt") for key in fields):
+            _require_cleanup(any(v.size_key == "alternative" for v in versions))
+        if photo.item_type == AssetItemType.IMAGE and "resJPEGFullRes" in fields:
+            _require_cleanup(any(v.size_key == "adjusted" for v in versions))
+    # Only medium and thumbnail previews may be absent from the configured backup.
+    required = {k for k, v in remote.items() if v.size_key not in ("medium", "thumb")}
+    _require_cleanup(required <= resources.keys() <= remote.keys())
+    for key, (size, digest) in resources.items():
+        version = remote[key]
+        _require_cleanup(size > 0 and version.size == size and version.url.startswith("https://"))
+        sha = hashlib.sha256()
+        count = 0
+        with library.session.get(version.url, stream=True, timeout=60) as response:
+            _require_cleanup(response.status_code == 200)
+            for chunk in response.iter_content(chunk_size=1 << 20):
+                count += len(chunk)
+                _require_cleanup(count <= size)
+                sha.update(chunk)
+        _require_cleanup(count == size and sha.hexdigest() == digest)
+
+
+def move_to_recently_deleted(
+    service: Any,
+    route: str,
+    asset_id: str,
+    resources: dict[str, tuple[int, str]],
+    *,
+    account_key: str,
+    before_write: Callable[[], None],
+) -> None:
+    """同 upstream delete_photo：只更新指定 CPLAsset.isDeleted，绝不重试或永久删除。"""
+    try:
+        key = hashlib.sha256(f"{service.apple_id.lower()}:{service.domain}".encode()).hexdigest()[:16]
+        _require_cleanup(key == account_key and bool(asset_id))
+        library = _cleanup_library(service.photos, route)
+        _require_cleanup(library.session is service.session)
+        (master_id,) = {k.rsplit(":", 2)[0] for k in resources}
+        _require_cleanup(bool(master_id))
+        asset, master = _cleanup_pair(library, asset_id, master_id)
+        _verify_cleanup_bytes(library, asset, master, resources)
+        # 大文件比对可持续数分钟。重新核对两个版本，再以原始资产 tag 条件写入。
+        fresh = _cleanup_pair(library, asset_id, master_id)
+        for old, new in zip((asset, master), fresh, strict=True):
+            _require_cleanup(old["recordChangeTag"] == new["recordChangeTag"])
+    except Exception:
+        raise AdapterError("CLEANUP_REJECTED", "cloud backup verification failed") from None
+
+    record = {
+        "recordName": asset_id,
+        "recordType": "CPLAsset",
+        "recordChangeTag": asset["recordChangeTag"],
+        "fields": {"isDeleted": {"value": 1}},
+    }
+    before_write()
+    try:
+        (result,) = _cleanup_records(library, "modify", {
+            "atomic": True,
+            "desiredKeys": ["isDeleted"],
+            "operations": [{"operationType": "update", "record": record}],
+        })
+        _require_cleanup(result["recordName"] == asset_id and result["recordType"] == "CPLAsset")
+        _require_cleanup(result["fields"]["isDeleted"]["value"] == 1)
+    except Exception:
+        raise AdapterError("CLEANUP_UNCERTAIN", "cloud removal not confirmed") from None

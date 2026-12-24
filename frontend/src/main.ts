@@ -9,6 +9,7 @@ import { refreshAccounts } from './accountStore'
 import DashboardView from './views/DashboardView.vue'
 import ScansView from './views/ScansView.vue'
 import CloudAuthView from './views/CloudAuthView.vue'
+import CleanupView from './views/CleanupView.vue'
 import VerifyView from './views/VerifyView.vue'
 import TailscaleView from './views/TailscaleView.vue'
 import TelegramView from './views/TelegramView.vue'
@@ -26,6 +27,7 @@ const router = createRouter({
     { path: '/scans', component: ScansView, meta: { titleKey: 'nav.scans' } },
     { path: '/icloud-auth', component: CloudAuthView, meta: { titleKey: 'nav.auth' } },
     { path: '/verify', component: VerifyView, meta: { titleKey: 'nav.verify' } },
+    { path: '/cleanup', component: CleanupView, meta: { titleKey: 'nav.cleanup' } },
     { path: '/tailscale', component: TailscaleView, meta: { titleKey: 'nav.tailscale' } },
     { path: '/telegram', component: TelegramView, meta: { titleKey: 'nav.telegram' } },
     { path: '/webhooks', component: WebhookView, meta: { titleKey: 'nav.webhooks' } },

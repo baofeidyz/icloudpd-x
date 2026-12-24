@@ -45,7 +45,7 @@ trustworthy scans, resumable tasks, honest verification.
 - Read-only migration from existing icloudpd directories (dry-run first; never moves or deletes)
 - Telegram Bot remote control (full whitelisted command set + client menu button) with WebUI-based setup and automatic chat_id discovery; status/event pushes share the same event source as the WebUI SSE
 - Webhooks: send GET/POST to your own services at stages such as backup completion (with `{{template variables}}`), with a built-in MT Photos gallery-scan preset; secrets are stored encrypted and can be tested by hand
-- One-way backup by default — never deletes anything in the cloud or on local disk
+- One-way backups never delete files automatically. Manual cleanup moves backed-up iCloud items to Recently Deleted and preserves local copies.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for architecture, [docs/upstream-audit.md](docs/upstream-audit.md)
 for the upstream audit, and [docs/adr.md](docs/adr.md) for key decisions.
@@ -121,6 +121,15 @@ Open `http://127.0.0.1:7788`. **For Unraid deployment see [docs/deployment-unrai
 4. When all tasks finish, a confirmation scan is triggered automatically. Only after two
    consecutive identical scans and all verifications passing does the system show
    **"Verified backup (scope / point-in-time / verification level)"** — the only "done" wording this system ever uses
+
+### File cleanup
+
+Select an account and sort files by size in the cleanup tab. The list comes from the latest complete scan and may differ from the current iCloud library.
+
+- **Each action affects one entire photo or video.** Selecting the MOV component of a Live Photo also affects its paired image. Changes to a shared library may affect other members.
+- Review the affected files in the dialog. Type the exact phrase shown in your interface language, then confirm.
+- The server rechecks the local backups and streams the associated files from iCloud to compare their contents. Large files can take time and consume download bandwidth. A matching filename and size alone are insufficient. If a backup is incomplete or cannot be verified, cleanup is blocked. To proceed independently, use your Apple device.
+- Successful cleanup moves the item to Recently Deleted and keeps your local backup. If the outcome is unclear, check your Apple device and rescan before taking further action.
 
 ### Migrating an Existing icloudpd Directory
 
@@ -305,7 +314,7 @@ verified against a real iCloud account**:
    lifetime, pagination sort direction (upstream source contradicts itself) — all pending
    real-account testing; v0.1 names files deterministically by resource key
 
-Non-goals: photo browsing, AI classification, two-way sync, cloud-side deletion,
+Non-goals: photo browsing, AI classification, two-way sync, automatic or permanent cloud deletion,
 cross-account dedup, high-concurrency downloads.
 
 ### Auto-Recovery and Auto Re-Login After Restart

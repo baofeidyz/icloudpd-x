@@ -26,6 +26,7 @@ from backend.app.api.routers import (
 )
 from backend.app.api.routers import (
     auth_admin,
+    cleanup,
     health,
     icloud_auth,
     mfa_admin,
@@ -212,6 +213,7 @@ def create_app(
     fs_router.register(app, ctx)
     icloud_auth.register(app, ctx)
     sync_router.register(app, ctx)
+    cleanup.register(app, ctx)
     migration_router.register(app, ctx)
     settings_router.register(app, ctx)
     tailscale_router.register(app, ctx)
