@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,7 +19,6 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.domain.enums import LocalFileState, VerifyLevel
 from backend.app.domain.path_policy import validate_relative_path
-from backend.app.downloads.verifier import trusted_sha256_checksum
 from backend.app.jobs.queue import TaskQueue
 from backend.app.persistence.models import LocalFile, StorageRoot
 
@@ -115,15 +115,25 @@ class ScrubService:
                     report.repair_task_ids.extend(task_ids)
         return report
 
-    def _check_file(self, session: Session, lf: LocalFile) -> str:
+    def _check_file(self, session: Session, lf: LocalFile, *, full: bool = False) -> str:
         """返回 ok / fast（快速筛查命中）/ corrupt / missing / promoted。"""
         root = session.get(StorageRoot, lf.storage_root_id)
         if root is None:
-            return "missing"
+            return "offline"
+        if not Path(root.root_path).is_dir():
+            return "offline"
         try:
             path = validate_relative_path(Path(root.root_path), lf.relative_path)
+            if (
+                path != Path(root.root_path).resolve() / lf.relative_path
+                or Path(lf.relative_path).is_absolute()
+            ):
+                return "read_error"
             stat = path.stat()
-        except (OSError, ValueError):
+            if not path.is_file():
+                return "read_error"
+            self.last_size = stat.st_size
+        except FileNotFoundError:
             lf.state = LocalFileState.MISSING.value
             session.commit()
             return "missing"
@@ -134,34 +144,35 @@ class ScrubService:
 
         # 快速筛查：mtime/size 未变 → 跳过（优化，不作结论）
         # 门槛 sha256 非空由上方分支保证：无基线行永不允许被 mtime 快筛放行
-        if lf.mtime_ns is not None and stat.st_mtime_ns == lf.mtime_ns and (
+        if not full and lf.verify_level != VerifyLevel.CORRUPT.value and lf.mtime_ns is not None and stat.st_mtime_ns == lf.mtime_ns and (
             lf.size_bytes is None or stat.st_size == lf.size_bytes
         ):
             return "fast"
 
         actual = _sha256_of_file(path)
+        if _changed(path, stat):
+            return "changed"
 
         if lf.sha256 is not None and actual != lf.sha256:
             # 字节校验失败 → CORRUPT：隔离异常原件（不删除），标记修复
-            self._quarantine(session, lf, path)
-            return "corrupt"
+            return self._quarantine(session, lf, path)
 
         lf.mtime_ns = stat.st_mtime_ns
         lf.verified_at = datetime.now(UTC)
+        if lf.verify_level != VerifyLevel.TRANSFER_VERIFIED.value:
+            # A level that no longer exists (older databases): what was just proven is this one.
+            lf.verify_level = VerifyLevel.TRANSFER_VERIFIED.value
         session.commit()
         return "ok"
 
     def _establish_baseline(self, session: Session, lf: LocalFile, path: Path, stat) -> str:
         """无基线行（本地索引 SIZE_MATCH 等）首次哈希定基线。返回 ok / promoted / corrupt。
 
-        - 云端可信 checksum（checksum_verified_semantics=True）存在 → 硬校验：
-          一致 → REMOTE_HASH_VERIFIED；不一致 → CORRUPT + 隔离（T10）。
-        - 无可信 checksum → 首次哈希即基线：TRANSFER_VERIFIED（spec §9）。
-          名+大小的启发式匹配由此升级为字节级核验，但绝不冒充 REMOTE_HASH_VERIFIED。
+        - 首次哈希即基线：TRANSFER_VERIFIED。此后再校验就是与这份摘要比较。
+          iCloud 的校验值不是所交付字节的哈希，不参与比对。
         - 磁盘大小与云端期望不符（索引后被改动）→ 内容不可信，CORRUPT + 隔离。
         - 已有基线的行走上方原路径，行为不变。
         """
-        from backend.app.domain.dtos import CloudChecksum
         from backend.app.persistence.models import CloudResource
 
         resource = session.get(CloudResource, lf.resource_id)
@@ -175,43 +186,41 @@ class ScrubService:
             return "ok"
 
         digest = _sha256_of_file(path)
-        # 只有「语义已验证且算法为 SHA-256」的云端校验值才可与本地摘要比较（同 verify_transfer）：
-        # 算法不符时硬比会把全部已有文件误判为 CORRUPT 并隔离重下
-        cloud = trusted_sha256_checksum(CloudChecksum(
-            algorithm=resource.checksum_algorithm or "",
-            value=resource.checksum_value or "",
-            verified_semantics=bool(resource.checksum_verified_semantics),
-        ))
-        if cloud is not None and digest != cloud:
-            self._quarantine(session, lf, path)
-            return "corrupt"
+        if _changed(path, stat):
+            return "changed"
         if resource.expected_size is not None and stat.st_size != resource.expected_size:
             # 名+大小匹配是索引时刻的快照；哈希时刻大小已变 → 内容不可信
-            self._quarantine(session, lf, path)
-            return "corrupt"
+            return self._quarantine(session, lf, path)
 
         lf.sha256 = digest
-        lf.verify_level = (
-            VerifyLevel.REMOTE_HASH_VERIFIED.value
-            if cloud is not None
-            else VerifyLevel.TRANSFER_VERIFIED.value
-        )
+        lf.verify_level = VerifyLevel.TRANSFER_VERIFIED.value
         lf.mtime_ns = stat.st_mtime_ns
         lf.verified_at = datetime.now(UTC)
         session.commit()
         return "promoted"
 
-    def _quarantine(self, session: Session, lf: LocalFile, path: Path) -> None:
+    def _quarantine(self, session: Session, lf: LocalFile, path: Path) -> str:
         root = session.get(StorageRoot, lf.storage_root_id)
-        quarantine_name = f".corrupt-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S')}-{path.name}"
+        quarantine_name = f".corrupt-{uuid.uuid4().hex}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S')}-{path.name}"
         quarantine_path = Path(root.root_path) / quarantine_name
         try:
             path.rename(quarantine_path)  # 原子隔离，保留异常原件
         except OSError:
             logger.exception("failed to quarantine %s", path)
-            return
+            lf.verify_level = VerifyLevel.CORRUPT.value
+            session.commit()
+            return "quarantine_failed"
         lf.state = LocalFileState.QUARANTINED.value
         lf.relative_path = quarantine_name
         lf.verify_level = VerifyLevel.CORRUPT.value
         session.commit()
         logger.warning("quarantined corrupt file %s -> %s", path.name, quarantine_name)
+        return "corrupt"
+
+
+def _changed(path, before):
+    after = path.stat()
+    return any(
+        getattr(after, field) != getattr(before, field)
+        for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+    )

@@ -190,7 +190,6 @@ def _parse_master_versions(master: dict[str, Any], config_sizes: frozenset[str] 
             checksum = CloudChecksum(
                 algorithm="fileChecksum(hex-of-base64)",
                 value=cpl_checksum_to_hex(value["fileChecksum"]),
-                verified_semantics=False,  # 语义未验证（审计 §4）—— 永远不冒充
             )
         if role_key == "original":
             role = ResourceRole.ORIGINAL_IMAGE
@@ -255,6 +254,7 @@ class RealICloudAdapter:
         from backend.app.secrets.store import SecretStore
 
         self._secrets = SecretStore(self.config_dir)
+        self.cursor_store = SecretStore(Path(self.config_dir) / "scan-cursors")
         self._password_legacy_file = self.config_dir / "apple-id-password"
         self._service: Any = None
         self._state = AuthState.NOT_CONFIGURED.value
@@ -938,6 +938,25 @@ class RealICloudAdapter:
         )
         return options
 
+    def zone_checkpoint(self, route):
+        self.ensure_authenticated()
+        return vendor_gateway.zone_checkpoint(self._photos_service(), route)
+
+    def zone_changes(self, route, zone, token):
+        photos, removed, end, pages = vendor_gateway.changed_photos(
+            self._photos_service(), route, zone, token
+        )
+        sizes = self._config_sizes()
+        assets = [self._convert_photo_asset(photo, sizes) for photo in photos]
+        for asset in assets:
+            roles = {r.role.value for r in asset.resources}
+            if (
+                not roles.intersection({"original_image", "original_video"})
+                or not set(asset.expected_resource_roles) <= roles
+            ):
+                raise vendor_gateway.RebuildRequired
+        return assets, removed, end, pages
+
     def fetch_page(self, library_id: str, cursor: str | None, page_size: int) -> ScanPageDTO:
         """offset 语义：cursor 即 offset 字符串（ADR-0001）。
 
@@ -992,13 +1011,16 @@ class RealICloudAdapter:
             assets.append(asset)
 
         terminal = len(assets) < page_size
+        # 云端计数按路由独立缓存：路由切换后不得读到其他路由的总数；
+        # terminal 时清当前路由条目，下次扫描重新获取（保留 COUNT_CHANGED 探测）。
+        # 计数必须在清空相册之前读取：一页就枚举完的小图库此前拿不到云端计数。
+        expected_total = self._expected_total_cache.get(self._route)
+        if expected_total is None:
+            expected_total = self._expected_count(self._album)
         if terminal:
             self._reset_pagination(keep_expected=False)
-        # 云端计数按路由独立缓存：路由切换后不得读到其他路由的总数；
-        # terminal 时清当前路由条目，下次扫描重新获取（保留 COUNT_CHANGED 探测）
-        if self._route not in self._expected_total_cache:
-            self._expected_total_cache[self._route] = self._expected_count(self._album)
-        expected_total = self._expected_total_cache[self._route]
+        else:
+            self._expected_total_cache[self._route] = expected_total
         return ScanPageDTO(
             page_no=offset // page_size,
             assets=tuple(assets),
@@ -1059,13 +1081,14 @@ class RealICloudAdapter:
         raise PaginationProtocolError("PAGINATION_INCOMPLETE", f"unknown route: {route}")
 
     def _get_primary_album(self) -> Any:
-        libraries = self._map_upstream("private libraries", lambda: self._photos_service().private_libraries)
-        if not libraries:
-            raise PaginationProtocolError("PAGINATION_INCOMPLETE", "no private library found")
+        # 按分区名选个人库，不取列表第一项：zones/list 的顺序不稳定，开了共享图库的
+        # 账号上 SharedSync 分区可能排在前面，取第一项会把共享图库当成个人库来枚举。
+        album = self._map_upstream(
+            "primary album", lambda: vendor_gateway.primary_library(self._photos_service()).all
+        )
         # vendor 的 PhotoLibrary.all 是 @property（返回 PhotoAlbum），不是方法 ——
         # 误加调用括号会抛 TypeError('PhotoAlbum' object is not callable)，
         # 扫描永远 FAILED（真实部署 .dev 日志中的 4 次崩溃即此根因）
-        album = self._map_upstream("primary album", lambda: next(iter(libraries.values())).all)
         self._album = album
         return album
 
@@ -1128,6 +1151,8 @@ class RealICloudAdapter:
             asset_date = None
         from backend.app.domain.storage_layout import asset_metadata_with_date
 
+        asset_fields = asset_record.get("fields") or {}
+
         # ---- 版本与下载 URL ----
         # versions 收口在 vendor_gateway.backup_versions：@property dict 契约断言
         # （误当方法调用曾致零资源纳管 → 假"已验证备份"，2026-12 修复）+ size→role
@@ -1176,18 +1201,38 @@ class RealICloudAdapter:
                     checksum = CloudChecksum(
                         algorithm="fileChecksum(hex-of-base64)",
                         value=cpl_checksum_to_hex(version.checksum_b64),
-                        verified_semantics=False,  # 语义未验证（审计 §4）—— 永远不冒充
                     )
                 except AdapterError:
                     checksum = None
-            resource_key = f"{photo_asset.id}:{role.value}:{version.size_key}"
+            resource_key = vendor_gateway.resource_identity(photo_asset.id, asset_id, version)
+            version_key = str(version.size) if version.size is not None else "unknown-size"
+            if version.size_key == "adjusted":
+                from backend.app.domain.identity import inferred_version_key
+
+                prefix = "resVidFull" if is_video else "resJPEGFull"
+                uti = (asset_fields.get(prefix + "FileType") or {}).get("value")
+                ext = {
+                    "public.heic": "HEIC",
+                    "public.jpeg": "JPG",
+                    "com.apple.quicktime-movie": "MOV",
+                    "public.mpeg-4": "MP4",
+                }.get(uti)
+                if ext and version_filename:
+                    version_filename = str(Path(version_filename).with_suffix("." + ext))
+                version_key = inferred_version_key(
+                    size=version.size,
+                    role=role.value,
+                    filename=version_filename,
+                    checksum=checksum.value if checksum else asset_record.get("recordChangeTag"),
+                ).value
+
             # 登记下载 URL（即用即取；build_download 由此取用，过期前自动刷新）
             with self._url_registry_lock:
-                self._url_registry[resource_key] = (version.url, time.time())
+                self._url_registry[self._cache_key(resource_key,version_key)] = (version.url, time.time())
             resources.append(
                 ResourceDTO(
                     external_resource_key=resource_key,
-                    version_key=str(version.size) if version.size is not None else "unknown-size",
+                    version_key=version_key,
                     version_inferred=True,
                     role=role,
                     original_filename=version_filename,
@@ -1211,9 +1256,18 @@ class RealICloudAdapter:
             media_type=media_type,
             resources=tuple(resources),
             expected_resource_roles=expected_roles,
+            confirmed_unedited=(
+                (asset_fields.get("adjustmentRenderType") or {}).get("value") == 0
+                and ("resVidFullRes" if is_video else "resJPEGFullRes") not in asset_fields
+                and bool(resources)
+            ),
         )
 
     # ---------- 下载 ----------
+
+    @staticmethod
+    def _cache_key(key, version):
+        return f"{key}/{version}" if key.endswith(":adjusted") else key
 
     def refresh_download_url(self, resource_key: str, version_key: str) -> str | None:
         """410 URL 过期时按 master recordName 单查 CPLMaster，取最新下载 URL。
@@ -1228,6 +1282,22 @@ class RealICloudAdapter:
         """
         master_name = resource_key.split(":", 1)[0]
         photos = self._photos_service()
+        if resource_key.endswith(":adjusted"):
+            if "@" not in master_name:
+                return None
+            mid, aid = master_name.split("@", 1)
+            for library in [*photos.private_libraries.values(), *photos.shared_libraries.values()]:
+                try:
+                    asset, master = vendor_gateway._cleanup_pair(library, aid, mid)
+                except (AdapterError, KeyError, ValueError):
+                    continue
+                current = self._convert_photo_asset(
+                    vendor_gateway.new_photo_asset(master, asset), self._config_sizes_all()
+                )
+                for r in current.resources:
+                    if r.external_resource_key == resource_key and r.version_key == version_key:
+                        return r.metadata["download_url"]
+            return None
         versions = vendor_gateway.lookup_master_versions(photos, master_name, config_sizes=self._config_sizes_all())
         target_url: str | None = None
         if versions:
@@ -1255,7 +1325,7 @@ class RealICloudAdapter:
         # 避免每任务都「410 → 刷新 → 重试」白打一轮
         url_max_age_s = int(os.environ.get("DOWNLOAD_URL_MAX_AGE_S", "300"))
         with self._url_registry_lock:
-            entry = self._url_registry.get(resource_key)
+            entry = self._url_registry.get(self._cache_key(resource_key,version_key))
         stale = entry is not None and (time.time() - entry[1]) > url_max_age_s
         if stale:
             refresh = getattr(self, "refresh_download_url", None)
@@ -1263,7 +1333,7 @@ class RealICloudAdapter:
                 try:
                     if refresh(resource_key, version_key) is not None:
                         with self._url_registry_lock:
-                            entry = self._url_registry.get(resource_key)
+                            entry = self._url_registry.get(self._cache_key(resource_key,version_key))
                 except Exception:  # noqa: BLE001 —— 预刷新失败走原有过期重试路径
                     logger.warning("pre-download url refresh failed for %s", resource_key, exc_info=True)
         url: str | None = None

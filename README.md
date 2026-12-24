@@ -11,7 +11,7 @@ managed experience.
 - **Everything from the WebUI or a Telegram Bot** — login, 2FA, scope, scheduling, verification; no terminal required
 - **Built-in Tailscale** — one-click login from your browser with an automatic HTTPS certificate; no public ports, no reverse proxy to configure
 - **Multi-language UI** — English, 简体中文, 繁體中文, 日本語, 한국어
-- **A real inventory of your photo library** — live backup progress, five-level file verification and honest completion verdicts, never a blind "done"
+- **A real inventory of your photo library** — live backup progress, four-level file verification and honest completion verdicts, never a blind "done"
 
 Core principle: **prevent download processes from exiting early while reporting success** —
 trustworthy scans, resumable tasks, honest verification.
@@ -40,7 +40,7 @@ trustworthy scans, resumable tasks, honest verification.
 - Full cloud scan with a persistent, immutable inventory (offset pagination + cloud count cross-check)
 - Cloud-vs-local diff by asset identity and version (never trusts database state; verifies the disk)
 - Independent download tasks: lease claiming, exponential backoff retries, 429 rate-limit pause, container-restart recovery
-- Five-level verification model (UNVERIFIED → REMOTE_HASH_VERIFIED) + periodic scrub
+- Four-level verification model (UNVERIFIED → TRANSFER_VERIFIED: the bytes equal what was downloaded and hashed) + periodic scrub
 - WebUI shows real progress and **conditional** backup verdicts (never an unconditional "everything is forever complete")
 - Read-only migration from existing icloudpd directories (dry-run first; never moves or deletes)
 - Telegram Bot remote control (full whitelisted command set + client menu button) with WebUI-based setup and automatic chat_id discovery; status/event pushes share the same event source as the WebUI SSE
@@ -121,6 +121,29 @@ Open `http://127.0.0.1:7788`. **For Unraid deployment see [docs/deployment-unrai
 4. When all tasks finish, a confirmation scan is triggered automatically. Only after two
    consecutive identical scans and all verifications passing does the system show
    **"Verified backup (scope / point-in-time / verification level)"** — the only "done" wording this system ever uses
+
+### Incremental scans, edits and local verification
+
+Stop the service and back up the configuration, SQLite database and media before upgrading. Run a full scan to establish a baseline for each supported library. Then select incremental scanning manually. Repeat the full scan if the baseline expires. Empty deltas skip the local directory walk. A delta alone cannot establish backup completeness or authorize cleanup.
+
+Auto mode defaults to full scans. Compare manual deltas against full scans before enabling automatic deltas. Set the service environment variable `ICLOUDPD_AUTO_DELTA` to a comma-separated list of `account_id:library` pairs from `library_checkpoints` in `GET /api/v1/status` and restart. Auto mode rebuilds after seven days or a scope change. Remove the variable and restart to disable automatic deltas.
+
+Before enabling it, compare the delta result with an independent full enumeration using a read-only tool:
+
+```sh
+.venv/bin/python scripts/shadow_compare.py --config-from <config dir> --route library --rounds 2
+.venv/bin/python scripts/shadow_compare.py --config-from <config dir> --route shared-lib:<library name> --rounds 2
+```
+
+It copies the existing session into a temporary directory (never the stored password), uses a temporary database, downloads no media and starts no backup. The report holds counts and irreversible record tags only. Enable automatic deltas for a library only when the verdict is `consistent`; `differences` means a change was not reflected by the delta and the library should stay off.
+
+The scan page shows why a library last fell back to a full scan (expired change token, unreadable record shape, too many changes) and how many times. An empty delta, or one that only changed favourites or similar attributes, produces no new manifest and does not withdraw an existing confirmation.
+
+Performance reference (synthetic libraries, offline): a full scan takes about 7 seconds for 10,000 assets and 65 seconds for 100,000. An empty delta costs one change request with no enumeration, no disk walk and no file hash at any size. A delta with changes keeps a manifest copy of about 1 MB per 10,000 assets (11 MB per 100,000) in under a second, reclaimed after the history retention period (365 days by default).
+
+Tick “Edited JPEG (adjusted)” under backup photo versions on the iCloud account page and edited photos and videos are downloaded with the backup. Every edition is stored as its own file (an `-adjusted` suffix): the original is never overwritten and neither is any existing file. The box is ticked by default; scan again after saving. Unticking it rebuilds the change baseline on the next scan and keeps files already downloaded. “Alternative format (alternative, `-edited` suffix)” is a separate option that also keeps every copy. Edits reverted between scans may be unavailable.
+
+Full verification rereads file contents. Fast checks can skip previously hashed files with unchanged size and modification time and may miss same-size corruption. CSV and JSON reports contain relative paths. Keep exports private.
 
 ### File cleanup
 
@@ -301,8 +324,10 @@ verified against a real iCloud account**:
 1. **The real auth/2FA flow** (SRP protocol, push notification trigger) — programmatically
    confirmed from source, real-world behavior awaits user validation; **SMS codes / 2SA
    device selection WebUI orchestration is still pending** (currently push codes only)
-2. **Cloud checksum semantics** (`fileChecksum` hash object/algorithm) — upstream never
-   compares it with content; `REMOTE_HASH_VERIFIED` is unreachable by default
+2. **Content equality with iCloud** — Apple's `fileChecksum` is not a hash of the delivered
+   bytes (checked against local files in 2026-12), so verification proves a file still equals
+   what was downloaded and hashed, never that it equals the cloud. Only cleanup compares
+   cloud bytes, right before a deletion
 3. **Range-based resume** — implemented upstream, not enabled in v0.1 (ADR-0003); failures re-download whole files
 4. **Library scope** — shared albums (subscription-type) unsupported upstream; shared
    library (iOS 16 multi-zone) / hidden / recently-deleted have implementation entry points

@@ -33,6 +33,7 @@ def register(app, ctx: ApiContext):
         return {
             "account_id": runtime.account_id,
             "sizes": container._photo_sizes_ui(runtime.account_id),
+            "edited_policy": container.edited_policy(runtime.account_id),
         }
 
     @router.put("/api/v1/photo-size")
@@ -51,6 +52,16 @@ def register(app, ctx: ApiContext):
         from backend.app.persistence.models import Setting
 
         with container.session_factory() as session, session.begin():
+            # The page only has the "adjusted" checkbox; the stored row then follows it.
+            # A caller may still name a policy explicitly (the API accepts all three).
+            policy = body.get("edited_policy")
+            if policy is None:
+                policy = "keep" if "adjusted" in normalized else "original"
+            if policy not in ("original", "keep", "update"):
+                raise ApiError(400, "VALIDATION", "invalid edited policy")
+            if "adjusted" not in normalized:
+                policy = "original"
+            session.merge(Setting(key=f"edited_policy:{runtime.account_id}", value=policy))
             key = photo_size_setting_key(runtime.account_id)
             row = session.get(Setting, key)
             payload = json.dumps(normalized)
@@ -58,7 +69,7 @@ def register(app, ctx: ApiContext):
                 session.add(Setting(key=key, value=payload))
             else:
                 row.value = payload
-        return {"account_id": runtime.account_id, "sizes": normalized}
+        return {"account_id": runtime.account_id, "sizes": normalized, "edited_policy":policy}
 
     @router.get("/api/v1/scope/options")
     def scope_options(request: Request, account_id: int | None = None) -> dict:

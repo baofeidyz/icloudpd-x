@@ -24,6 +24,7 @@ vi.mock('../components/ScanDetailsPanel.vue', () => ({
   default: { name: 'ScanDetailsPanel', render: () => null },
 }))
 import DashboardView from './DashboardView.vue'
+import { api } from '../api'
 
 type AnyStatus = Record<string, any>
 
@@ -238,5 +239,63 @@ describe('备份完成 toast', () => {
     await mount()
     expect(document.body.textContent).not.toContain('✅ 备份完成')
     expect(banner()).toBe('')
+  })
+})
+
+describe('开始备份前的预览', () => {
+  const idle = { id: 7, state: 'COMPLETE', error_code: null, error_detail: null }
+  const plan = {
+    download: 3, replace: 1, archive: 0, runs: { '1:primary-library': 7 },
+    conflict: 2, bytes: 5 * 2 ** 20, unknown_size: 1, history_bytes: 2 * 2 ** 10, free_bytes: 100 * 2 ** 20,
+  }
+
+  it('替换或冲突会动到已有文件：先讲清数量、空间和冲突，取消就不提交', async () => {
+    current = makeStatus({}, { missing_resources: 12 })
+    getMock.mockImplementation(async (url: string) =>
+      url === '/api/v1/status' ? current : url.startsWith('/api/v1/sync/preview') ? plan : idle,
+    )
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    try {
+      await mount()
+      actionButton('开始备份')!.click()
+      await flush()
+      expect(confirm).toHaveBeenCalledTimes(1)
+      const text = confirm.mock.calls[0][0]
+      expect(text).toContain('待下载编辑版 3 个，其中更新 1 个')
+      expect(text).toContain('预计下载 5.0 MiB；历史副本已占用 2.0 KiB；可用空间 100.0 MiB。')
+      expect(text).toContain('其中 1 个文件云端未给出大小，未计入。')
+      expect(text).toContain('2 个编辑副本停在替换中途')
+      expect(api.post).not.toHaveBeenCalled()
+
+      confirm.mockReturnValue(true)
+      actionButton('开始备份')!.click()
+      await flush()
+      // 原样带回预览：后端据此拒绝过期的计划（估算数字由后端自行忽略）。
+      expect(vi.mocked(api.post)).toHaveBeenCalledWith('/api/v1/sync/start', {
+        account_id: undefined, preview: plan,
+      })
+    } finally {
+      confirm.mockRestore()
+    }
+  })
+
+  it('只是新下载、没有冲突时不打断用户', async () => {
+    current = makeStatus({}, { missing_resources: 12 })
+    const plain = { download: 4, replace: 0, archive: 0, runs: {}, conflict: 0, bytes: 2 ** 20, unknown_size: 0, history_bytes: 0, free_bytes: 2 ** 30 }
+    getMock.mockImplementation(async (url: string) =>
+      url === '/api/v1/status' ? current : url.startsWith('/api/v1/sync/preview') ? plain : idle,
+    )
+    const confirm = vi.spyOn(window, 'confirm')
+    try {
+      await mount()
+      actionButton('开始备份')!.click()
+      await flush()
+      expect(confirm).not.toHaveBeenCalled()
+      expect(vi.mocked(api.post)).toHaveBeenCalledWith('/api/v1/sync/start', {
+        account_id: undefined, preview: plain,
+      })
+    } finally {
+      confirm.mockRestore()
+    }
   })
 })

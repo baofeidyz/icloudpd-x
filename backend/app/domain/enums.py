@@ -48,12 +48,17 @@ class MediaType(StrEnum):
 
 
 class VerifyLevel(StrEnum):
-    """文件校验等级（spec §9）。"""
+    """文件校验等级（spec §9）。
+
+    The highest level says "the bytes equal what was downloaded and hashed".
+    There is deliberately no level above it: iCloud's fileChecksum is not a hash
+    of the delivered bytes (checked against 474 real files in 2026-12), so nothing
+    can claim that a local file equals the cloud's content.
+    """
 
     UNVERIFIED = "UNVERIFIED"
     SIZE_MATCH = "SIZE_MATCH"
     TRANSFER_VERIFIED = "TRANSFER_VERIFIED"
-    REMOTE_HASH_VERIFIED = "REMOTE_HASH_VERIFIED"
     CORRUPT = "CORRUPT"
 
     @classmethod
@@ -63,7 +68,6 @@ class VerifyLevel(StrEnum):
             cls.UNVERIFIED: 0,
             cls.SIZE_MATCH: 1,
             cls.TRANSFER_VERIFIED: 2,
-            cls.REMOTE_HASH_VERIFIED: 3,
         }
         return order.get(level, -1)
 
@@ -105,7 +109,7 @@ class DiffResultType(StrEnum):
 class MatchLevel(StrEnum):
     """迁移候选匹配等级（spec §10），从强到弱。"""
 
-    CONTENT_VERIFIED = "CONTENT_VERIFIED"  # 可信云端 checksum 一致或同版本字节比较
+    CONTENT_VERIFIED = "CONTENT_VERIFIED"  # 遗留：仅旧数据库中的候选；iCloud 校验值无法比对内容
     HEURISTIC = "HEURISTIC"  # 文件名+大小(+时间+角色) 辅助匹配
     AMBIGUOUS = "AMBIGUOUS"  # 多个候选或同名同大小无法区分
     UNVERIFIED = "UNVERIFIED"  # 仅文件名等弱证据，不足以证明

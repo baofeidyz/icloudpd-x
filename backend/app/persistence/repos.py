@@ -103,9 +103,6 @@ def upsert_cloud_resource(
             expected_size=resource.expected_size,
             checksum_algorithm=resource.checksum.algorithm if resource.checksum else None,
             checksum_value=resource.checksum.value if resource.checksum else None,
-            checksum_verified_semantics=(
-                resource.checksum.verified_semantics if resource.checksum else False
-            ),
             metadata_json=json.dumps(resource.metadata) if resource.metadata else None,
         )
         session.add(record)
@@ -118,7 +115,6 @@ def upsert_cloud_resource(
         if resource.checksum:
             record.checksum_algorithm = resource.checksum.algorithm
             record.checksum_value = resource.checksum.value
-            record.checksum_verified_semantics = resource.checksum.verified_semantics
     session.flush()
     return record
 

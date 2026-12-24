@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from backend.app.adapters.base import AuthRequiredError
+from backend.app.adapters.base import AuthRequiredError, PaginationProtocolError
 from backend.app.adapters.icloud.real import RealICloudAdapter, parse_cpl_page
 from backend.app.domain.enums import ResourceRole
 
@@ -37,10 +37,9 @@ def test_parse_cpl_page_versions(page_response):
     roles = {r.role for r in a1.resources}
     assert ResourceRole.ORIGINAL_IMAGE in roles
     assert ResourceRole.LIVE_MOTION in roles
-    # checksum 语义永远标记为未验证（审计 §4）
-    for r in a1.resources:
-        if r.checksum:
-            assert r.checksum.verified_semantics is False
+    # Apple's checksum is kept as a record only; nothing compares it with the bytes.
+    assert any(r.checksum and r.checksum.value for r in a1.resources)
+    assert all(not hasattr(r.checksum, "verified_semantics") for r in a1.resources if r.checksum)
     # Live Photo 期望组件（T04）
     assert set(a1.expected_resource_roles) == {"original_image", "live_motion"}
 
@@ -678,3 +677,99 @@ def test_resume_attempt_does_not_override_manual_login(tmp_path):
     adapter._resume_attempt("user@icloud.com", "com")
     assert calls["built"] == 0  # service factory 未被调用（未触碰恢复流程）
     assert adapter.auth_state() == "AUTHENTICATED"
+
+
+def test_adjusted_video_uses_asset_video_not_jpeg_and_versions_cache(tmp_path):
+    adapter, item_type = _authenticated_adapter(tmp_path)
+    from pyicloud_ipd.version_size import AssetVersionSize
+
+    def convert(checksum, asset_id="asset"):
+        fields = {
+            "resJPEGFullRes": {"value": {"downloadURL": "https://apple/poster", "size": 77}},
+            "resVidFullRes": {
+                "value": {
+                    "downloadURL": "https://apple/" + checksum,
+                    "size": 500,
+                    "fileChecksum": checksum,
+                }
+            },
+            "adjustmentRenderType": {"value": 16384},
+        }
+        photo = FakePhotoAsset(
+            {"recordName": "master", "fields": {}},
+            {"recordName": asset_id, "fields": fields},
+            {AssetVersionSize.ORIGINAL: FakeAssetVersion(700, "https://apple/orig")},
+            item_type=item_type.MOVIE,
+            filename="movie.mov",
+        )
+        dto = adapter._convert_photo_asset(photo, frozenset({"original", "adjusted"}))
+        original, edit = dto.resources
+        assert edit.role == ResourceRole.EDITED_VIDEO
+        assert edit.metadata["download_url"] == "https://apple/" + checksum
+        return edit
+
+    before = convert("QUFB")
+    after = convert("QkJC")
+    assert before.version_key != after.version_key
+    assert convert("QUFB", "duplicate").external_resource_key != before.external_resource_key
+    assert (
+        adapter.build_download(before.external_resource_key, before.version_key).download_url
+        == "https://apple/QUFB"
+    )
+
+
+def _photos_with_zones(personal_count, zones, service_zone="PrimarySync"):
+    """A photos service whose private zone list comes back in the given order."""
+
+    class Library:
+        def __init__(self, count):
+            self._album = _fake_album([FakePhotoAsset({"recordName": "M"}, {"recordName": "A"}, {})] * count)
+
+        @property
+        def all(self):
+            return self._album
+
+    class Photos:
+        zone_id = {"zoneName": service_zone, "ownerRecordName": "owner"}
+        # As on the cn service: the shared zone is listed under private, not under shared.
+        shared_libraries = {}
+
+        def __init__(self):
+            self.private_libraries = {}
+            for name in zones:
+                self.private_libraries[name] = self if name == service_zone else Library(3)
+            self._personal = _fake_album([FakePhotoAsset({"recordName": "M"}, {"recordName": "A"}, {})] * personal_count)
+
+        @property
+        def all(self):
+            return self._personal
+
+    return Photos()
+
+
+def test_personal_route_follows_the_zone_name_not_the_list_order(tmp_path):
+    """zones/list returned the shared library first on a real account (2026-12).
+    The personal route must still enumerate the personal library."""
+    adapter, _ = _authenticated_adapter(tmp_path)
+    shared = "SharedSync-" + "1" * 8
+    for order in ([shared, "PrimarySync"], ["PrimarySync", shared]):
+        adapter._reset_pagination()
+        adapter._service.photos = _photos_with_zones(10, order)
+        page = adapter.fetch_page("library", None, 4)
+        assert page.expected_total == 10, order
+        adapter._reset_pagination()
+        assert adapter.fetch_page(f"shared-lib:{shared}", None, 4).expected_total == 3
+
+
+def test_personal_route_refuses_to_guess_when_no_personal_zone_is_listed(tmp_path):
+    adapter, _ = _authenticated_adapter(tmp_path)
+    adapter._service.photos = _photos_with_zones(10, ["SharedSync-" + "1" * 8, "SharedSync-" + "2" * 8])
+    with pytest.raises(PaginationProtocolError, match="missing or ambiguous"):
+        adapter.fetch_page("library", None, 4)
+
+
+def test_personal_route_follows_a_relocated_primary_zone(tmp_path):
+    """Some accounts lost the plain PrimarySync zone; the service tracks where it went."""
+    adapter, _ = _authenticated_adapter(tmp_path)
+    adapter._service.photos = _photos_with_zones(10, ["SharedSync-" + "1" * 8, "PrimarySync1"], "PrimarySync1")
+    assert adapter.fetch_page("library", None, 4).expected_total == 10

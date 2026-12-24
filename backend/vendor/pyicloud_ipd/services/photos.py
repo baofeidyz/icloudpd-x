@@ -661,13 +661,7 @@ class PhotosService(PhotoLibrary):
         url = f"{self.get_service_endpoint(library_type)}/zones/list"
         request = self.session.post(url, data="{}", headers={"Content-type": "text/plain"})
         response = request.json()
-        # 诊断日志（本地补丁）：共享图库枚举在 cn 域拿不到结果，需看原始响应定位
-        logger.info(
-            "zones/list (%s) status=%s raw=%s",
-            library_type,
-            request.status_code,
-            json.dumps(response, ensure_ascii=False)[:2000],
-        )
+        logger.debug("zones/list (%s) status=%s",library_type,request.status_code)
         return [
             zone["zoneID"]
             for zone in response["zones"]

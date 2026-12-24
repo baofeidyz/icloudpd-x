@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from apscheduler.schedulers.background import BackgroundScheduler
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from tzlocal import get_localzone
 
 from backend.app.service import ServiceContainer
@@ -169,7 +169,7 @@ class BackupScheduler:
             logger.info("daily scan skipped: no authenticated account")
             return
         for aid in authenticated:
-            results = self.container.start_scan(account_id=aid)
+            results = self.container.start_scan(account_id=aid,mode="auto")
             logger.info("daily scan account=%s runs=%s", aid, results)
 
     def _maybe_confirmation_scan(self) -> None:
@@ -207,7 +207,7 @@ class BackupScheduler:
             evaluation = c.evaluator.evaluate(pointers["last_scan_run_id"], confirmation_run_id=None)
             if evaluation.unresolved_tasks > 0 or evaluation.waiting_retry > 0:
                 continue
-            if evaluation.coverage_ok is False:
+            if evaluation.coverage_ok is False and evaluation.coverage!="INCREMENTAL":
                 continue
             run_time = evaluation.scan_finished_at
             if run_time is None:
@@ -246,8 +246,21 @@ class BackupScheduler:
             ).all()
             if not old_terminal:
                 return
+            from backend.app.persistence.models import ScanAsset, ScanAssetResource
+
+            # Each run owns an immutable copy of the manifest. Member rows have no
+            # cascading delete, so removing only the run row fails the whole
+            # transaction and nothing is ever reclaimed.
             session.execute(
-                delete(ScanPage).where(ScanPage.run_id.in_(old_terminal))
+                delete(ScanAssetResource).where(ScanAssetResource.scan_id.in_(old_terminal))
             )
+            session.execute(delete(ScanAsset).where(ScanAsset.scan_id.in_(old_terminal)))
+            # A kept run may name a pruned one as its predecessor.
+            session.execute(
+                update(ScanRun)
+                .where(ScanRun.previous_run_id.in_(old_terminal))
+                .values(previous_run_id=None)
+            )
+            session.execute(delete(ScanPage).where(ScanPage.run_id.in_(old_terminal)))
             session.execute(delete(ScanRun).where(ScanRun.id.in_(old_terminal)))
         logger.info("pruned %d old scan runs", len(old_terminal))

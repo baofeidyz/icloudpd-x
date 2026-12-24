@@ -74,15 +74,11 @@ class Reconciler:
         queue: TaskQueue,
         policy: BackupPolicy = DEFAULT_POLICY,
         min_verify_level: VerifyLevel = VerifyLevel.TRANSFER_VERIFIED,
-        strict_mode: bool = False,  # 严格模式要求内容比对等级
     ) -> None:
         self.session_factory = session_factory
         self.queue = queue
         self.policy = policy
-        self.strict = strict_mode
-        self.min_level = (
-            VerifyLevel.REMOTE_HASH_VERIFIED if strict_mode else min_verify_level
-        )
+        self.min_level = min_verify_level
 
     # ---------- 入口 ----------
 
@@ -171,6 +167,13 @@ class Reconciler:
                 )
             return ReconcileResult(**base, result=DiffResultType.MISSING, task_id=resource.id)
 
+        # 隔离失败的原件仍在目标路径，后续对账也不能安排覆盖。
+        if any(f.verify_level == VerifyLevel.CORRUPT.value for f in active_files):
+            return ReconcileResult(
+                **base, result=DiffResultType.CORRUPT,
+                detail="corrupt file still active; quarantine required before repair",
+            )
+
         # 磁盘实际状态核验（不信任 DB）
         for f in active_files:
             if not _file_exists_on_disk(session, f):
@@ -201,20 +204,6 @@ class Reconciler:
         if verified_files:
             # 有达到策略等级的文件 → VERIFIED（多版本历史保留不影响当前结论）
             return ReconcileResult(**base, result=DiffResultType.VERIFIED)
-
-        corrupt = [f for f in active_files if f.verify_level == VerifyLevel.CORRUPT.value]
-        if corrupt:
-            return ReconcileResult(
-                **base, result=DiffResultType.CORRUPT,
-                detail="existing file corrupt; quarantined original kept", task_id=resource.id,
-            )
-
-        if self.min_level is VerifyLevel.REMOTE_HASH_VERIFIED and resource.checksum_verified_semantics is False:
-            return ReconcileResult(
-                **base, result=DiffResultType.UNVERIFIED,
-                detail="strict mode: cloud checksum semantics unverified",
-                task_id=resource.id,
-            )
 
         # 本地索引命中、等待后台哈希核验的文件：文件在盘上且大小与云端一致（上方已核对），
         # 不排队下载（否则历史文件被整批重下）。核验失败由 scrub 隔离并生成修复任务。

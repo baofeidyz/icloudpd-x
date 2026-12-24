@@ -35,6 +35,7 @@ TOKEN_SUFFIX = "CDDD"
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
+    monkeypatch.setattr("backend.app.channel.telegram.HttpTransport", FakeTransport)
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
     monkeypatch.delenv("TELEGRAM_CHAT_IDS", raising=False)
     monkeypatch.delenv("ICLOUDPD_MASTER_KEY", raising=False)
@@ -569,9 +570,10 @@ def test_verify_command_shows_factors_and_level():
 def test_scrub_command_replies_receipt():
     container = _multi_account_container()
     bot = make_channel(container=container)
+    container.trigger_scrub_background.return_value = {"status":"scheduled","run_id":12}
     reply = bot.handle_command("/scrub", "42")
-    container.trigger_scrub.assert_called_once()
-    assert reply is not None and "已检查：10" in reply and "损坏：1" in reply
+    container.trigger_scrub_background.assert_called_once_with(source="telegram")
+    assert reply is not None and "#12" in reply and "scheduled" in reply
 
 
 class _Row:

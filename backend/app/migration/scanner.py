@@ -2,8 +2,10 @@
 
 原则：
 - 只读扫描，不复制/移动/重命名；dry-run 先行，用户确认后仅纳管匹配记录。
-- 匹配分级：CONTENT_VERIFIED（可信云端 checksum 一致）> HEURISTIC（名+大小+…）
-  > AMBIGUOUS（多候选）/ UNVERIFIED。同名同大小绝不自动强验证（T09）。
+- 匹配分级：HEURISTIC（文件名+大小唯一匹配）> AMBIGUOUS（多候选）/ UNVERIFIED。
+  iCloud 的 fileChecksum 不是所交付字节的哈希，无法据此判断内容是否一致，所以不再产生
+  CONTENT_VERIFIED；该等级只会出现在旧数据库已有的候选里。纳管只是记录映射，内容由
+  后续校验按字节核对。
 - 路径防穿越、限制符号链接；Unicode/大小写/特殊字符透传。
 - 未强验证候选按策略重下到独立路径（下载路径确定性，天然不覆盖旧文件）。
 """
@@ -32,7 +34,7 @@ IGNORED_NAMES = {".DS_Store", "Thumbs.db"}
 class MigrationCounts:
     total_files: int = 0
     matched: int = 0
-    content_verified: int = 0
+    content_verified: int = 0  # 旧数据库的遗留候选；新扫描恒为 0
     ambiguous: int = 0
     unmatched: int = 0
     skipped: int = 0  # 非法路径/符号链接等
@@ -107,29 +109,18 @@ class LegacyDirectoryScanner:
                 elif len(size_matches) == 1:
                     c = size_matches[0]
                     rid = c.id
-                    if c.checksum_verified_semantics and c.checksum_value:
-                        digest = _sha256_of_file(file_path)  # 流式分块，不整读大文件
-                        if digest == c.checksum_value:
-                            level, reason = MatchLevel.CONTENT_VERIFIED, "cloud checksum matched"
-                        else:
-                            # 名+大小相同但内容不同 —— 绝不强验证（T09）
-                            level, reason = (
-                                MatchLevel.AMBIGUOUS,
-                                "same name+size, different bytes; kept unverified",
-                            )
-                    else:
-                        level, reason = (
-                            MatchLevel.HEURISTIC,
-                            "name+size match; cloud checksum semantics unverified",
-                        )
+                    # iCloud's checksum is not a hash of the delivered bytes, so a
+                    # name+size match stays a heuristic match and is hashed later.
+                    level, reason = (
+                        MatchLevel.HEURISTIC,
+                        "name+size match; content verified on the next scrub",
+                    )
                 elif len(size_matches) > 1:
                     rid, level, reason = None, MatchLevel.AMBIGUOUS, f"{len(size_matches)} size-matched candidates"
                 else:
                     rid, level, reason = None, MatchLevel.HEURISTIC, "name match only, size differs"
 
-                if level is MatchLevel.CONTENT_VERIFIED:
-                    counts.content_verified += 1
-                elif level in (MatchLevel.HEURISTIC,):
+                if level is MatchLevel.HEURISTIC:
                     counts.matched += 1
                 elif level is MatchLevel.AMBIGUOUS:
                     counts.ambiguous += 1
@@ -147,7 +138,10 @@ class LegacyDirectoryScanner:
         return counts
 
     def apply_confirmed(self, candidate_ids: list[int], storage_root_id: int) -> int:
-        """用户确认后纳管 CONTENT_VERIFIED 候选：写入 local_file 映射（只读纳管）。
+        """用户确认后纳管候选：写入 local_file 映射（只读纳管）。
+
+        只有旧数据库里遗留的 CONTENT_VERIFIED 候选可纳管；新扫描产生的 HEURISTIC
+        候选不在此处纳管（行为与以往一致）。
 
         v0.1 不移动/不删除文件；未验证候选保持原样，按策略另行重下到独立路径。
         多 root 隔离：不属于本 scanner root 的候选 id 直接拒绝（防跨 root 误纳管）。
@@ -172,7 +166,7 @@ class LegacyDirectoryScanner:
                         cid, cand.legacy_root,
                     )
                     continue
-                # apply 前再次核验：文件仍存在且内容一致（不信任 preview 时刻）
+                # apply 前再次核验：文件仍存在且与 preview 时记录的摘要一致（不信任 preview 时刻）
                 path = root / cand.relative_path
                 if not path.is_file():
                     continue
@@ -195,7 +189,8 @@ class LegacyDirectoryScanner:
                             relative_path=cand.relative_path,
                             size_bytes=path.stat().st_size,
                             sha256=digest,
-                            verify_level="REMOTE_HASH_VERIFIED",
+                            # 记录的是这份文件的摘要基线，不是与云端内容一致的证明。
+                            verify_level="TRANSFER_VERIFIED",
                             state="ACTIVE",
                             verified_at=datetime.now(UTC),
                         )

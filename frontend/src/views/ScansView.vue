@@ -4,7 +4,8 @@ import { api } from '../api'
 import { useI18n } from '../i18n'
 import Icon from '../components/Icon.vue'
 import ScanDetailsPanel from '../components/ScanDetailsPanel.vue'
-import { accountLabel, selectedAccountId } from '../accountStore'
+import { formatLocalTime } from '../format'
+import { accountLabel, selectedAccountId, sharedLibraryLabel } from '../accountStore'
 
 const { t } = useI18n()
 
@@ -21,6 +22,14 @@ interface ScanProgressEntry {
 }
 
 const error = ref('')
+type Fallback = {reason:string;kind:string;count:number;at:string}
+// 没有建立起基线的库没有时间和模式，只有回退原因。
+type Checkpoint = {account_id:number;library:string;checked_at:string|null;full_at:string|null;mode:string|null;changes:number;fallback?:Fallback|null}
+// 回退原因由后端归类；未知类别退回通用文案，原文放在 title 里。
+const WHY = ['token','zone','records','volume','malformed','unreadable']
+const whyLabel = (kind:string) => t('v.check.why.' + (WHY.includes(kind) ? kind : 'unreadable'))
+const checkpoints = ref<Checkpoint[]>([])
+const mode = ref('auto')
 const scanning = ref(false)
 // 实时进度（日志与最近扫描详情由 ScanDetailsPanel 自行轮询）
 const progress = ref<ScanProgressEntry[]>([])
@@ -31,8 +40,10 @@ async function refresh() {
   try {
     const status = await api.get<{
       scan_in_progress: boolean
+      library_checkpoints?: Checkpoint[]
       scan_progress?: ScanProgressEntry[]
     }>('/api/v1/status')
+    checkpoints.value = status.library_checkpoints ?? []
     scanActive.value = status.scan_in_progress
     progress.value = status.scan_progress ?? []
   } catch (e: any) {
@@ -43,7 +54,7 @@ async function refresh() {
 async function startScan() {
   scanning.value = true
   try {
-    await api.post('/api/v1/scans', selectedAccountId != null ? { account_id: selectedAccountId } : {})
+    await api.post('/api/v1/scans', { account_id: selectedAccountId.value ?? undefined, mode: mode.value })
     await refresh()
   } catch (e: any) {
     error.value = e.message
@@ -72,10 +83,25 @@ onUnmounted(() => {
   <div v-if="error" class="error-box" style="margin-top: 1rem">{{ error }}</div>
 
   <div class="actions" style="margin: 1.1rem 0">
+    <select v-model="mode" class="btn" :aria-label="t('v.scans.title')">
+      <option v-for="k in ['auto','full','incremental']" :key="k" :value="k">{{ t('v.check.' + (k === 'full' ? 'fullScan' : k)) }}</option>
+    </select>
     <button class="btn primary" @click="startScan" :disabled="scanning || scanActive">
       <Icon name="scan" :size="15" /> {{ scanning || scanActive ? t('v.scans.scanning') : t('v.scans.scanNow') }}
     </button>
   </div>
+  <div class="glass panel" v-for="c in checkpoints.filter(x => selectedAccountId == null || x.account_id === selectedAccountId)" :key="c.account_id + c.library">
+    <b>{{ t('auth.accountNo', {id:c.account_id}) }} · {{ sharedLibraryLabel(c.library.replace('shared-lib:', ''), t) }}</b>
+    <template v-if="c.full_at">
+      <p>{{ t('v.check.fullScan') }} · {{ formatLocalTime(c.full_at) }}</p>
+      <p v-if="c.mode === 'incremental'">{{ t('v.check.incremental') }} · {{ formatLocalTime(c.checked_at) }} · {{ t('v.check.changes') }} {{ c.changes }}</p>
+    </template>
+    <p v-else :data-testid="'nobaseline-' + c.account_id + '-' + c.library">{{ t('v.check.noBaseline') }}</p>
+    <p v-if="c.fallback" :title="c.fallback.reason" :data-testid="'fallback-' + c.account_id + '-' + c.library">
+      {{ t('v.check.fallback', {why: whyLabel(c.fallback.kind), n: c.fallback.count, when: formatLocalTime(c.fallback.at)}) }}
+    </p>
+  </div>
+
 
   <!-- 实时进度：逐账号展示页数/观察计数/云端计数 -->
   <template v-if="progress.length">

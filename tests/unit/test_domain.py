@@ -116,12 +116,12 @@ def test_resource_dto_distinguishes_unknown_from_zero():
         role=ResourceRole.UNKNOWN,
         original_filename=None,
         expected_size=None,
-        checksum=CloudChecksum(algorithm="sha256", value="ab", verified_semantics=False),
+        checksum=CloudChecksum(algorithm="sha256", value="ab"),
         media_type=MediaType.UNKNOWN,
     )
     assert known.expected_size == 0 and known.expected_size is not None
     assert unknown.expected_size is None  # 未知 != 0
-    assert unknown.checksum.verified_semantics is False
+    assert unknown.checksum.value == "ab"  # recorded, never used for comparison
 
 
 def test_download_instruction_carries_url_not_identity_persistence():

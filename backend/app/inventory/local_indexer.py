@@ -99,7 +99,7 @@ def build_resource_index(
     rows = session.execute(
         select(CloudResource.original_filename, CloudResource.expected_size, CloudResource.id)
         .join(ScanAssetResource, ScanAssetResource.resource_id == CloudResource.id)
-        .where(ScanAssetResource.scan_id == scan_run_id)
+        .where(ScanAssetResource.scan_id == scan_run_id, ~CloudResource.external_resource_key.endswith(":adjusted"))
         .distinct()
     ).all()
     index: dict[tuple[str, int], list[int]] = {}
@@ -265,7 +265,7 @@ def _walk_inner(root: Path, current: Path):
         logger.warning("unreadable dir skipped: %s", current)
         return
     for entry in entries:
-        if entry.name in IGNORED_NAMES:
+        if entry.name in IGNORED_NAMES or entry.name == ".icloudpd-history":
             continue
         if entry.name.startswith(".part-") or entry.name.startswith(".corrupt-"):
             continue  # 下载临时文件 / 已隔离文件，不参与匹配

@@ -80,7 +80,8 @@ def test_t15_dry_run_traceable(env):
     scanner = LegacyDirectoryScanner(env["session_factory"], str(env["legacy"]))
     counts = scanner.preview()
     assert counts.total_files == 4
-    assert counts.content_verified == 1  # IMG_0001：checksum 一致
+    assert counts.content_verified == 0  # iCloud's checksum cannot be compared with the bytes
+    assert counts.matched == 2  # IMG_0001 and IMG_0002: unique name+size matches
     assert counts.ambiguous == 1  # IMG_0003：多个候选
     assert counts.unmatched == 1  # unknown.png
 
@@ -88,20 +89,19 @@ def test_t15_dry_run_traceable(env):
         cands = s.scalars(select(MigrationCandidate)).all()
         by_path = {c.relative_path: c for c in cands}
         # 逐条可追溯：匹配等级 + 理由
-        assert by_path["2023/01 January/IMG_0001.JPG"].match_level == MatchLevel.CONTENT_VERIFIED.value
-        assert "checksum matched" in by_path["2023/01 January/IMG_0001.JPG"].reason
+        assert by_path["2023/01 January/IMG_0001.JPG"].match_level == MatchLevel.HEURISTIC.value
+        assert by_path["2023/01 January/IMG_0001.JPG"].resource_id == 501
+        assert "next scrub" in by_path["2023/01 January/IMG_0001.JPG"].reason
         assert by_path["IMG_0002.JPG"].match_level == MatchLevel.HEURISTIC.value
         assert by_path["IMG_0002.JPG"].resource_id == 502
         assert by_path["IMG_0003.JPG"].match_level == MatchLevel.AMBIGUOUS.value
         assert by_path["unknown.png"].match_level == MatchLevel.UNVERIFIED.value
         # 未验证候选全部处于 DISCOVERED，等用户确认
-        assert all(
-            c.state == "DISCOVERED" for c in cands if c.match_level != MatchLevel.CONTENT_VERIFIED.value
-        )
+    assert all(c.state == "DISCOVERED" for c in cands)
 
 
-def test_t09_same_name_size_never_strong_verified(env):
-    """同名同大小但内容不同 → 不强验证（若云端 checksum 验证过则判歧义）。"""
+def test_same_name_size_is_only_a_heuristic_match(env):
+    """Same name and size but different bytes cannot be told apart: never claimed as content."""
     (env["legacy"] / "IMG_0004.JPG").write_bytes(DIFFERENT_BYTES)
     with Session(env["engine"]) as s, s.begin():
         s.add(
@@ -116,30 +116,38 @@ def test_t09_same_name_size_never_strong_verified(env):
         )
     scanner = LegacyDirectoryScanner(env["session_factory"], str(env["legacy"]))
     counts = scanner.preview()
-    assert counts.ambiguous == 1  # 名+大小相同但内容不同 → 歧义，不强验证
     assert counts.content_verified == 0
+    assert (counts.matched, counts.ambiguous, counts.unmatched) == (1, 0, 0)
     with Session(env["engine"]) as s:
         cand = s.scalars(
             select(MigrationCandidate).where(MigrationCandidate.relative_path == "IMG_0004.JPG")
         ).first()
-        assert cand.match_level == MatchLevel.AMBIGUOUS.value
+        assert cand.match_level == MatchLevel.HEURISTIC.value
 
 
-def test_apply_only_content_verified(env):
+def test_apply_adopts_only_candidates_left_by_an_older_version(env):
+    """New previews never claim content equality, so nothing is adopted from them.
+    A candidate an older version did claim is still adopted, as a hash baseline."""
     seed_files(env)
     scanner = LegacyDirectoryScanner(env["session_factory"], str(env["legacy"]))
     scanner.preview()
     with Session(env["engine"]) as s:
         all_ids = [c.id for c in s.scalars(select(MigrationCandidate)).all()]
+    assert scanner.apply_confirmed(all_ids, storage_root_id=1) == 0
 
-    # 纳管请求包含全部候选 —— 但只有 CONTENT_VERIFIED 会被应用
+    with Session(env["engine"]) as s, s.begin():
+        legacy = s.scalar(
+            select(MigrationCandidate).where(MigrationCandidate.relative_path.like("%IMG_0001.JPG"))
+        )
+        legacy.match_level = MatchLevel.CONTENT_VERIFIED.value
     applied = scanner.apply_confirmed(all_ids, storage_root_id=1)
     assert applied == 1
     with Session(env["engine"]) as s:
         lf = s.scalars(select(LocalFile)).all()
         assert len(lf) == 1
         assert lf[0].resource_id == 501
-        assert lf[0].verify_level == "REMOTE_HASH_VERIFIED"
+        assert lf[0].verify_level == "TRANSFER_VERIFIED"
+        assert lf[0].sha256 == hashlib.sha256(LEGACY_BYTES).hexdigest()
         assert lf[0].relative_path == "2023/01 January/IMG_0001.JPG"
     # 原文件仍在原地（不移动不删除）
     assert (env["legacy"] / "2023" / "01 January" / "IMG_0001.JPG").exists()
@@ -177,7 +185,7 @@ def test_multi_root_candidates_isolated(env):
     s1 = LegacyDirectoryScanner(env["session_factory"], str(root1))
     s2 = LegacyDirectoryScanner(env["session_factory"], str(root2))
     counts1 = s1.preview()
-    assert counts1.content_verified == 1
+    assert counts1.matched == 2
     with Session(env["engine"]) as s:
         roots = {c.legacy_root for c in s.scalars(select(MigrationCandidate)).all()}
     assert roots == {str(root1)}
@@ -229,7 +237,7 @@ def test_apply_rejects_candidate_from_other_root(env):
 
 
 def test_streaming_hash_matches_reference(env):
-    """流式分块哈希与整读结果一致（CONTENT_VERIFIED 判定路径）。"""
+    """流式分块哈希与整读结果一致。"""
     import hashlib as _h
 
     from backend.app.migration.scanner import _sha256_of_file

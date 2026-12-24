@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select, update
 
+from backend.app.adapters.base import AuthRequiredError
 from backend.app.domain.backup_scope import (
     parse_scope_config,
     scope_setting_key,
@@ -45,13 +47,81 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class ScanningMixin:
-    """扫描编排：start_scan / 配置读写 / 范围外标记 / 进度回调。"""
+class BaselineRequired(Exception):
+    pass
 
-    # ---------- 扫描编排 ----------
+
+class ScanningMixin:
+    def edited_policy(self, account_id):
+        """See downloads.edited.effective_policy: the checkbox decides unless a row says otherwise."""
+        from backend.app.downloads.edited import effective_policy
+
+        with self.session_factory() as session:
+            return effective_policy(session, account_id)
+
+    @staticmethod
+    def _fallback_key(library_id: int) -> str:
+        return f"delta_fallback:{library_id}"
+
+    def _note_fallback(self, library_id: int, reason: str, kind: str = "unreadable") -> None:
+        """Remember why a library needed a full scan, so the interface can say so."""
+        key = self._fallback_key(library_id)
+        with self.session_factory() as session, session.begin():
+            row = session.get(Setting, key)
+            count = json.loads(row.value)["count"] if row and row.value else 0
+            value = json.dumps(
+                {
+                    "reason": reason,
+                    "kind": kind,
+                    "count": count + 1,
+                    "at": datetime.now(UTC).isoformat(),
+                }
+            )
+            if row is None:
+                session.add(Setting(key=key, value=value))
+            else:
+                row.value = value
+
+    def _clear_fallback(self, library_id: int) -> None:
+        with self.session_factory() as session, session.begin():
+            if (row := session.get(Setting, self._fallback_key(library_id))) is not None:
+                session.delete(row)
+
+    def checkpoint_status(self):
+        """Per library: the checkpoint if there is one, and why the last one failed if not.
+
+        A library whose baseline never got established has no cursor row, and that
+        is exactly when the reason for falling back needs to reach the user.
+        """
+        from backend.app.persistence.models import LibraryCursor
+
+        with self.session_factory() as s:
+            rows = []
+            for lib, c in s.execute(
+                select(Library, LibraryCursor).outerjoin(
+                    LibraryCursor, LibraryCursor.library_id == Library.id
+                )
+            ):
+                note = s.get(Setting, self._fallback_key(lib.id))
+                fallback = json.loads(note.value) if note and note.value else None
+                if c is None and fallback is None:
+                    continue  # nothing was ever attempted for this library
+                rows.append(
+                    dict(
+                        account_id=lib.account_id,
+                        library=lib.external_library_id,
+                        checked_at=c.checked_at.isoformat() if c else None,
+                        full_at=c.full_at.isoformat() if c else None,
+                        mode=c.mode if c else None,
+                        changes=c.changes if c else 0,
+                        run_id=c.run_id if c else None,
+                        fallback=fallback,
+                    )
+                )
+            return rows
 
     def start_scan(
-        self, confirmation: bool = False, account_id: int | None = None
+        self, confirmation: bool = False, account_id: int | None = None, mode: str = "full"
     ) -> dict[int, int] | None:
         """禁止并发扫描（全局锁）；返回 {account_id: scan_run_id} 或 None（已有扫描进行中）。
 
@@ -71,33 +141,154 @@ class ScanningMixin:
             else:
                 targets = [self.account_runtimes[a] for a in self.account_order]
             results: dict[str, int] = {}
+            from backend.app.adapters.icloud.vendor_gateway import RebuildRequired
+            from backend.app.inventory.incremental import Checkpoint
+            from backend.app.inventory.scanner import InventoryScanner
+
+            full_scan = False
             for runtime in targets:
+                adapter = runtime.adapter or self.adapter
+                scanner = self.scanner if adapter is self.adapter else InventoryScanner(adapter)
+                edits = self.edited_policy(runtime.account_id)
+                complete_only = True
+                from backend.app.inventory.incremental import prune_cursor_secrets
+
+                prune_cursor_secrets(self.session_factory, getattr(adapter, "cursor_store", None))
                 scan_targets = self.selected_scopes(runtime.account_id)
                 for target in scan_targets:
                     with self.session_factory() as session, session.begin():
-                        get_or_create_library(
+                        library=get_or_create_library(
                             session, runtime.account_id, target.external_library_id, target.scope
                         )
                     pointers = runtime.run_pointers(target.external_library_id)
                     scan_summary: dict = {}
-                    run_id = self.scanner.run(
-                        self.session_factory,
+                    checkpoint = None
+                    previous = pointers["last_scan_run_id"]
+                    run_id = None
+                    if (
+                        len(target.routes) == 1
+                        and not target.routes[0].startswith("album:")
+                        and callable(getattr(adapter, "zone_checkpoint", None))
+                    ):
+                        try:
+                            adapter.set_scan_account(runtime.account_id)
+                            checkpoint = Checkpoint(self, adapter, library, target, edits)
+                            # Roll out automatic deltas per library after comparing with full scans.
+                            allowed = os.getenv("ICLOUDPD_AUTO_DELTA", "").split(",")
+                            key = f"{runtime.account_id}:{target.external_library_id}"
+                            use_delta = mode == "incremental" or (
+                                mode == "auto" and ("*" in allowed or key in allowed)
+                            )
+                            if not confirmation and use_delta:
+                                run_id = checkpoint.apply(previous)
+                        except RebuildRequired as exc:
+                            logger.warning("incomplete delta, rebuilding library %s: %s", library.id, exc)
+                            self._note_fallback(library.id, str(exc), exc.kind)
+                        except (KeyError, ValueError, TypeError) as exc:
+                            logger.warning(
+                                "incomplete delta, rebuilding library %s: %s",
+                                library.id, type(exc).__name__,
+                            )
+                            self._note_fallback(library.id, f"unreadable change response ({type(exc).__name__})")
+                        except AuthRequiredError:
+                            # The checkpoint is intact and resumes after login. Only an explicit
+                            # incremental request reports it; automatic mode records a normal
+                            # AUTH_REQUIRED scan instead of a missing baseline.
+                            if mode == "incremental" and not confirmation:
+                                raise
+                            logger.warning("delta needs authentication for library %s", library.id)
+                        except Exception as exc:
+                            # The error code is a fixed label; messages may quote the response.
+                            logger.warning(
+                                "checkpoint unavailable: %s %s",
+                                type(exc).__name__, getattr(exc, "code", "") or "",
+                            )
+                            if checkpoint and use_delta and not confirmation:
+                                raise BaselineRequired from None
+                    if run_id is not None:
+                        complete_only = False
+                        self._clear_fallback(library.id)
+                        if previous != run_id:
+                            from backend.app.downloads.edited import cancel_superseded_edits
+
+                            # A new projection withdraws the confirmation: completeness is
+                            # only claimed from a full enumeration of the same manifest.
+                            pointers["confirmation_run_id"] = None
+                            cancel_superseded_edits(self.session_factory, library.id)
+                        pointers["last_scan_run_id"] = run_id
+                        results[f"{runtime.account_id}:{target.external_library_id}"] = run_id
+                        self.hub.publish(
+                            "delta",
+                            {
+                                "account_id": runtime.account_id,
+                                "scan_run_id": run_id,
+                                "changed": previous != run_id,
+                            },
+                        )
+                        continue
+                    if not confirmation and mode == "incremental":
+                        raise BaselineRequired
+                    full_scan = True
+                    run_id = scanner.run(
+                        edit_policy=edits,
+                        session_factory=self.session_factory,
                         account_id=runtime.account_id,
                         external_library_id=target.external_library_id,
                         previous_run_id=pointers["last_scan_run_id"],
-                        on_progress=self._scan_progress_callback(runtime, target.external_library_id),
+                        on_progress=self._scan_progress_callback(
+                            runtime, target.external_library_id
+                        ),
                         routes=target.routes,
                         summary_out=scan_summary,
                     )
-                    if confirmation:
+                    with self.session_factory() as session:
+                        finished = session.get(ScanRun, run_id)
+                        prior = session.get(ScanRun, previous) if previous else None
+                    if (
+                        checkpoint
+                        and finished.state == "COMPLETE"
+                        and (not confirmation or (prior and prior.coverage_state == "INCREMENTAL"))
+                    ):
+                        # Replay changes since T0 before publishing the checkpoint.
+                        try:
+                            run_id = checkpoint.baseline(run_id)
+                            self._clear_fallback(library.id)
+                        except RebuildRequired as exc:
+                            # A partial response must never advance beyond T0.
+                            logger.warning("delta catch-up incomplete; next scan will rebuild: %s", exc)
+                            self._note_fallback(
+                                library.id, f"changes during the full scan: {exc}", exc.kind
+                            )
+                            checkpoint = None
+                        except Exception as exc:
+                            logger.warning("checkpoint storage failed: %s", type(exc).__name__)
+                            self._note_fallback(
+                                library.id,
+                                f"changes during the full scan could not be read: {type(exc).__name__}",
+                            )
+                    if confirmation and prior and prior.coverage_state == "INCREMENTAL":
+                        pointers["last_scan_run_id"] = run_id
+                        # The full enumeration is itself the confirmation unless changes
+                        # landed while it ran; those stay unconfirmed until a quiet pass.
+                        pointers["confirmation_run_id"] = (
+                            run_id if finished.id == run_id else None
+                        )
+                    elif confirmation:
                         pointers["confirmation_run_id"] = run_id
                     else:
                         pointers["last_scan_run_id"] = run_id
+                        pointers["confirmation_run_id"] = None
                     results[f"{runtime.account_id}:{target.external_library_id}"] = run_id
                     # 本地索引：把备份目录中已有的文件按（名+大小）匹配本 run 资源集，
                     # 写 SIZE_MATCH 行（不计完成度，由「重新校验」升级）。范围限定本
                     # run 资源集合，不会被随后的 _mark_out_of_scope 标记。
-                    local_counts = self._index_local_files(runtime, target, run_id)
+                    if finished.state != "COMPLETE" or finished.id != run_id:
+                        complete_only = False
+                    local_counts = (
+                        self._index_local_files(runtime, target, run_id)
+                        if finished.state == "COMPLETE" and finished.id == run_id
+                        else None
+                    )
                     self._save_disk_totals()
                     # 发布扫描终态事件（SSE + Telegram 共享）：结构化字段供双端
                     # 各自做本地化摘要（新增项数/预计占用由成员表对历史成功扫描求差）
@@ -137,9 +328,11 @@ class ScanningMixin:
                     # 注意：扫描到此为止——只产出不可变清单，绝不自动生成同步计划/入队。
                     # 下载必须显式调用 start_sync（WebUI「开始备份」或 POST /api/v1/sync/start）。
                 # 范围外标记：不在最新目标集里的本地文件标记 OUT_OF_SCOPE（文件保留，绝不删除）
-                self._mark_out_of_scope(runtime)
+                if complete_only:
+                    self._mark_out_of_scope(runtime)
             # 本地索引命中的文件默认后台自动哈希核验（无需手动点「重新校验」）
-            self.start_background_verification()
+            if full_scan:
+                self.start_background_verification()
                 # 主账号/主库读取方经派生 property 直取指针（单源，无镜像写）
             return results
         finally:

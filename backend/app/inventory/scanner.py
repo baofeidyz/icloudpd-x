@@ -33,6 +33,7 @@ from backend.app.persistence.models import (
     ScanAssetResource,
     ScanPage,
     ScanRun,
+    UneditedAsset,
 )
 from backend.app.persistence.repos import (
     get_or_create_library,
@@ -75,6 +76,7 @@ class ScanContext:
     problems: list[ScanProblem] = field(default_factory=list)
     final_state: str | None = None  # _finalize 落库后的终态（供进度回调）
     final_error_code: str | None = None
+    edit_policy: str = "original"
     pages_done: int = 0  # 已落库页数（进度回调消费；正式计数仍以校验阶段入库为准）
 
     @property
@@ -115,6 +117,7 @@ class InventoryScanner:
         on_progress: Callable[[dict], None] | None = None,
         routes: list[str] | None = None,
         summary_out: dict | None = None,
+        edit_policy: str = "original",
     ) -> int:
         """执行全量扫描，返回 scan_run.id。终态：COMPLETE/INCOMPLETE/FAILED。
 
@@ -126,7 +129,7 @@ class InventoryScanner:
         多路由单运行：同路由跨页重复仍是协议异常，跨路由重复属预期（同一资产
         可属多个相簿）。
         """
-        ctx = ScanContext()
+        ctx = ScanContext(edit_policy=edit_policy)
         ctx.routes = list(routes) if routes else ["library"]
         # photo_size 按账号解析的数据源：扫描前登记账号（适配器无此方法则忽略）
         set_scan_account = getattr(self.adapter, "set_scan_account", None)
@@ -322,6 +325,8 @@ class InventoryScanner:
                     # 共享 Master 的重复记录只写一次成员关系（复合主键约束）
                     ctx.member_asset_row_ids.add(cloud_asset.id)
                     session.add(ScanAsset(scan_id=ctx.run_id, asset_id=cloud_asset.id))
+                    if asset.confirmed_unedited:
+                        session.add(UneditedAsset(scan_id=ctx.run_id, asset_id=cloud_asset.id))
 
                 for resource in asset.resources:
                     if resource.role == ResourceRole.UNKNOWN:
@@ -343,7 +348,7 @@ class InventoryScanner:
                                 scan_id=ctx.run_id,
                                 asset_id=cloud_asset.id,
                                 resource_id=cloud_resource.id,
-                                required=self.policy.is_required(resource.role),
+                                required=self.policy.is_required(resource.role) or (ctx.edit_policy!="original" and resource.external_resource_key.endswith(":adjusted")),
                             )
                         )
 

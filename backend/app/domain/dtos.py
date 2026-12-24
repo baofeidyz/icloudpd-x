@@ -3,7 +3,7 @@
 规则：
 - 字段缺失 = None（未知）；空字符串/0 不是未知。
 - 临时下载 URL 不是资源身份，只能出现在 download 请求路径上，禁止持久化。
-- checksum 一律附 verified_semantics 标记：算法/编码/字节语义未经审计验证前为 False。
+- checksum 只作记录：iCloud 的校验值不是所交付字节的哈希，不用于任何比对。
 """
 
 from __future__ import annotations
@@ -16,11 +16,10 @@ from .enums import MediaType, ResourceRole
 
 @dataclass(frozen=True, slots=True)
 class CloudChecksum:
-    """云端提供的校验值。verified_semantics=False 时禁止用于强验证（spec §9）。"""
+    """云端提供的校验值，仅作记录。"""
 
     algorithm: str
     value: str
-    verified_semantics: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +49,7 @@ class AssetDTO:
     expected_resource_roles: tuple[str, ...] = ()
     # 上游未确认的关联关系必须保留原始提示，不静默丢弃
     uncategorized_components: tuple[str, ...] = ()
+    confirmed_unedited: bool = False
 
 
 @dataclass(frozen=True, slots=True)

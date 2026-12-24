@@ -74,7 +74,7 @@ def register(app, ctx: ApiContext):
 
     @router.post("/api/v1/migrations/{migration_id}/apply", status_code=202)
     def migration_apply(request: Request, migration_id: str, body: dict | None = None) -> dict:
-        """用户确认后纳管 CONTENT_VERIFIED 候选（只读纳管，不移动/不删除旧文件）。"""
+        """用户确认后纳管候选（只读纳管，不移动/不删除旧文件）。"""
         require_admin(request)
         from backend.app.migration.scanner import LegacyDirectoryScanner
 

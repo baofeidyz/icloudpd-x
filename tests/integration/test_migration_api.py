@@ -52,7 +52,7 @@ def env(tmp_path, monkeypatch):
             semantics=True, checksum=hashlib.sha256(CLOUD_BYTES).hexdigest())
         res(502, "res-heuristic", "IMG_0002.JPG", len(DIFFERENT_BYTES))
 
-    (legacy / "2023" / "01 January" / "IMG_0001.JPG").write_bytes(CLOUD_BYTES)  # CONTENT_VERIFIED
+    (legacy / "2023" / "01 January" / "IMG_0001.JPG").write_bytes(CLOUD_BYTES)  # same bytes as the cloud
     (legacy / "IMG_0002.JPG").write_bytes(DIFFERENT_BYTES)  # HEURISTIC（语义未验证）
     (legacy / "unknown.png").write_bytes(b"no-match")  # UNVERIFIED
 
@@ -81,11 +81,12 @@ def test_preview_scans_and_persists_candidates(env):
     assert body["status"] == "preview_complete"
     assert body["migration_id"].startswith("mig-")
     assert body["counts"]["total_files"] == 3
-    assert body["counts"]["content_verified"] == 1
+    assert body["counts"]["content_verified"] == 0  # iCloud's checksum is never compared
+    assert body["counts"]["matched"] == 2
     assert body["counts"]["unmatched"] == 1
 
     by_path = {c["relative_path"]: c for c in body["candidates"]}
-    assert by_path["2023/01 January/IMG_0001.JPG"]["match_level"] == "CONTENT_VERIFIED"
+    assert by_path["2023/01 January/IMG_0001.JPG"]["match_level"] == "HEURISTIC"
     assert by_path["2023/01 January/IMG_0001.JPG"]["resource_id"] == 501
     assert by_path["IMG_0002.JPG"]["match_level"] == "HEURISTIC"
     assert by_path["unknown.png"]["match_level"] == "UNVERIFIED"
@@ -96,7 +97,17 @@ def test_preview_scans_and_persists_candidates(env):
         assert len(rows) == 3
 
 
-def test_apply_only_content_verified_via_api(env):
+def as_left_by_an_older_version(container, path_suffix):
+    """Mark one stored candidate the way an older version recorded a verified match."""
+    with container.session_factory() as session, session.begin():
+        cand = session.scalar(
+            select(MigrationCandidate).where(MigrationCandidate.relative_path.like(f"%{path_suffix}"))
+        )
+        cand.match_level = "CONTENT_VERIFIED"
+        return cand.id
+
+
+def test_apply_adopts_only_what_an_older_version_verified_via_api(env):
     c, container, legacy = env
     headers = login(c)
     preview = c.post(
@@ -104,19 +115,25 @@ def test_apply_only_content_verified_via_api(env):
     ).json()
     migration_id = preview["migration_id"]
 
+    r = c.post(f"/api/v1/migrations/{migration_id}/apply", json={}, headers=headers)
+    assert r.status_code == 202
+    assert r.json()["applied"] == 0  # nothing from a new preview claims content equality
+
+    as_left_by_an_older_version(container, "IMG_0001.JPG")
     r = c.post(
         f"/api/v1/migrations/{migration_id}/apply", json={}, headers=headers
     )
     assert r.status_code == 202
     body = r.json()
     assert body["status"] == "applied"
-    assert body["applied"] == 1  # 仅 CONTENT_VERIFIED 纳管
+    assert body["applied"] == 1  # only that one; the heuristic match stays where it is
 
     with container.session_factory() as session:
         local_files = session.scalars(select(LocalFile)).all()
         assert len(local_files) == 1
         assert local_files[0].resource_id == 501
-        assert local_files[0].verify_level == "REMOTE_HASH_VERIFIED"
+        # A hash baseline of this file, not a claim that it equals the cloud.
+        assert local_files[0].verify_level == "TRANSFER_VERIFIED"
         # 原文件不移动不删除
         assert (legacy / "2023" / "01 January" / "IMG_0001.JPG").exists()
 
@@ -127,9 +144,7 @@ def test_apply_with_candidate_id_subset(env):
     preview = c.post(
         "/api/v1/migrations/preview", json={"path": str(legacy)}, headers=headers
     ).json()
-    verified_id = next(
-        c["id"] for c in preview["candidates"] if c["match_level"] == "CONTENT_VERIFIED"
-    )
+    verified_id = as_left_by_an_older_version(container, "IMG_0001.JPG")
     # 显式传入全部候选 id —— 仍只有强验证被纳管（T15/T09 语义在 apply 内兜底）
     all_ids = [c["id"] for c in preview["candidates"]]
     r = c.post(

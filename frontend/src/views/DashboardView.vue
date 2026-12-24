@@ -28,7 +28,14 @@ interface ScanRunInfo {
   error_detail: string | null
 }
 
+// 备份预览：三个计数是计划本体，提交时会原样带回校验；其余为仅供参考的估算。
+type EditPreview = {
+  download: number; replace: number; archive: number
+  conflict?: number; bytes?: number; unknown_size?: number; history_bytes?: number; free_bytes?: number | null
+}
+
 interface Status {
+  pending_archive?: number
   completion: {
     complete: boolean
     state_label: string
@@ -168,7 +175,25 @@ async function action(path: string, body?: unknown, successKey?: string) {
 async function startSync(accountId: number | null) {
   syncStarting.value = true
   try {
-    await action('/api/v1/sync/start', accountId != null ? { account_id: accountId } : {})
+    const preview = await api.get<EditPreview>(
+      '/api/v1/sync/preview' + (accountId != null ? '?account_id=' + accountId : ''),
+    )
+    // 替换和归档会动已有文件，冲突需要人工知情：这三种情况先让用户看清再继续。
+    // 空间数字仅供参考（会自行变化），不参与计划的过期校验。
+    const lines = [t('v.check.preview', {
+      n: preview.download, r: preview.replace, a: preview.archive,
+    })]
+    if (preview.download || preview.replace) lines.push(t('v.check.previewSpace', {
+      size: fmtBytes(preview.bytes ?? 0),
+      history: fmtBytes(preview.history_bytes ?? 0),
+      free: preview.free_bytes == null ? '—' : fmtBytes(preview.free_bytes),
+    }))
+    if (preview.unknown_size) lines.push(t('v.check.previewUnknownSize', { n: preview.unknown_size }))
+    if (preview.conflict) lines.push(t('v.check.previewConflicts', { n: preview.conflict }))
+    if ((preview.replace || preview.archive || preview.conflict) && !window.confirm(lines.join('\n'))) return
+    await action('/api/v1/sync/start', { account_id: accountId ?? undefined, preview })
+  } catch (e: any) {
+    error.value = e.message
   } finally {
     syncStarting.value = false
   }
@@ -182,7 +207,7 @@ const syncRunning = computed(() => backupQueueBusy(status.value))
 
 // 「开始备份」门禁：清单里还有文件没在本机才可点（ready）。备份完成（up_to_date）
 // 后禁用，直到一次新扫描再次发现未备份的文件；没有清单（nothing）提示先扫描。
-const startGate = computed(() => backupStartGate(status.value))
+const startGate = computed(() => status.value?.pending_archive && !status.value.scan_in_progress ? 'ready' : backupStartGate(status.value))
 const startHint = computed(() => {
   if (startGate.value === 'scanning') return t('dash.startSyncAfterScan')
   if (startGate.value === 'up_to_date') return t('dash.startUpToDate')
@@ -193,7 +218,7 @@ const startHint = computed(() => {
 })
 
 // 备份完成：队列空闲且最新清单的文件已全部在本机（横幅常驻，解释按钮为何禁用）
-const backupDone = computed(() => backupUpToDate(status.value))
+const backupDone = computed(() => !status.value?.pending_archive && backupUpToDate(status.value))
 
 const firstProblemDetail = computed(() => {
   if (!lastScan.value?.error_detail) return ''
@@ -392,7 +417,7 @@ onMounted(() => {
   throttledRefresh.call()
   // snapshot 覆盖建连与每次断线重连；task/plan 覆盖任务终态与计划生成；
   // scan_progress 覆盖扫描中的逐页进度；scan 终态单独处理（toast 摘要 + 刷新）
-  for (const type of ['snapshot', 'task', 'plan', 'scan_progress']) {
+  for (const type of ['snapshot', 'task', 'plan', 'scan_progress', 'delta']) {
     unsubscribers.push(subscribeEvents(type, throttledRefresh.call))
   }
   unsubscribers.push(
@@ -505,7 +530,7 @@ onUnmounted(() => {
         class="btn"
         type="button"
         :disabled="status.scan_in_progress"
-        @click="action('/api/v1/scans', selectedAccountId != null ? { account_id: selectedAccountId } : {}, 'dash.scanStarted')"
+        @click="action('/api/v1/scans', { account_id: selectedAccountId ?? undefined, mode: 'auto' }, 'dash.scanStarted')"
       >
         <Icon name="scan" :size="15" /> {{ status.scan_in_progress ? t('dash.scanningNow') : t('dash.scanNow') }}
       </button>

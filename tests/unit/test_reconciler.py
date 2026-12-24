@@ -110,6 +110,7 @@ def test_diff_matrix(env):
     # res-version-old 的 v1 文件存在且达标 → VERIFIED（旧版本保留不受新版本影响）
     assert sorted(by_result[DiffResultType.VERIFIED]) == ["res-verified", "res-version-old"]
     assert by_result[DiffResultType.SIZE_MISMATCH] == ["res-size"]
+    assert result_of(plan, 204).task_id is None
     assert by_result[DiffResultType.CORRUPT] == ["res-corrupt"]
     assert by_result[DiffResultType.UNVERIFIED] == ["res-unverified"]
     assert by_result[DiffResultType.VERSION_CHANGED] == ["res-version-old"]
@@ -147,19 +148,6 @@ def test_plan_enqueue_idempotent(env):
     plan2 = rec.build_plan(1)
     ids2 = sorted(r.task_id for r in plan2.results if r.task_id)
     assert ids1 == ids2  # T14：重复计划无重复活动任务
-
-
-def test_strict_mode_requires_verified_checksum(env):
-    from backend.app.reconciliation.reconciler import Reconciler
-
-    # res-verified 只到 TRANSFER_VERIFIED；严格模式要求 REMOTE_HASH_VERIFIED
-    # 而 res-verified 的云端 checksum 语义未验证 → 必须 UNVERIFIED 而非 VERIFIED
-    rec = Reconciler(
-        env["session_factory"], TaskQueue(env["session_factory"]), strict_mode=True
-    )
-    plan = rec.build_plan(1)
-    r = result_of(plan, 202)
-    assert r.result == DiffResultType.UNVERIFIED
 
 
 def test_refuses_failed_scan(env):

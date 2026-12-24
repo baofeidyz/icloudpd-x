@@ -292,32 +292,25 @@ def test_t06_part_leftover_cleaned(env):
     assert list(env["storage"].iterdir()) == []
 
 
-def test_checksum_semantics_gate(env):
-    """T16：云端 checksum 语义未验证 → 只能 TRANSFER_VERIFIED；验证后可 REMOTE_HASH_VERIFIED。"""
+def test_cloud_checksum_is_recorded_but_never_compared(env):
+    """iCloud's checksum is not a hash of the delivered bytes: it can neither raise
+    the level nor condemn the file, whatever it says."""
     from backend.app.persistence.models import CloudResource
 
-    # 资源带 checksum 但 semantics 未验证
-    with env["session_factory"]() as s, s.begin():
-        r = s.get(CloudResource, 301)
-        r.checksum_algorithm = "sha256"
-        r.checksum_value = fake_sha256("res-a", "v1", SIZE)
-        r.checksum_verified_semantics = False
-
-    adapter, queue, downloader = make_pipeline(env)
-    queue.enqueue([301])
-    task_id, token = queue.claim_next()
-    result = downloader.execute(task_id, token)
-    assert result.verify_level == VerifyLevel.TRANSFER_VERIFIED  # 不冒充云端 hash 已验证
-
-    # 语义验证后 → REMOTE_HASH_VERIFIED
-    with env["session_factory"]() as s, s.begin():
-        s.get(CloudResource, 301).checksum_verified_semantics = True
-    queue.manual_retry(task_id)
-    with env["session_factory"]() as s, s.begin():
-        s.get(SyncTask, task_id).next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
-    task_id2, token2 = queue.claim_next()
-    result2 = downloader.execute(task_id2, token2)
-    assert result2.verify_level == VerifyLevel.REMOTE_HASH_VERIFIED
+    for stored in (fake_sha256("res-a", "v1", SIZE), "0" * 64):
+        with env["session_factory"]() as s, s.begin():
+            r = s.get(CloudResource, 301)
+            r.checksum_algorithm = "sha256"
+            r.checksum_value = stored
+            r.checksum_verified_semantics = True  # a legacy row claiming trust
+        adapter, queue, downloader = make_pipeline(env)
+        queue.enqueue([301])
+        task_id, token = queue.claim_next()
+        result = downloader.execute(task_id, token)
+        assert result.final_state == "VERIFIED"
+        assert result.verify_level == VerifyLevel.TRANSFER_VERIFIED
+        with env["session_factory"]() as s, s.begin():
+            s.get(SyncTask, task_id).state = "CANCELLED"
 
 
 def test_path_traversal_rejected(env):

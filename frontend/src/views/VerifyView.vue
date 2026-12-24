@@ -1,148 +1,205 @@
 <script setup lang="ts">
-// 校验报告页：校验在后台执行，状态与最近结果存于后端——
-// 切换页面/重进本页数据不丢（不再只存组件内存）。
-// 按钮名称与仪表盘统一为「重新校验」；本机没有可校验文件时禁用并说明原因。
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { selectedAccountId } from '../accountStore'
 import { api } from '../api'
+import { fmtBytes } from '../bytes'
 import { formatLocalTime } from '../format'
 import { useI18n } from '../i18n'
 import Icon from '../components/Icon.vue'
-import { hasVerifiableFiles, type StatusLike } from '../statusRules'
-
-const { t } = useI18n()
 
 interface Report {
-  checked?: number
-  corrupt?: number
-  missing?: number
-  repair_tasks?: number
+  run_id: number
+  mode: string
+  state: string
+  source: string
+  started_at: string
   finished_at?: string
+  total: number
+  checked: number
+  hashed: number
+  hashed_bytes: number
+  skipped: number
+  promoted: number
+  issues: number
+  repair_tasks: number
+  levels: Record<string, number>
+  details_expired?: boolean
+  account_id: number | null
 }
-
-const report = ref<Report | null>(null)
-const running = ref(false)
-const starting = ref(false)
+interface Finding {
+  id: number
+  path: string
+  kind: string
+  quarantine?: string
+  account_id: number
+  repair_state?: string
+  task_id?: number
+}
+const { t } = useI18n()
+const base = '/api/v1/verifications'
+const mode = ref('full')
+const active = ref<Report | null>(null)
+const selected = ref<Report | null>(null)
+// Only levels that exist today are shown; a report saved by an older version may name another.
+const LEVELS = ['UNVERIFIED', 'SIZE_MATCH', 'TRANSFER_VERIFIED', 'CORRUPT']
+const history = ref<Report[]>([])
+const findings = ref<Finding[]>([])
 const error = ref('')
-const status = ref<StatusLike | null>(null)
-let pollTimer: number | null = null
-
-// 与仪表盘同一判定：本机一个文件都没有时没有可校验对象
-const canVerify = computed(() => hasVerifiableFiles(status.value))
-const lastRunAt = computed(() => (report.value?.finished_at ? formatLocalTime(report.value.finished_at) : ''))
-
-async function loadStatus() {
+const busy = ref(false)
+const kind = ref('')
+const offset = ref(0)
+const historyOffset = ref(0)
+const kinds = ['missing', 'corrupt', 'offline', 'changed', 'read_error', 'quarantine_failed']
+const seconds = (r: Report) => Math.max(0, Math.floor(((r.finished_at ? Date.parse(r.finished_at) : Date.now()) - Date.parse(r.started_at)) / 1000))
+const stats = computed(() => {
+  const r = selected.value
+  return r ? [
+    [t('v.verify.checked'), r.checked + ' / ' + r.total],
+    [t('v.check.hashed'), r.hashed + ' · ' + fmtBytes(r.hashed_bytes)],
+    [t('v.check.skipped'), r.skipped], [t('v.check.promoted'), r.promoted],
+    [t('v.check.issues'), r.issues], [t('v.verify.repairTasks'), r.repair_tasks],
+  ] : []
+})
+let timer: number | undefined
+let disposed = false
+let requestId = 0
+async function details() {
+  const id = ++requestId
+  findings.value = []
+  if (!selected.value?.issues || selected.value.details_expired) return
+  const query = new URLSearchParams({ offset: String(offset.value), limit: '50' })
+  if (kind.value) query.set('kind', kind.value)
+  if (selectedAccountId.value != null) query.set('account_id', String(selectedAccountId.value))
   try {
-    const s = await api.get<{ running: boolean; report: Report | null }>('/api/v1/verifications')
-    running.value = s.running
-    if (s.report) report.value = s.report
-    if (s.running) startPolling()
-    else stopPolling()
-  } catch {
-    /* 状态读取失败静默（页面其余部分可用） */
-  }
-  try {
-    status.value = await api.get<StatusLike>('/api/v1/status')
-  } catch {
-    /* 读取失败按"不可校验"处理，按钮禁用 */
-  }
+    const rows = await api.get<Finding[]>(base + '/' + selected.value.run_id + '/findings?' + query)
+    if (id === requestId) findings.value = rows
+  } catch (e: any) { error.value = e.message }
 }
-
-function startPolling() {
-  if (pollTimer !== null) return
-  pollTimer = window.setInterval(async () => {
-    try {
-      const s = await api.get<{ running: boolean; report: Report | null }>('/api/v1/verifications')
-      running.value = s.running
-      if (s.report) report.value = s.report
-      if (!s.running) stopPolling()
-    } catch {
-      /* 轮询错误忽略 */
+function choose(row: Report | null) {
+  selected.value = row
+  offset.value = 0
+  kind.value = ''
+  void details()
+}
+async function loadHistory() {
+  history.value = await api.get<Report[]>(base + '/history?offset=' + historyOffset.value)
+}
+async function refresh(initial = false) {
+  window.clearTimeout(timer)
+  try {
+    const s = await api.get<{running: boolean; active_run: Report | null; report: Report | null}>(base)
+    const previous = active.value
+    active.value = s.running ? s.active_run : null
+    if (initial || !s.running) {
+      await loadHistory()
+      if (initial || previous?.source !== 'index') choose(s.report)
     }
-  }, 2000)
-}
-
-function stopPolling() {
-  if (pollTimer !== null) {
-    clearInterval(pollTimer)
-    pollTimer = null
-  }
-}
-
-async function runVerify() {
-  starting.value = true
-  error.value = ''
-  try {
-    const r = await api.post<{ status: string; report?: Report | null }>('/api/v1/verifications')
-    if (r.report) report.value = r.report
-    // 后端返回 {status: 'scheduled'|'running', checked, ...}：running 状态表示
-    // 校验已在进行中（重入幂等返回），同样要置位并启动轮询
-    if (r.status === 'scheduled' || r.status === 'running') {
-      running.value = true
-      startPolling()
-    }
+    error.value = ''
+    if (s.running && !disposed) timer = window.setTimeout(refresh, 1500)
   } catch (e: any) {
     error.value = e.message
-  } finally {
-    starting.value = false
+    if (!disposed) timer = window.setTimeout(() => refresh(true), 5000)
   }
 }
-
-async function exportJson() {
-  const s = await api.get('/api/v1/status')
-  const blob = new Blob([JSON.stringify(s, null, 2)], { type: 'application/json' })
-  const a = document.createElement('a')
-  a.href = URL.createObjectURL(blob)
-  a.download = `iCloudPD-X-report-${new Date().toISOString().slice(0, 10)}.json`
-  a.click()
-  URL.revokeObjectURL(a.href)
+async function start() {
+  busy.value = true
+  error.value = ''
+  try {
+    await api.post(base, { mode: mode.value, account_id: selectedAccountId.value })
+    historyOffset.value = 0
+    await refresh(true)
+  } catch (e: any) { error.value = e.message }
+  finally { busy.value = false }
 }
-
-onMounted(loadStatus)
-onUnmounted(stopPolling)
+watch([kind, selectedAccountId], () => { offset.value = 0; void details() })
+onMounted(() => refresh(true))
+onUnmounted(() => { disposed = true; window.clearTimeout(timer) })
 </script>
 
 <template>
   <h1>{{ t('v.verify.title') }}</h1>
   <div class="page-sub">{{ t('v.verify.subtitle') }}</div>
-  <div v-if="error" class="error-box" style="margin-top: 1rem">{{ error }}</div>
-
-  <div class="actions" style="margin: 1.1rem 0">
-    <button
-      type="button"
-      class="btn primary"
-      :disabled="running || starting || !canVerify"
-      :title="canVerify || running ? undefined : t('dash.reverifyNoneHint')"
-      @click="runVerify"
-    >
-      <Icon name="verify" :size="15" />
-      {{ running || starting ? t('v.verify.verifying') : t('v.verify.verifyNow') }}
+  <div v-if="error" class="error-box" role="alert">{{ error }}</div>
+  <div class="actions controls">
+    <select v-model="mode" class="btn" :aria-label="t('v.verify.title')" :disabled="!!active">
+      <option value="full">{{ t('v.check.full') }}</option>
+      <option value="fast">{{ t('v.check.fast') }}</option>
+    </select>
+    <button class="btn primary" :disabled="busy || !!active" @click="start">
+      <Icon name="verify" :size="15" />{{ t(active ? 'v.verify.verifying' : 'v.verify.verifyNow') }}
     </button>
-    <button type="button" class="btn" @click="exportJson">{{ t('v.verify.exportJson') }}</button>
   </div>
-
-  <!-- 空态 / 上次校验信息：未跑过、进行中、已有结果三种状态都明确可见 -->
-  <div v-if="running" class="notice" role="status">{{ t('v.verify.running') }}</div>
-  <div v-else-if="!report" class="empty-state" style="margin-top: 0.6rem">
-    <b>{{ t('v.verify.neverRunTitle') }}</b>
-    <span>{{ t('v.verify.neverRun') }}</span>
-  </div>
-
-  <p class="notice" style="margin-top: 1rem">
-    {{ t('v.verify.notice') }}
-  </p>
-
-  <template v-if="report">
-    <h2 class="section">
-      {{ t('v.verify.reportTitle') }}
-      <span v-if="lastRunAt" style="font-weight: 400">· {{ t('v.verify.lastRun', { time: lastRunAt }) }}</span>
-    </h2>
+  <section v-if="active" class="glass panel" role="status">
+    #{{ active.run_id }} · {{ t('v.check.' + active.mode) }} · {{ active.checked }} / {{ active.total }} · {{ fmtBytes(active.hashed_bytes) }} · {{ seconds(active) }} s
+    <progress :value="active.checked" :max="active.total || 1" />
+  </section>
+  <div v-if="!selected && !active" class="empty-state">{{ t('v.verify.neverRunTitle') }}</div>
+  <template v-if="selected">
+    <h2 class="section">#{{ selected.run_id }} · {{ t('v.check.' + selected.state) }} · {{ t('v.check.' + selected.mode) }}</h2>
     <div class="glass panel">
-      <div style="display: flex; flex-direction: column; gap: 0.6rem; font-size: 0.85rem">
-        <div style="display: flex"><span style="color: var(--text-dim)">{{ t('v.verify.checked') }}</span><span style="margin-left: auto">{{ report.checked }}</span></div>
-        <div style="display: flex"><span style="color: var(--text-dim)">{{ t('v.verify.corrupt') }}</span><span style="margin-left: auto">{{ report.corrupt }}{{ t('v.verify.corruptSuffix') }}</span></div>
-        <div style="display: flex"><span style="color: var(--text-dim)">{{ t('v.verify.missing') }}</span><span style="margin-left: auto">{{ report.missing }}</span></div>
-        <div style="display: flex"><span style="color: var(--text-dim)">{{ t('v.verify.repairTasks') }}</span><span style="margin-left: auto">{{ report.repair_tasks }}</span></div>
+      <div class="stamp">{{ formatLocalTime(selected.started_at) }} · {{ seconds(selected) }} s · {{ t('v.check.' + selected.source) }}
+        <span v-if="selected.account_id"> · {{ t('auth.accountNo', { id: selected.account_id }) }}</span>
+      </div>
+      <div class="metrics">
+        <div v-for="([label, value], i) in stats" :key="i">
+          <small>{{ label }}</small><strong :class="{ problem: i === 4 && selected.issues }">{{ value }}</strong>
+        </div>
+      </div>
+      <div class="levels">
+        <span v-for="key in LEVELS.filter(k => k in (selected?.levels ?? {}))" :key="key" :data-testid="'level-' + key">{{ t('v.check.' + key) }} · {{ selected.levels[key] }}</span>
+      </div>
+      <div class="actions">
+        <a v-for="fmt in ['json','csv']" :key="fmt" class="btn" :href="base + '/' + selected.run_id + '/export?format=' + fmt" download>{{ fmt.toUpperCase() }} ↓</a>
       </div>
     </div>
+    <div v-if="selected.details_expired" class="notice">{{ t('v.check.expired') }}</div>
+    <template v-else-if="selected.issues">
+      <h2 class="section">{{ t('v.check.issues') }}</h2>
+      <div class="glass panel">
+        <select v-model="kind" class="btn" :aria-label="t('v.check.issues')">
+          <option value="">{{ t('v.check.all') }}</option>
+          <option v-for="k in kinds" :key="k" :value="k">{{ t('v.check.' + k) }}</option>
+        </select>
+        <div class="row" v-for="item in findings" :key="item.id">
+          <span class="problem">{{ t('v.check.' + item.kind) }}</span>
+          <span>{{ item.path }} <small v-if="item.quarantine">→ {{ item.quarantine }}</small></span>
+          <span>{{ t('auth.accountNo', {id:item.account_id}) }} <small v-if="item.task_id">#{{ item.task_id }} {{ item.repair_state }}</small></span>
+        </div>
+        <div class="actions controls">
+          <button class="btn" :disabled="!offset" @click="offset -= 50; details()">{{ t('v.cleanup.prev') }}</button>
+          <button class="btn" :disabled="findings.length < 50" @click="offset += 50; details()">{{ t('v.cleanup.next') }}</button>
+        </div>
+      </div>
+    </template>
   </template>
+  <h2 v-if="history.length" class="section">{{ t('v.check.history') }}</h2>
+  <div v-if="history.length || historyOffset" class="glass panel">
+    <button v-for="r in history" :key="r.run_id" class="row" :class="{chosen: r.run_id === selected?.run_id}" :disabled="r.state === 'RUNNING'" @click="choose(r)">
+      <span>#{{ r.run_id }} · {{ formatLocalTime(r.started_at) }}</span>
+      <span>{{ t('v.check.' + r.source) }} · {{ t('v.check.' + r.state) }} · {{ seconds(r) }} s</span>
+      <span :class="{problem:r.issues}">{{ t('v.check.issues') }} {{ r.issues }}</span>
+    </button>
+    <div class="actions controls">
+      <button class="btn" :disabled="!historyOffset" @click="historyOffset -= 20; loadHistory()">{{ t('v.cleanup.prev') }}</button>
+      <button class="btn" :disabled="history.length < 20" @click="historyOffset += 20; loadHistory()">{{ t('v.cleanup.next') }}</button>
+    </div>
+  </div>
 </template>
+
+<style scoped>
+.controls { margin: 1rem 0; flex-wrap: wrap }
+progress { width:100%; accent-color:var(--accent); display:block; margin-top:.65rem }
+.metrics { display:grid; gap:1rem; grid-template-columns:repeat(auto-fit,minmax(155px,1fr)); margin:1.25rem 0 }
+strong,small { display:block }
+strong { font-size:1.08rem; margin-top:.3rem; font-variant-numeric:tabular-nums }
+small,.stamp { color:var(--text-dim); font-size:.82rem }
+.levels { display:flex; gap:.6rem 1rem; flex-wrap:wrap; font-size:.8rem; padding:1rem 0; border-top:1px solid var(--track) }
+.problem { color:var(--bad) }
+.row { width:100%; display:flex; gap:1rem; justify-content:space-between; align-items:center; text-align:left; padding:.85rem 1rem; font:inherit; font-size:.83rem; color:inherit; border:0; border-bottom:1px solid var(--track); background:none; border-radius:14px; overflow-wrap:anywhere }
+/* History entries are pills, not a divided list: no rule between them, room around each. */
+button.row { cursor:pointer; border-bottom:0 }
+button.row + button.row { margin-top:.55rem }
+button.row:disabled { cursor:default }
+button.row:hover:not(:disabled),.chosen { background:var(--run-bg); color:var(--accent) }
+@media (max-width:600px) { .metrics { grid-template-columns:1fr 1fr } .row { flex-direction:column; align-items:start; gap:.3rem } }
+</style>

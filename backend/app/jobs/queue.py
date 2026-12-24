@@ -276,6 +276,28 @@ class TaskQueue:
         self._end_attempt(task_id, "FAILED", ErrorCode.AUTH_REQUIRED)
         return True
 
+    def mark_cancelled(
+        self, task_id: int, lease_token: str, error_code: ErrorCode, error_message: str
+    ) -> bool:
+        """目标已被取代且租约仍属本 worker → CANCELLED：不重试，也不计为失败。"""
+        with self.session_factory() as session, session.begin():
+            task = session.get(SyncTask, task_id)
+            if task is None or task.lease_token != lease_token:
+                return False
+            current = SyncTaskState(task.state)
+            if current in (SyncTaskState.DOWNLOADING, SyncTaskState.VERIFYING):
+                task.state = transition_task(current, SyncTaskState.CANCELLED).value
+            elif current is not SyncTaskState.CANCELLED:
+                return False
+            task.lease_token = None
+            task.lease_until = None
+            task.next_attempt_at = None
+            task.last_error_code = error_code.value
+            task.last_error_message = error_message
+        self._publish_task(task_id, SyncTaskState.CANCELLED.value, error_code.value)
+        self._end_attempt(task_id, "CANCELLED", error_code)
+        return True
+
     def manual_retry(self, task_id: int) -> bool:
         """手动重试：FAILED/VERIFIED(missing/corrupt)/CANCELLED → PENDING。"""
         with self.session_factory() as session, session.begin():

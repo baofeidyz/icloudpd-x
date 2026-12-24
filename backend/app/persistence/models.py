@@ -153,6 +153,7 @@ class CloudResource(Base):
     expected_size: Mapped[int | None] = mapped_column(Integer)
     checksum_algorithm: Mapped[str | None] = mapped_column(String(64))
     checksum_value: Mapped[str | None] = mapped_column(String(255))
+    # Legacy column: nothing compares a cloud checksum any more, so it stays False.
     checksum_verified_semantics: Mapped[bool] = mapped_column(Boolean, default=False)
     metadata_json: Mapped[str | None] = mapped_column(Text)
 
@@ -300,3 +301,59 @@ class CleanupClaim(Base):
     )
     asset_id: Mapped[int] = mapped_column(ForeignKey("cloud_asset.id"), primary_key=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), server_default=func.now())
+
+
+class VerificationRun(Base):
+    __tablename__ = "verification_run"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source: Mapped[str]
+    state: Mapped[str]
+    summary: Mapped[str] = mapped_column(Text)
+
+
+class VerificationFinding(Base):
+    __tablename__ = "verification_finding"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("verification_run.id"), index=True)
+    account_id: Mapped[int]
+    kind: Mapped[str]
+    relative_path: Mapped[str]
+    quarantine: Mapped[str | None]
+    task_id: Mapped[int | None]
+
+
+class LibraryCursor(Base):
+    __tablename__ = "library_cursor"
+    library_id: Mapped[int] = mapped_column(ForeignKey("library.id"), primary_key=True)
+    run_id: Mapped[int]
+    scope_hash: Mapped[str]
+    token_ref: Mapped[str]
+    checked_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    full_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    mode: Mapped[str]
+    changes: Mapped[int]
+
+
+class EditCommit(Base):
+    """Only files with a completed commit are eligible for in-place replacement."""
+
+    __tablename__ = "edit_commit"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    root_id: Mapped[int]
+    resource_id: Mapped[int] = mapped_column(index=True)
+    relative_path: Mapped[str]
+    digest: Mapped[str]
+    size: Mapped[int]
+    old_id: Mapped[int | None]
+    archive: Mapped[str | None]
+    state: Mapped[str]
+
+
+class UneditedAsset(Base):
+    """Only affirmative render-state evidence permits reversible retirement."""
+
+    __tablename__ = "unedited_asset"
+    scan_id: Mapped[int] = mapped_column(
+        ForeignKey("scan_run.id", ondelete="CASCADE"), primary_key=True
+    )
+    asset_id: Mapped[int] = mapped_column(ForeignKey("cloud_asset.id"), primary_key=True)

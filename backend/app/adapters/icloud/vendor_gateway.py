@@ -30,7 +30,16 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
-from backend.app.adapters.base import AdapterError
+from backend.app.adapters.base import (
+    AdapterError,
+    AuthRequiredError,
+    PaginationProtocolError,
+    RateLimitedError,
+)
+from backend.app.adapters.icloud.login_errors import (
+    KIND_AUTH_REQUIRED,
+    classify_upstream_exception,
+)
 from backend.app.domain.enums import ResourceRole
 
 logger = logging.getLogger(__name__)
@@ -278,6 +287,24 @@ def backup_versions(
                 download_prefix=str(size_key),
             )
         )
+    if config_sizes and "adjusted" in config_sizes:
+        fields = asset_record_of(photo_asset).get("fields") or {}
+        if not is_video and any(v.size_key == "adjusted" for v in out):
+            # A master-only JPEG may be a preview. Edited copies must belong to the asset.
+            if not (((fields.get("resJPEGFullRes") or {}).get("value")) or {}).get("downloadURL"):
+                out = [v for v in out if v.size_key != "adjusted"]
+        value = (fields.get("resVidFullRes") or {}).get("value") or {}
+        if is_video and value.get("downloadURL"):
+            out.append(
+                VendorVersion(
+                    "adjusted",
+                    ResourceRole.EDITED_VIDEO,
+                    value["downloadURL"],
+                    value.get("size"),
+                    value.get("fileChecksum"),
+                    "resVidFull",
+                )
+            )
     return out
 
 
@@ -368,12 +395,33 @@ def _require_cleanup(condition: bool) -> None:
         raise AdapterError("CLEANUP_REJECTED", "cloud backup evidence unavailable or stale")
 
 
+def primary_library(photos: Any) -> Any:
+    """The personal library, chosen by name. Never the first zone in the list.
+
+    zones/list has no stable order: on accounts with a shared library the
+    SharedSync zone has been observed first, and taking the first entry would
+    enumerate the shared library as if it were the personal one.
+    """
+    libraries = photos.private_libraries
+    zone = str((getattr(photos, "zone_id", None) or {}).get("zoneName") or "")
+    if zone and zone in libraries:
+        return libraries[zone]
+    personal = {n: lib for n, lib in libraries.items() if not str(n).startswith("SharedSync-")}
+    named = {n: lib for n, lib in personal.items() if str(n).startswith("PrimarySync")}
+    if len(named) == 1:
+        return next(iter(named.values()))
+    if len(personal) == 1:
+        return next(iter(personal.values()))
+    raise PaginationProtocolError(
+        "PAGINATION_INCOMPLETE", "personal library zone is missing or ambiguous"
+    )
+
+
 def _cleanup_library(photos: Any, route: str) -> Any:
     """解析单个 zone，不允许全库搜索或将共享库请求落到主库。"""
     private = photos.private_libraries
     if route in ("library", "primary-library"):
-        # Match _get_primary_album but reject an ambiguous ordering.
-        library = next(iter(private.values()))
+        library = primary_library(photos)
         _require_cleanup(library is photos and library.zone_id["zoneName"].startswith("PrimarySync"))
     else:
         prefix, _, name = route.partition(":")
@@ -442,7 +490,9 @@ def _verify_cleanup_bytes(
         is_video=photo.item_type == AssetItemType.MOVIE,
         config_sizes=frozenset(spec.role_key for spec in VERSION_SPECS),
     )
-    remote = {f"{photo.id}:{v.role.value}:{v.size_key}": v for v in versions}
+    remote = {resource_identity(photo.id, asset["recordName"], v): v for v in versions}
+    if "resVidFullRes" in asset["fields"] and photo.item_type == AssetItemType.MOVIE:
+        _require_cleanup(any(v.size_key == "adjusted" for v in versions))
     roles = {v.role for v in versions}
     _require_cleanup(bool(roles & {ResourceRole.ORIGINAL_IMAGE, ResourceRole.ORIGINAL_VIDEO}))
     # 即使扫描偏好关闭 Live Photo 或备选原片，也不能遗漏；字段残缺同样拒绝。
@@ -486,7 +536,7 @@ def move_to_recently_deleted(
         _require_cleanup(key == account_key and bool(asset_id))
         library = _cleanup_library(service.photos, route)
         _require_cleanup(library.session is service.session)
-        (master_id,) = {k.rsplit(":", 2)[0] for k in resources}
+        (master_id,) = {k.rsplit(":", 2)[0] for k in resources if not k.endswith(":adjusted")}
         _require_cleanup(bool(master_id))
         asset, master = _cleanup_pair(library, asset_id, master_id)
         _verify_cleanup_bytes(library, asset, master, resources)
@@ -514,6 +564,218 @@ def move_to_recently_deleted(
         _require_cleanup(result["fields"]["isDeleted"]["value"] == 1)
     except Exception:
         raise AdapterError("CLEANUP_UNCERTAIN", "cloud removal not confirmed") from None
+
+
+class RebuildRequired(Exception):
+    """No safe delta projection can be constructed.
+
+    The message names the shape of the response that forced a full scan. It is a
+    fixed description plus at most a CloudKit record type: never an identifier.
+    """
+
+    # Kinds the interface can name without parsing the sentence.
+    TOKEN, ZONE, RECORDS, VOLUME, MALFORMED = "token", "zone", "records", "volume", "malformed"
+
+    def __init__(self, reason: str = "change stream could not be read", kind: str = RECORDS) -> None:
+        super().__init__(reason)
+        self.kind = kind
+
+
+MAX_DELTA_PAGES = 100
+# A day of uploads is a few thousand records. The bound keeps one replay in
+# memory and in one transaction; beyond it a full enumeration is the cheaper way.
+MAX_DELTA_RECORDS = 20000
+
+
+# Vendor sessions raise on 421/450 and on error bodies before a caller can inspect
+# them. Classify by code only: messages may carry account or request details.
+_ZONE_REBUILD_CODES = frozenset({"CHANGE_TOKEN_EXPIRED", "SYNC_TOKEN_EXPIRED", "ZONE_NOT_FOUND"})
+_ZONE_AUTH_CODES = frozenset(
+    {"401", "403", "421", "450", "AUTHENTICATION_FAILED", "ACCESS_DENIED"}
+)
+# Apple's throttling code name is unverified; HTTP 429 is the documented signal.
+_ZONE_LIMIT_CODES = frozenset({"429", "TOO_MANY_REQUESTS", "LIMIT_EXCEEDED"})
+
+
+def _zone_status(response):
+    return str(getattr(response, "status_code", "") or "")
+
+
+def _zone_error(code, retry_after=None):
+    if code in _ZONE_REBUILD_CODES:
+        raise RebuildRequired("change token expired or zone missing", RebuildRequired.TOKEN) from None
+    if code in _ZONE_AUTH_CODES:
+        raise AuthRequiredError("AUTH_REQUIRED", "zone session rejected") from None
+    if code in _ZONE_LIMIT_CODES:
+        raise RateLimitedError(retry_after)
+    raise AdapterError("ZONE_UNAVAILABLE", "zone read failed") from None
+
+
+def _retry_after(response):
+    headers = getattr(response, "headers", None) or {}
+    value = headers.get("Retry-After")
+    return int(value) if value and str(value).isdigit() else None
+
+
+def _zone_read(library, path, payload):
+    try:
+        response = library.session.post(
+            f"{library.service_endpoint}/{path}",
+            data=json.dumps(payload),
+            headers={"Content-Type": "text/plain"},
+            timeout=60,
+            allow_redirects=False,
+        )
+    except Exception as exc:  # noqa: BLE001 —— 归一为 AdapterError 子类，不透传上游文案
+        code = str(getattr(exc, "code", "") or "")
+        if classify_upstream_exception(exc) == KIND_AUTH_REQUIRED or code:
+            # A recognised upstream failure: its text may name the account or request.
+            try:
+                _zone_error(code)
+            except AdapterError as mapped:
+                raise mapped from None
+        raise AdapterError("ZONE_UNAVAILABLE", "zone read failed") from exc
+    if _zone_status(response) != "200":
+        _zone_error(_zone_status(response), _retry_after(response))
+    return response.json()["zones"]
+
+
+def zone_checkpoint(photos, route):
+    library = _cleanup_library(photos, route)
+    zones = _zone_read(library, "zones/list", {})
+    matches = [
+        x
+        for x in zones
+        if x.get("zoneID", {}).get("zoneName") == library.zone_id["zoneName"]
+        and x.get("syncToken")
+        and not x.get("deleted")
+        and not x.get("serverErrorCode")
+    ]
+    if len(matches) != 1:
+        raise RebuildRequired("zone missing or ambiguous in the zone list", RebuildRequired.ZONE)
+    return {"endpoint": library.service_endpoint, "id": matches[0]["zoneID"]}, matches[0][
+        "syncToken"
+    ]
+
+
+def read_changes(library, zone, token):
+    """Keep only the last change for each record. An empty page can be non-terminal."""
+    seen = {token}
+    records = {}
+    if library.service_endpoint != zone["endpoint"] or not token:
+        raise RebuildRequired("zone moved to another endpoint or token missing", RebuildRequired.TOKEN)
+    for page in range(1, MAX_DELTA_PAGES + 1):
+        request = {"zoneID": zone["id"], "syncToken": token, "resultsLimit": 200}
+        results = _zone_read(library, "changes/zone", {"zones": [request], "resultsLimit": 200})
+        if len(results) != 1:
+            raise RebuildRequired("change response did not describe the requested zone", RebuildRequired.MALFORMED)
+        result = results[0]
+        code = result.get("serverErrorCode") or result.get("error")
+        if code:
+            _zone_error(code)
+        if (
+            result.get("zoneID") != zone["id"]
+            or not result.get("syncToken")
+            or type(result.get("moreComing")) is not bool
+        ):
+            raise RebuildRequired("malformed change page", RebuildRequired.MALFORMED)
+        for record in result["records"]:
+            if record.get("serverErrorCode") or not record.get("recordName"):
+                raise RebuildRequired("a changed record came back with an error", RebuildRequired.RECORDS)
+            records[record["recordName"]] = record
+        token = result["syncToken"]
+        if len(records) > MAX_DELTA_RECORDS:
+            raise RebuildRequired(f"more than {MAX_DELTA_RECORDS} changed records in one window", RebuildRequired.VOLUME)
+        if not result["moreComing"]:
+            if result["records"] and token in seen:
+                raise RebuildRequired("change token repeated before the last page", RebuildRequired.TOKEN)
+            return records, token, page
+        if token in seen:
+            raise RebuildRequired("change token made no progress between pages", RebuildRequired.TOKEN)
+        seen.add(token)
+    raise RebuildRequired(f"more than {MAX_DELTA_PAGES} change pages in one window", RebuildRequired.VOLUME)
+
+
+# Records that cannot change which photos exist or what their bytes are. They are
+# counted by the page and otherwise left alone. Each name was observed in a real
+# change stream: people, memories and albums in a personal library; the shared
+# library's own quota and its CPLLibraryInfo settings record in a shared one.
+# A type that is not listed here forces a full scan rather than a guess.
+IGNORED_RECORD_TYPES = frozenset(
+    {
+        "CPLPerson",
+        "CPLMemory",
+        "CPLAlbum",
+        "CPLMaster",
+        "CPLSharedLibraryQuota",
+        "CPLLibraryInfo",
+    }
+)
+
+
+def changed_photos(photos, route, zone, token):
+    library = _cleanup_library(photos, route)
+    records, token, pages = read_changes(library, zone, token)
+    masters = {k: v for k, v in records.items() if v.get("recordType") == "CPLMaster"}
+    pairs = {}
+    removed = set()
+    referenced = set()
+    for key, record in records.items():
+        kind = record.get("recordType")
+        if kind in IGNORED_RECORD_TYPES:
+            continue
+        # A tombstone without a type can be a shared master. Never infer its ownership.
+        if kind != "CPLAsset":
+            raise RebuildRequired(f"record of type {kind or 'unknown'} is not an asset", RebuildRequired.RECORDS)
+        # CloudKit may clear a field with a null value; treat it as absent.
+        fields = record.get("fields") or {}
+        if record.get("deleted") or any(
+            (fields.get(k) or {}).get("value") for k in ("isDeleted", "isHidden", "isExpunged")
+        ):
+            removed.add(key)
+            continue
+        mid = ((fields.get("masterRef") or {}).get("value") or {}).get("recordName")
+        if (
+            not mid
+            or not record.get("recordChangeTag")
+            or (fields.get("assetDate") or {}).get("value") is None
+        ):
+            raise RebuildRequired("asset record without its master reference or change tag", RebuildRequired.RECORDS)
+        referenced.add(mid)
+        pairs[key] = mid
+    if set(masters) - referenced:
+        raise RebuildRequired("master changed without any asset that uses it", RebuildRequired.RECORDS)
+    missing = list(referenced - set(masters))
+    for start in range(0, len(missing), 100):
+        batch = missing[start : start + 100]
+        fetched = _cleanup_records(
+            library,
+            "lookup",
+            {"records": [{"recordName": k, "recordType": "CPLMaster"} for k in batch]},
+        )
+        for master in fetched:
+            if master.get("recordType") != "CPLMaster" or master.get("recordName") not in batch:
+                raise RebuildRequired("master lookup returned a different record", RebuildRequired.RECORDS)
+            masters[master["recordName"]] = master
+    out = []
+    for key, mid in pairs.items():
+        master = masters.get(mid, {})
+        master_fields = master.get("fields") or {}
+        if master.get("deleted") or not {
+            "resOriginalRes",
+            "filenameEnc",
+            "itemType",
+        } <= master_fields.keys():
+            raise RebuildRequired("master record is deleted or incomplete", RebuildRequired.RECORDS)
+        if any(master_fields.get(k) is None for k in ("resOriginalRes", "filenameEnc", "itemType")):
+            raise RebuildRequired("master record is deleted or incomplete", RebuildRequired.RECORDS)
+        out.append(new_photo_asset(master, records[key]))
+    return out, removed, token, pages
+
+
+def resource_identity(master, asset, version):
+    identity = f"{master}@{asset}" if version.size_key == "adjusted" else master
+    return f"{identity}:{version.role.value}:{version.size_key}"
 
 
 def preview_version(photos, route, asset_id, resource_key, video):

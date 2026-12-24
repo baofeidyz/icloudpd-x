@@ -152,14 +152,14 @@ def test_rotation_wraps_around_when_anchor_is_at_tail(env):
     assert sum(checked_counts) >= total
 
 
-def test_trigger_scrub_reentry_guard(tmp_path):
+def test_trigger_scrub_reentry_guard(tmp_path,monkeypatch):
     """scrub 防重入唯一入口回归：后台运行期间，调度器/Telegram 的同步入口
     （trigger_scrub）与 WebUI 后台入口幂等返回 running，绝不并发第二个 run
     （并发会交错同一 _anchor 键集游标，产生重复修复任务）。"""
     import threading
     import time
-    from types import SimpleNamespace
 
+    from backend.app.downloads import reports
     from backend.app.service import ServiceContainer
 
     container = ServiceContainer(db_url=f"sqlite+pysqlite:///{tmp_path/'scrub-guard.db'}")
@@ -167,13 +167,15 @@ def test_trigger_scrub_reentry_guard(tmp_path):
     started = threading.Event()
     entries: list[int] = []
 
-    def _slow_run():
+    def _slow_run(scrub,factory,data):
         entries.append(1)
         started.set()
         release.wait(5)
-        return SimpleNamespace(checked=3, promoted=0, corrupt=[], missing_on_disk=[], repair_task_ids=[])
+        data.update(checked=3, total=3)
+        reports.save(factory, data, "SUCCEEDED")
+        return data
 
-    container.scrub = SimpleNamespace(run=_slow_run)
+    monkeypatch.setattr(reports,"run",_slow_run)
 
     bg = container.trigger_scrub_background()
     assert bg["status"] == "scheduled"
@@ -236,34 +238,21 @@ def test_indexed_file_promoted_to_transfer_verified(indexed_env):
         assert lf.state == LocalFileState.ACTIVE.value
 
 
-def test_indexed_file_promoted_with_trusted_checksum_to_remote_hash(indexed_env):
-    """云端可信 checksum 一致 → 升级到 REMOTE_HASH_VERIFIED。"""
+@pytest.mark.parametrize("recorded", [hashlib.sha256(CONTENT).hexdigest(), hashlib.sha256(b"DIFFERENT").hexdigest()])
+def test_recorded_cloud_checksum_changes_nothing(indexed_env, recorded):
+    """The first hash is the baseline whatever the cloud value says: a matching one
+    does not raise the level, a different one does not condemn the file."""
     with Session(indexed_env["engine"]) as s, s.begin():
         res = s.get(CloudResource, 401)
         res.checksum_algorithm = "sha256"
-        res.checksum_value = hashlib.sha256(CONTENT).hexdigest()
-        res.checksum_verified_semantics = True
+        res.checksum_value = recorded
+        res.checksum_verified_semantics = True  # a legacy row claiming trust
     report = ScrubService(indexed_env["session_factory"], TaskQueue(indexed_env["session_factory"])).run()
-    assert report.promoted == 1
-    with Session(indexed_env["engine"]) as s:
-        assert s.get(LocalFile, 1).verify_level == VerifyLevel.REMOTE_HASH_VERIFIED.value
-
-
-def test_indexed_file_checksum_mismatch_quarantined(indexed_env):
-    """可信 checksum 不一致（名+大小同、内容不同）→ CORRUPT + 隔离 + 修复任务。"""
-    with Session(indexed_env["engine"]) as s, s.begin():
-        res = s.get(CloudResource, 401)
-        res.checksum_algorithm = "sha256"
-        res.checksum_value = hashlib.sha256(b"DIFFERENT").hexdigest()
-        res.checksum_verified_semantics = True
-    report = ScrubService(indexed_env["session_factory"], TaskQueue(indexed_env["session_factory"])).run()
-    assert report.corrupt == [1]
-    assert report.promoted == 0
-    assert report.repair_task_ids
+    assert (report.promoted, report.corrupt, report.repair_task_ids) == (1, [], [])
     with Session(indexed_env["engine"]) as s:
         lf = s.get(LocalFile, 1)
-        assert lf.state == LocalFileState.QUARANTINED.value
-        assert lf.verify_level == VerifyLevel.CORRUPT.value
+        assert (lf.verify_level, lf.state) == (VerifyLevel.TRANSFER_VERIFIED.value, "ACTIVE")
+    assert (indexed_env["storage"] / "indexed.jpg").read_bytes() == CONTENT
 
 
 def test_indexed_file_size_changed_since_index_quarantined(indexed_env):
@@ -305,3 +294,50 @@ def test_trusted_checksum_of_other_algorithm_is_not_compared(indexed_env):
     assert report.promoted == 1
     with Session(indexed_env["engine"]) as s:
         assert s.get(LocalFile, 1).verify_level == VerifyLevel.TRANSFER_VERIFIED.value
+
+
+def test_full_report_hashes_past_batch_boundary(env):
+    import os
+
+    from backend.app.downloads import reports
+
+    sf = env["session_factory"]
+    with sf() as s, s.begin():
+        for i in range(1001):
+            path = env["storage"] / f"{i}.jpg"
+            path.write_bytes(CONTENT)
+            s.add(
+                LocalFile(
+                    resource_id=401,
+                    storage_root_id=1,
+                    relative_path=path.name,
+                    sha256=hashlib.sha256(CONTENT).hexdigest(),
+                    size_bytes=len(CONTENT),
+                    state="ACTIVE",
+                    mtime_ns=path.stat().st_mtime_ns,
+                    verify_level="TRANSFER_VERIFIED",
+                )
+            )
+    stamp = path.stat().st_mtime_ns
+    path.write_bytes(b"B" * len(CONTENT))
+    os.utime(path, ns=(stamp, stamp))
+    scrub = ScrubService(sf, TaskQueue(sf))
+    fast = reports.run(scrub, sf, reports.begin(sf, "manual", "fast"))
+    assert fast["skipped"] == 1001 and fast["hashed"] == 0
+    full = reports.run(scrub, sf, reports.begin(sf, "manual", "full"))
+    assert full["checked"] == full["hashed"] == 1001
+    assert full["corrupt"] == full["issues"] == 1
+
+
+def test_quarantine_error_not_repaired(env, monkeypatch):
+    from pathlib import Path
+
+    from backend.app.downloads import reports
+
+    env["add_local"]("bad.jpg", CONTENT)
+    (env["storage"] / "bad.jpg").write_bytes(b"bad")
+    monkeypatch.setattr(Path, "rename", lambda *a: (_ for _ in ()).throw(OSError()))
+    sf = env["session_factory"]
+    data = reports.run(ScrubService(sf, TaskQueue(sf)), sf, reports.begin(sf, "manual", "full"))
+    assert data["issues"] == 1 and data["repair_tasks"] == 0
+    assert (env["storage"] / "bad.jpg").exists()

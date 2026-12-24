@@ -7,11 +7,11 @@ import os
 import random
 import threading
 import time
-from datetime import UTC, datetime
 
 from sqlalchemy import func, select
 
 from backend.app.domain.enums import LocalFileState
+from backend.app.downloads import reports
 from backend.app.downloads.downloader import recover_orphans
 from backend.app.persistence.models import LocalFile, ScanRun, Setting, StorageRoot
 from backend.app.service.runtime import SYNC_EVER_STARTED_KEY, AccountRuntime
@@ -19,8 +19,114 @@ from backend.app.service.runtime import SYNC_EVER_STARTED_KEY, AccountRuntime
 logger = logging.getLogger(__name__)
 
 
+# Figures that change on their own; they inform and never gate a backup plan.
+ESTIMATE_FIELDS = ("conflict", "bytes", "unknown_size", "history_bytes", "free_bytes")
+
+
 class SyncingMixin:
     """同步编排：start_sync / worker 生命周期 / recover / trigger_scrub。"""
+
+    def edit_preview(self, account_id=None, *, archive_only=False, estimate=False):
+        """What an explicit backup would do for edited copies.
+
+        The counts are the plan: ``sync/start`` refuses a plan that changed since
+        the preview. ``estimate`` adds figures that move on their own (free space,
+        the size of the history folder), so they are never part of that check.
+        """
+        from backend.app.downloads.edited import edit_actions
+
+        preview = dict(download=0, replace=0, archive=0, runs={})
+        if estimate:
+            preview.update(dict.fromkeys(ESTIMATE_FIELDS, 0))
+            preview["free_bytes"] = None
+        with self.session_factory() as session:
+            if estimate:
+                for runtime in self.account_runtimes.values():
+                    if account_id is not None and runtime.account_id != account_id:
+                        continue
+                    preview["conflict"] += self._edit_conflicts(session, runtime.account_id)
+                    preview["history_bytes"] += self._history_bytes(session, runtime.account_id)
+                preview["free_bytes"] = self._free_bytes(
+                    account_id if account_id is not None else (self.account_order or [None])[0]
+                )
+            for runtime in self.account_runtimes.values():
+                if account_id is not None and runtime.account_id != account_id:
+                    continue
+                if archive_only and self.edited_policy(runtime.account_id) != "update":
+                    continue
+                for target in self.selected_scopes(runtime.account_id):
+                    rid = runtime.run_pointers(target.external_library_id)["last_scan_run_id"]
+                    if rid is None:
+                        continue
+                    pending, replace, archive = edit_actions(
+                        session, rid, archive_only=archive_only
+                    )
+                    preview["runs"][f"{runtime.account_id}:{target.external_library_id}"] = rid
+                    preview["download"] += len(pending)
+                    preview["replace"] += len(replace)
+                    preview["archive"] += len(archive)
+                    if estimate and (pending or replace):
+                        self._add_expected_bytes(session, preview, rid, [*pending, *replace])
+        return preview
+
+    @staticmethod
+    def _add_expected_bytes(session, preview, run_id, keys):
+        """Space the planned downloads need. A size the cloud did not state is counted, not guessed."""
+        from backend.app.persistence.models import CloudResource, ScanAssetResource
+
+        for size in session.scalars(
+            select(CloudResource.expected_size)
+            .join(ScanAssetResource, ScanAssetResource.resource_id == CloudResource.id)
+            .where(
+                ScanAssetResource.scan_id == run_id,
+                ScanAssetResource.required.is_(True),
+                CloudResource.external_resource_key.in_(keys),
+            )
+        ):
+            if size is None:
+                preview["unknown_size"] += 1
+            else:
+                preview["bytes"] += size
+
+    @staticmethod
+    def _edit_conflicts(session, account_id):
+        """Publications that stopped between stages and need a person to sort out."""
+        from backend.app.downloads.edited import publication_lock
+        from backend.app.persistence.models import CloudResource, EditCommit, Library
+
+        with publication_lock:
+            return int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(EditCommit)
+                    .join(CloudResource, CloudResource.id == EditCommit.resource_id)
+                    .join(Library, Library.id == CloudResource.library_id)
+                    .where(Library.account_id == account_id, EditCommit.state == "CONFLICT")
+                )
+                or 0
+            )
+
+    def _history_bytes(self, session, account_id):
+        """Logical size of the history folder next to an account's files."""
+        from pathlib import Path
+
+
+        folder = Path(self._account_root_path(account_id)) / ".icloudpd-history"
+        try:
+            return sum(p.stat().st_size for p in folder.iterdir() if p.is_file())
+        except OSError:
+            return 0
+
+    def _free_bytes(self, account_id):
+        """Free space on the volume that holds the account's files; None when unknown."""
+        import shutil
+
+        if account_id is None:
+            return None
+        try:
+            return shutil.disk_usage(self._account_root_path(account_id)).free
+        except OSError:
+            return None
 
     def start_sync(self, account_id: int | None = None) -> dict[str, int]:
         """手动同步：以各库最近一次成功扫描为输入，生成确定性差异计划并入队（幂等）。
@@ -50,6 +156,14 @@ class SyncingMixin:
                     continue
                 try:
                     # 内部拒绝非 COMPLETE 扫描（ValueError）
+                    from backend.app.downloads.edited import (
+                        cancel_superseded_edits,
+                        retire_restored,
+                    )
+
+                    # Covers restarts and policy switches: no scan ran to withdraw them.
+                    cancel_superseded_edits(self.session_factory, self._library_of(run_id))
+                    retire_restored(self.session_factory, run_id)
                     plan = self.reconciler.build_plan(run_id)
                 except ValueError:
                     results[key] = -2
@@ -67,6 +181,10 @@ class SyncingMixin:
                 results[key] = run_id
         return results, planned_counts
 
+
+    def _library_of(self, scan_run_id: int) -> int:
+        with self.session_factory() as session:
+            return session.get(ScanRun, scan_run_id).library_id
 
     def mark_sync_started(self) -> None:
         """显式同步成功启动后调用：持久化 ever_started（幂等，跨重启诚实）。
@@ -179,6 +297,9 @@ class SyncingMixin:
         尝试会重新标 AUTH_REQUIRED；若已恢复（静默续期成功），旧标记就是
         僵尸状态，不清掉会永久冻结队列（paused_by_auth）。
         """
+        from backend.app.downloads.edited import recover_edits
+
+        recover_edits(self.session_factory)
         recovered = self.queue.recover_expired_leases()
         auth_resumed = self.queue.reset_auth_required()
 
@@ -202,24 +323,31 @@ class SyncingMixin:
         """
         with self._scrub_lock:
             if self._scrub_running:
-                return {"status": "running", **(self.last_scrub_report or {})}
+                return {"status": "running", **(self._active_report or {})}
             self._scrub_running = True
         try:
             return self._run_scrub_once()
         finally:
             with self._scrub_lock:
+                self._active_report = None
                 self._scrub_running = False
 
-    def _run_scrub_once(self) -> dict:
-        """执行一次校验并汇总报告（调用方负责 _scrub_running 的置位/复位）。"""
-        report = self.scrub.run()
-        return {
-            "checked": report.checked,
-            "corrupt": len(report.corrupt),
-            "missing": len(report.missing_on_disk),
-            "promoted": report.promoted,
-            "repair_tasks": len(report.repair_task_ids),
-        }
+    def _run_scrub_once(self, data=None) -> dict:
+        if data is None:
+            data = reports.begin(self.session_factory, "scheduled", "full")
+            self._active_report = data.copy()
+        try:
+            return reports.run(self.scrub, self.session_factory, data)
+        finally:
+            if data["source"] != "index":
+                self.hub.publish(
+                    "verify",
+                    {
+                        "run_id": data["run_id"],
+                        "summary": f"#{data['run_id']} {data['state']} · {data['checked']}/{data['total']} · ⚠ {data['issues']}",
+                    },
+                )
+                reports.prune(self.session_factory)
 
     # ---------- 本地索引文件的后台哈希核验（默认开启） ----------
 
@@ -265,13 +393,12 @@ class SyncingMixin:
                         logger.warning("background verification gave up: manual scrub busy")
                         return
                     try:
-                        report = self._run_scrub_once()
+                        data = reports.begin(self.session_factory, "index", "fast")
+                        self._active_report = data.copy()
+                        report = self._run_scrub_once(data)
                     finally:
                         with self._scrub_lock:
-                            self.last_scrub_report = {
-                                **report,
-                                "finished_at": datetime.now(UTC).isoformat(),
-                            }
+                            self._active_report = None
                             self._scrub_running = False
                     remaining = self.pending_verification_count()
                     logger.info(

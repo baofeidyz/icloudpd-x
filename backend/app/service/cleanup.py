@@ -27,7 +27,6 @@ from backend.app.persistence.models import (
     LocalFile,
     ScanAsset,
     ScanRun,
-    Setting,
     StorageRoot,
     SyncTask,
 )
@@ -93,14 +92,13 @@ def _snapshots(container, session, account_id):
             Library.account_id == account_id,
             Library.external_library_id.in_(scopes),
             ScanRun.state == "COMPLETE",
-            ScanRun.coverage_state == "COMPLETE_OBSERVED",
         )
         .group_by(Library.id)
     )
     return {
         run: (external, scope)
         for run, external, scope in session.execute(latest)
-        if scopes[external] == scope
+        if scopes[external] == scope and session.get(ScanRun, run).coverage_state == "COMPLETE_OBSERVED"
     }
 
 
@@ -138,10 +136,9 @@ def _copies(session, resources):
             )
         )
     )
-    levels = {"REMOTE_HASH_VERIFIED", "TRANSFER_VERIFIED"}
-    minimum = session.get(Setting, "min_verify_level")
-    if minimum and minimum.value.strip('"') == "REMOTE_HASH_VERIFIED":
-        levels.remove("TRANSFER_VERIFIED")
+    # TRANSFER_VERIFIED is the most verification can prove, so it is what a
+    # verified copy means here. The other name may exist in older databases.
+    levels = {"TRANSFER_VERIFIED", "REMOTE_HASH_VERIFIED"}
     rows = session.execute(
         select(LocalFile, StorageRoot.root_path)
         .join(StorageRoot)

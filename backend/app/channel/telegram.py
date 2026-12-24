@@ -1898,19 +1898,8 @@ class TelegramChannel(InteractiveChannel):
         return redact_text("\n".join(lines))
 
     def _cmd_scrub(self) -> str:
-        """手动触发完整性校验并回执（2.10）：复用 service 层 trigger_scrub（同步执行）。"""
-        result = self.container.trigger_scrub()
-        checked = result.get("checked") if isinstance(result, dict) else None
-        if isinstance(result, dict):
-            lines = [
-                self._t("sc_result"),
-                f"· {self._t('sc_checked')}：{checked}",
-                f"· {self._t('sc_corrupt')}：{result.get('corrupt')}",
-                f"· {self._t('sc_missing')}：{result.get('missing')}",
-                f"· {self._t('sc_repair')}：{result.get('repair_tasks')}",
-            ]
-            return redact_text("\n".join(lines))
-        return redact_text(self._t("sc_result") + f" {result}")
+        result = self.container.trigger_scrub_background(source="telegram")
+        return self._t("ev_verify", summary=f"#{result.get('run_id', '…')} · {result['status']}")
 
     def _cmd_settings(self) -> str:
         """调度设置只读视图（2.10）：与 WebUI settings 白名单同键集。"""

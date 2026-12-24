@@ -80,6 +80,8 @@ def register(app, ctx: ApiContext):
             # 本地索引文件的默认后台哈希核验：是否在跑 + 剩余待核验数
             "verify_running": container.verification_running(),
             "verify_pending": container.pending_verification_count(),
+            "library_checkpoints": container.checkpoint_status(),
+            "pending_archive": container.edit_preview(archive_only=True)["archive"],
             "scan_in_progress": container.scan_in_progress(),
             "active_tasks": active_tasks,
             "queue": {
@@ -109,7 +111,19 @@ def register(app, ctx: ApiContext):
         require_admin(request)
         confirmation = bool(body.get("confirmation", False)) if body else False
         account_id = body.get("account_id") if body else None
-        results = container.start_scan(confirmation=confirmation, account_id=account_id)
+        from backend.app.service.scanning import BaselineRequired
+
+        mode = (body or {}).get("mode", "full")
+        if mode not in ("full", "auto", "incremental"):
+            raise ApiError(400, "INVALID_MODE", "Invalid scan mode")
+        try:
+            results = container.start_scan(
+                confirmation=confirmation, account_id=account_id, mode=mode
+            )
+        except BaselineRequired:
+            raise ApiError(
+                409, "BASELINE_REQUIRED", "Incremental scan unavailable. Retry or run a full scan."
+            ) from None
         if results is None:
             raise ApiError(409, "SCAN_IN_PROGRESS", "another scan is running")
         # 兼容形态：单账号（或指定账号）返回 scan_run_id；多账号另附 scan_runs 映射
@@ -254,6 +268,11 @@ def register(app, ctx: ApiContext):
         count = container.queue.retry_all_failed()
         return {"status": "requeued", "count": count}
 
+    @router.get("/api/v1/sync/preview")
+    def preview_sync(request: Request, account_id: int | None = None):
+        require_admin(request)
+        return container.edit_preview(account_id, estimate=True)
+
     @router.post("/api/v1/sync/start", status_code=202)
     def sync_start(request: Request, body: dict) -> dict:
         """手动备份（路径沿用 sync）：以各库最近一次成功扫描为输入生成差异计划并入队。
@@ -262,6 +281,12 @@ def register(app, ctx: ApiContext):
         全部库都没有可同步的成功扫描时返回 409（引导先扫描）。
         """
         require_admin(request)
+        from backend.app.service.syncing import ESTIMATE_FIELDS
+
+        # Free space and history size move by themselves; only the plan itself must match.
+        shown = {k: v for k, v in (body.get("preview") or {}).items() if k not in ESTIMATE_FIELDS}
+        if "preview" in body and shown != container.edit_preview(body.get("account_id")):
+            raise ApiError(409, "STALE_PLAN", "Backup plan changed. Refresh the preview.")
         # 显式开始同步 = 明确的下载意图：自动解除暂停（备份设置保存后自动暂停，
         # 若不在这里恢复，用户点「开始备份」会因队列暂停而毫无反应）
         container.sync_control.set_paused(False)
@@ -301,8 +326,20 @@ def register(app, ctx: ApiContext):
         return container.scrub_status()
 
     @router.post("/api/v1/verifications", status_code=202)
-    def create_verification(request: Request) -> dict:
+    def create_verification(request: Request, body: dict | None = None) -> dict:
         """触发完整性校验：后台执行（结果经 GET 轮询读取，不阻塞请求）。"""
         require_admin(request)
-        return container.trigger_scrub_background()
+        body = body or {}
+        mode = body.get("mode", "full")
+        account_id = body.get("account_id")
+        if mode not in ("full", "fast") or (
+            account_id is not None
+            and (type(account_id) is not int or account_id not in container.account_runtimes)
+        ):
+            raise ApiError(400, "INVALID_VERIFICATION", "Invalid mode or account")
+        return container.trigger_scrub_background(mode, account_id)
+
+    from backend.app.api.routers.verification import register_reports
+
+    register_reports(router, ctx)
     app.include_router(router)

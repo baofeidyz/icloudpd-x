@@ -6,7 +6,6 @@ import logging
 import os
 import threading
 from collections import deque
-from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -23,6 +22,7 @@ from backend.app.domain.photo_size import (
     photo_size_setting_key,
     photo_sizes_from_settings_row,
 )
+from backend.app.downloads import reports
 from backend.app.downloads.downloader import ResourceDownloader
 from backend.app.downloads.scrub import ScrubService
 from backend.app.events import EventHub
@@ -117,6 +117,8 @@ class ServiceContainer(AccountsMixin, ScanningMixin, SyncingMixin, PacingMixin):
         self._scrub_running = False
         self._verify_loop_running = False  # 本地索引文件后台哈希核验循环在跑
         self.last_scrub_report: dict | None = None
+        reports.interrupt(self.session_factory)
+        self._active_report = None
         self.storage_root_path = storage_root_path
         self.storage_root_id = storage_root_id
         # 迁移 preview 登记表（内存）：migration_id -> {"path", "candidate_ids"}
@@ -310,36 +312,53 @@ class ServiceContainer(AccountsMixin, ScanningMixin, SyncingMixin, PacingMixin):
 
     def scrub_status(self) -> dict:
         """校验执行状态 + 最近一次结果（WebUI 跨页数据源，切 tab 不丢）。"""
-        return {"running": self._scrub_running, "report": self.last_scrub_report}
+        from backend.app.persistence.models import VerificationRun
 
-    def trigger_scrub_background(self) -> dict:
-        """后台触发完整性校验：已在运行则幂等返回，否则起线程执行。
+        with self.session_factory() as session:
 
-        重入判定统一在 trigger_scrub（_scrub_running 标志，调度器/Telegram
-        同步入口共用）；本路径先置位再起线程，线程内直接跑 _run_scrub_once
-        （标志已由本方法持有，不再走 trigger_scrub 的二次判定）。
-        """
+            def latest(*conditions):
+                row = session.scalar(
+                    select(VerificationRun)
+                    .where(*conditions)
+                    .order_by(VerificationRun.id.desc())
+                    .limit(1)
+                )
+                return reports.summary(row) if row else None
+
+            done = VerificationRun.state != "RUNNING"
+            return {
+                "running": self._scrub_running,
+                "active_run": latest(VerificationRun.state == "RUNNING"),
+                "report": latest(done, VerificationRun.source != "index") or self.last_scrub_report,
+                "manual": latest(done, VerificationRun.source.in_(["manual", "telegram"])),
+                "scheduled": latest(done, VerificationRun.source == "scheduled"),
+            }
+
+    def trigger_scrub_background(self, mode="full", account_id=None, source="manual") -> dict:
         with self._scrub_lock:
             if self._scrub_running:
-                return {"status": "running", **(self.last_scrub_report or {})}
+                return {"status": "running", **(self._active_report or {})}
+            data = reports.begin(self.session_factory, source, mode, account_id)
+            self._active_report = data.copy()
             self._scrub_running = True
 
-        def _run() -> None:
+        def _run():
             try:
-                report = self._run_scrub_once()
-                with self._scrub_lock:
-                    self.last_scrub_report = {
-                        **report,
-                        "finished_at": datetime.now(ZoneInfo("UTC")).isoformat(),
-                    }
-            except Exception:  # noqa: BLE001 —— 后台校验失败不拖垮容器
+                self.last_scrub_report = self._run_scrub_once(data)
+            except Exception:
                 logger.exception("background scrub failed")
             finally:
                 with self._scrub_lock:
+                    self._active_report = None
                     self._scrub_running = False
 
         threading.Thread(target=_run, daemon=True, name="scrub").start()
-        return {"status": "scheduled", **(self.last_scrub_report or {})}
+        return {
+            "status": "scheduled",
+            "run_id": data["run_id"],
+            "mode": mode,
+            "account_id": account_id,
+        }
 
     def _dir_timezone(self):
         """目录时间换算的显式时区：TZ 环境变量 → ZoneInfo，失败回退 UTC。

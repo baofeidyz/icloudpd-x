@@ -141,11 +141,36 @@ class ResourceDownloader:
         if self._layout_prefix_resolver is not None:
             prefix = self._layout_prefix_resolver(resource)
             relative = f"{prefix}/{relative}" if prefix else relative
-        relative = self._dedup_relative_path(storage_root_id, resource, relative)
+        adjusted = (
+            resource.external_resource_key.endswith(":adjusted")
+            and "@" in resource.external_resource_key
+        )
+        if not adjusted:
+            relative = self._dedup_relative_path(storage_root_id, resource, relative)
+        elif (
+            (root_path / relative).parent.resolve() != root_path.resolve() / Path(relative).parent
+            or ".." in Path(relative).parts
+            or Path(relative).is_absolute()
+        ):
+            return self._retry(task_id, lease_token, ErrorCode.LOCAL_IO, "unsafe edit path", None)
         final_path = root_path / relative
         if prefix:
             # 子目录布局：.part 与最终文件同目录，确保原子 rename 跨同一文件系统
             final_path.parent.mkdir(parents=True, exist_ok=True)
+        if adjusted:
+            from backend.app.downloads.edited import is_current_edit
+
+            # A newer edit or a restore may have taken the slot while this task waited.
+            # Withdraw it before spending bandwidth on bytes that could never commit.
+            with self.session_factory() as session:
+                current = is_current_edit(session, resource)
+            if not current:
+                self.queue.mark_cancelled(
+                    task_id, lease_token, ErrorCode.VERSION_UNCERTAIN, "edit superseded"
+                )
+                return ExecutionResult(
+                    task_id, "CANCELLED", error_code=ErrorCode.VERSION_UNCERTAIN
+                )
         # 上报实时进度（WebUI 进度面板数据源）：已知云端大小时可算百分比
         file_name = resource.original_filename or final_path.name
         with self._active_lock:
@@ -251,21 +276,56 @@ class ResourceDownloader:
             logger.warning("task %s aborted before verify: lease lost", task_id)
             return ExecutionResult(task_id, "STALE_LEASE", error_code=ErrorCode.UNKNOWN)
         evidence = TransferEvidence(sha256_hex=sha.hexdigest(), bytes_written=bytes_written, outcome=outcome)
-        verdict = verify_transfer(evidence, resource.expected_size, _cloud_checksum(resource))
+        verdict = verify_transfer(evidence, resource.expected_size)
 
-        if verdict.level in (VerifyLevel.TRANSFER_VERIFIED, VerifyLevel.REMOTE_HASH_VERIFIED):
+        if verdict.level is VerifyLevel.TRANSFER_VERIFIED:
             # 检查点 2：提交前二次校验 lease 归属（renew 顺带续租，把残窗缩到最小）
             if not self.queue.renew_lease(task_id, lease_token, bytes_written):
                 _cleanup(part_path)
                 logger.warning("task %s aborted before commit: lease lost", task_id)
                 return ExecutionResult(task_id, "STALE_LEASE", error_code=ErrorCode.UNKNOWN)
             # ---- 原子提交：fsync → rename → fsync 目录 ----
-            _atomic_commit(part_path, final_path)
-            # DB 落库；同名竞态由 IntegrityError 兜底（确定性回退，见方法 docstring）
-            self._upsert_local_file(
-                storage_root_id, resource, relative, final_path, bytes_written, verdict,
-                sha.hexdigest(),
-            )
+            if adjusted:
+                from backend.app.downloads.edited import EditSuperseded, commit
+
+                try:
+                    commit(
+                        self.session_factory,
+                        storage_root_id,
+                        resource,
+                        relative,
+                        part_path,
+                        sha.hexdigest(),
+                        task_id,
+                        lease_token,
+                    )
+                except EditSuperseded as exc:
+                    _cleanup(part_path)
+                    self.queue.mark_cancelled(task_id, lease_token, ErrorCode.VERSION_UNCERTAIN, str(exc))
+                    return ExecutionResult(
+                        task_id, "CANCELLED", error_code=ErrorCode.VERSION_UNCERTAIN
+                    )
+                except (ValueError, OSError) as exc:
+                    _cleanup(part_path)
+                    return self._retry(
+                        task_id,
+                        lease_token,
+                        ErrorCode.VERSION_UNCERTAIN,
+                        str(exc) if isinstance(exc, ValueError) else "edit publication failed",
+                        None,
+                    )
+            else:
+                _atomic_commit(part_path, final_path)
+                # DB 落库；同名竞态由 IntegrityError 兜底（确定性回退，见方法 docstring）
+                self._upsert_local_file(
+                    storage_root_id,
+                    resource,
+                    relative,
+                    final_path,
+                    bytes_written,
+                    verdict,
+                    sha.hexdigest(),
+                )
             if self.queue.mark_verified(task_id, lease_token):
                 return ExecutionResult(task_id, "VERIFIED", verify_level=verdict.level)
             # 检查点 3（残窗）：文件已提交但终态推进被拒。文件与记录均已落盘，
@@ -443,18 +503,6 @@ def recover_orphans(session_factory: sessionmaker[Session], storage_root_id: int
 
 
 # ---------- 辅助 ----------
-
-
-def _cloud_checksum(resource: CloudResource):
-    from backend.app.domain.dtos import CloudChecksum
-
-    if resource.checksum_algorithm and resource.checksum_value:
-        return CloudChecksum(
-            algorithm=resource.checksum_algorithm,
-            value=resource.checksum_value,
-            verified_semantics=resource.checksum_verified_semantics,
-        )
-    return None
 
 
 def _cleanup(part_path: Path) -> None:

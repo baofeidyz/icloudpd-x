@@ -143,3 +143,60 @@ def test_photo_size_persisted_and_validated(sched_client):
     }
     # None = 全部账号并集（URL 刷新兜底；仅一个账号有配置 → 并集即其配置）
     assert container._photo_sizes_for(None) == {"original", "adjusted"}
+
+
+def test_verification_exports_and_permissions(sched_client):
+    from backend.app.downloads import reports
+    from backend.app.persistence.models import VerificationFinding
+
+    c, container, _ = sched_client
+    base = "/api/v1/verifications"
+    assert c.get(base + "/history").status_code == 401
+    headers = login(c)
+    assert c.post(base, json={"mode": "invalid"}, headers=headers).status_code == 400
+    assert c.post(base, json={"mode": "full"}).status_code == 403
+    data = reports.begin(container.session_factory, "manual", "full")
+    run_id = data["run_id"]
+    data.update(checked=1, total=1, issues=1)
+    reports.save(
+        container.session_factory,
+        data,
+        "SUCCEEDED",
+        [
+            VerificationFinding(
+                run_id=run_id, account_id=1, kind="missing", relative_path=" =formula.jpg"
+            )
+        ],
+    )
+    assert c.get(base + "/history").json()[0]["run_id"] == run_id
+    url = f"{base}/{run_id}"
+    assert c.get(url).json()["state"] == "SUCCEEDED"
+    assert c.get(url + "/findings?account_id=2").json() == []
+    assert c.get(url + "/findings?kind=missing").json()[0]["path"] == " =formula.jpg"
+    assert c.get(url + "/export").json()["report"]["issues"] == 1
+    assert "' =formula.jpg" in c.get(url + "/export?format=csv").text
+    assert c.get(base + "/999").status_code == 404
+
+
+def test_edited_copies_follow_the_checkbox_unless_a_policy_is_named(sched_client):
+    """The page has only the "adjusted" box. Ticked: every edition is its own file.
+    Naming a policy explicitly is still accepted, but it needs the box ticked."""
+    c, container, _sched = sched_client
+    headers = login(c)
+    account_id = container.account_id
+
+    def put(sizes, **extra):
+        return c.put(
+            "/api/v1/photo-size",
+            json={"account_id": account_id, "sizes": sizes, **extra},
+            headers=headers,
+        )
+
+    assert put(["original"]).json()["edited_policy"] == "original"
+    assert container.edited_policy(account_id) == "original"
+    assert put(["original", "adjusted"]).json()["edited_policy"] == "keep"
+    assert container.edited_policy(account_id) == "keep"
+    assert put(["original", "adjusted"], edited_policy="update").json()["edited_policy"] == "update"
+    # Nothing to update when edited copies are not backed up at all.
+    assert put(["original"], edited_policy="update").json()["edited_policy"] == "original"
+    assert put(["original", "adjusted"], edited_policy="replace").status_code == 400

@@ -85,6 +85,10 @@ class SecretStore:
     def has(self, name: str) -> bool:
         return name in self._entries
 
+    def names(self) -> list[str]:
+        """Entry names only. Values stay inside the store."""
+        return list(self._entries)
+
     def import_legacy(self, name: str, legacy_path: Path) -> str | None:
         """旧明文文件迁移：读入 → 加密入库 → 删除明文文件。
 

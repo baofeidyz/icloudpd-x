@@ -55,8 +55,8 @@ flowchart TD
 
 1. **扫描**（不可变清单）→ **差异**（确定性计划）→ **队列**（lease + 退避）→ **下载**（.part → 校验 → fsync → rename → DB）→ **完成判定**（有条件的诚实结论）。
 2. 文件提交顺序：rename 成功后才更新 DB；崩溃恢复依据持久化计划收敛孤儿文件。
-3. 校验等级：UNVERIFIED / SIZE_MATCH / TRANSFER_VERIFIED / REMOTE_HASH_VERIFIED / CORRUPT；
-   本地 SHA-256 单独不能证明与云端一致。
+3. 校验等级：UNVERIFIED / SIZE_MATCH / TRANSFER_VERIFIED / CORRUPT；
+   最高一级表示字节与下载时记录的摘要一致。iCloud 的 fileChecksum 不是所交付字节的哈希，不参与比对。
 
 ## 关键决策
 
