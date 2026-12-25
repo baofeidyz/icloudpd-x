@@ -338,9 +338,7 @@ class ServiceContainer(AccountsMixin, ScanningMixin, SyncingMixin, PacingMixin):
         with self._scrub_lock:
             if self._scrub_running:
                 return {"status": "running", **(self._active_report or {})}
-            data = reports.begin(self.session_factory, source, mode, account_id)
-            self._active_report = data.copy()
-            self._scrub_running = True
+            data = self._begin_scrub_locked(source, mode, account_id)
 
         def _run():
             try:

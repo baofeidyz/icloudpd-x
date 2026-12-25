@@ -313,29 +313,27 @@ class SyncingMixin:
             orphans["orphan_committed"] += result["orphan_committed"]
         return {"recovered_tasks": recovered, "auth_resumed_tasks": auth_resumed, **orphans}
 
-    def trigger_scrub(self) -> dict:
-        """同步触发完整性校验（防重入唯一入口）。
+    def _begin_scrub_locked(self, source, mode, account_id=None):
+        """Caller holds _scrub_lock. Publish the busy flag only with a durable run ID."""
+        data = reports.begin(self.session_factory, source, mode, account_id)
+        self._active_report = data.copy()
+        self._scrub_running = True
+        return data
 
-        调度器周期校验 / Telegram 手动触发 / WebUI 后台触发全部经本方法进入，
-        运行标志检查在此统一完成：已有校验在跑（无论哪个入口启动）时幂等返回
-        running，绝不并发运行两个 ScrubService.run()（并发会交错同一 _anchor
-        键集游标，产生重复修复任务）。
-        """
+    def trigger_scrub(self) -> dict:
+        """Scheduled checks share the same run and lock as manual checks."""
         with self._scrub_lock:
             if self._scrub_running:
-                return {"status": "running", **(self._active_report or {})}
-            self._scrub_running = True
+                return {"status": "running", **self._active_report}
+            data = self._begin_scrub_locked("scheduled", "full")
         try:
-            return self._run_scrub_once()
+            return self._run_scrub_once(data)
         finally:
             with self._scrub_lock:
                 self._active_report = None
                 self._scrub_running = False
 
-    def _run_scrub_once(self, data=None) -> dict:
-        if data is None:
-            data = reports.begin(self.session_factory, "scheduled", "full")
-            self._active_report = data.copy()
+    def _run_scrub_once(self, data) -> dict:
         try:
             return reports.run(self.scrub, self.session_factory, data)
         finally:
@@ -389,12 +387,11 @@ class SyncingMixin:
             logger.info("background verification started: %d files pending", pending)
             try:
                 while True:
-                    if not self._acquire_scrub_flag():
+                    data = self._begin_index_scrub()
+                    if data is None:
                         logger.warning("background verification gave up: manual scrub busy")
                         return
                     try:
-                        data = reports.begin(self.session_factory, "index", "fast")
-                        self._active_report = data.copy()
                         report = self._run_scrub_once(data)
                     finally:
                         with self._scrub_lock:
@@ -419,13 +416,12 @@ class SyncingMixin:
         threading.Thread(target=_loop, daemon=True, name="verify-local").start()
         return {"status": "scheduled", "pending": pending}
 
-    def _acquire_scrub_flag(self, timeout_s: float = 600.0) -> bool:
+    def _begin_index_scrub(self, timeout_s: float = 600.0) -> dict | None:
         """取 scrub 运行标志（与 trigger_scrub / trigger_scrub_background 互斥）。"""
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             with self._scrub_lock:
                 if not self._scrub_running:
-                    self._scrub_running = True
-                    return True
+                    return self._begin_scrub_locked("index", "fast")
             time.sleep(1.0)
-        return False
+        return None

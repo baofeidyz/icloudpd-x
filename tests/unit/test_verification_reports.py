@@ -96,3 +96,18 @@ def test_an_unavailable_volume_is_reported_and_nothing_is_downloaded(setup):
     # The record is not marked missing and no repair is queued for a volume that is merely away.
     assert file.state == "ACTIVE" and file.sha256 == hashlib.sha256(CONTENT).hexdigest()
     assert tasks == []
+
+
+def test_multiple_corrupt_paths_link_to_one_repair(setup, monkeypatch):
+    sf = setup["session_factory"]
+    for name in ("one.jpg", "two.jpg"):
+        setup["add_local"](name, CONTENT)
+        (setup["storage"] / name).write_bytes(b"damaged")
+    monkeypatch.setattr(reports, "current_target", lambda factory, rid: rid == 401)
+    queue = TaskQueue(sf)
+    existing = queue.enqueue([401])[0]
+    data = reports.run(ScrubService(sf, queue), sf, reports.begin(sf, "manual", "full"))
+    assert (data["corrupt"], data["repair_tasks"]) == (2, 1)
+    with sf() as s:
+        assert list(s.scalars(select(VerificationFinding.task_id))) == [existing, existing]
+        assert list(s.scalars(select(SyncTask.id))) == [existing]

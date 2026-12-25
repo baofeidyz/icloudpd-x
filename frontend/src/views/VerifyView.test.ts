@@ -1,10 +1,11 @@
 import { expect, it, vi } from 'vitest'
 import { createApp } from 'vue'
+import { selectedAccountId } from '../accountStore'
 import { api } from '../api'
 import VerifyView from './VerifyView.vue'
 import { setLocale } from '../i18n'
 
-it('loads the saved report and filters findings without changing export links', async () => {
+it('loads the saved report and filters findings and keeps both exports in sync across account switches', async () => {
   const report = {
     run_id: 9, source: 'manual', mode: 'full', state: 'COMPLETE',
     started_at: new Date().toISOString(), total: 1, checked: 1, hashed: 0,
@@ -33,9 +34,13 @@ it('loads the saved report and filters findings without changing export links', 
     await vi.waitFor(() => expect(el.textContent).not.toContain('missing.jpg'))
     expect(get.mock.calls.at(-1)?.[0]).toContain('kind=corrupt')
     expect(Array.from(el.querySelectorAll('a'), a => a.getAttribute('href'))).toEqual([
-      '/api/v1/verifications/9/export?format=json', '/api/v1/verifications/9/export?format=csv',
+      '/api/v1/verifications/9/export?format=json&kind=corrupt', '/api/v1/verifications/9/export?format=csv&kind=corrupt',
     ])
+    selectedAccountId.value = 2
+    await vi.waitFor(() => expect(get.mock.calls.at(-1)?.[0]).toContain('kind=corrupt&account_id=2'))
+    for (const link of Array.from(el.querySelectorAll('a'))) expect(link.href).toContain('kind=corrupt&account_id=2')
   } finally {
+    selectedAccountId.value = null
     app.unmount()
     get.mockRestore()
   }

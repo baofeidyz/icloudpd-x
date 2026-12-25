@@ -63,13 +63,20 @@ const stats = computed(() => {
 let timer: number | undefined
 let disposed = false
 let requestId = 0
+function scope(row: Report) {
+  return row.account_id == null ? t('auth.allAccounts') : t('auth.accountNo', { id: row.account_id })
+}
+function filteredQuery(params: Record<string, string>) {
+  const query = new URLSearchParams(params)
+  if (kind.value) query.set('kind', kind.value)
+  if (selectedAccountId.value != null) query.set('account_id', String(selectedAccountId.value))
+  return query
+}
 async function details() {
   const id = ++requestId
   findings.value = []
   if (!selected.value?.issues || selected.value.details_expired) return
-  const query = new URLSearchParams({ offset: String(offset.value), limit: '50' })
-  if (kind.value) query.set('kind', kind.value)
-  if (selectedAccountId.value != null) query.set('account_id', String(selectedAccountId.value))
+  const query = filteredQuery({ offset: String(offset.value), limit: '50' })
   try {
     const rows = await api.get<Finding[]>(base + '/' + selected.value.run_id + '/findings?' + query)
     if (id === requestId) findings.value = rows
@@ -130,7 +137,7 @@ onUnmounted(() => { disposed = true; window.clearTimeout(timer) })
     </button>
   </div>
   <section v-if="active" class="glass panel" role="status">
-    #{{ active.run_id }} · {{ t('v.check.' + active.mode) }} · {{ active.checked }} / {{ active.total }} · {{ fmtBytes(active.hashed_bytes) }} · {{ seconds(active) }} s
+    #{{ active.run_id }} · {{ scope(active) }} · {{ t('v.check.' + active.mode) }} · {{ active.checked }} / {{ active.total }} · {{ fmtBytes(active.hashed_bytes) }} · {{ seconds(active) }} s
     <progress :value="active.checked" :max="active.total || 1" />
   </section>
   <div v-if="!selected && !active" class="empty-state">{{ t('v.verify.neverRunTitle') }}</div>
@@ -138,7 +145,7 @@ onUnmounted(() => { disposed = true; window.clearTimeout(timer) })
     <h2 class="section">#{{ selected.run_id }} · {{ t('v.check.' + selected.state) }} · {{ t('v.check.' + selected.mode) }}</h2>
     <div class="glass panel">
       <div class="stamp">{{ formatLocalTime(selected.started_at) }} · {{ seconds(selected) }} s · {{ t('v.check.' + selected.source) }}
-        <span v-if="selected.account_id"> · {{ t('auth.accountNo', { id: selected.account_id }) }}</span>
+        <span> · {{ scope(selected) }}</span>
       </div>
       <div class="metrics">
         <div v-for="([label, value], i) in stats" :key="i">
@@ -149,12 +156,12 @@ onUnmounted(() => { disposed = true; window.clearTimeout(timer) })
         <span v-for="key in LEVELS.filter(k => k in (selected?.levels ?? {}))" :key="key" :data-testid="'level-' + key">{{ t('v.check.' + key) }} · {{ selected.levels[key] }}</span>
       </div>
       <div class="actions">
-        <a v-for="fmt in ['json','csv']" :key="fmt" class="btn" :href="base + '/' + selected.run_id + '/export?format=' + fmt" download>{{ fmt.toUpperCase() }} ↓</a>
+        <a v-for="fmt in ['json','csv']" :key="fmt" class="btn" :href="base + '/' + selected.run_id + '/export?' + filteredQuery({ format: fmt })" download>{{ fmt.toUpperCase() }} ↓</a>
       </div>
     </div>
     <div v-if="selected.details_expired" class="notice">{{ t('v.check.expired') }}</div>
     <template v-else-if="selected.issues">
-      <h2 class="section">{{ t('v.check.issues') }}</h2>
+      <h2 class="section">{{ t('v.check.issues') }} · {{ selectedAccountId == null ? t('auth.allAccounts') : t('auth.accountNo', { id: selectedAccountId }) }}</h2>
       <div class="glass panel">
         <select v-model="kind" class="btn" :aria-label="t('v.check.issues')">
           <option value="">{{ t('v.check.all') }}</option>
@@ -175,7 +182,7 @@ onUnmounted(() => { disposed = true; window.clearTimeout(timer) })
   <h2 v-if="history.length" class="section">{{ t('v.check.history') }}</h2>
   <div v-if="history.length || historyOffset" class="glass panel">
     <button v-for="r in history" :key="r.run_id" class="row" :class="{chosen: r.run_id === selected?.run_id}" :disabled="r.state === 'RUNNING'" @click="choose(r)">
-      <span>#{{ r.run_id }} · {{ formatLocalTime(r.started_at) }}</span>
+      <span>#{{ r.run_id }} · {{ scope(r) }} · {{ formatLocalTime(r.started_at) }}</span>
       <span>{{ t('v.check.' + r.source) }} · {{ t('v.check.' + r.state) }} · {{ seconds(r) }} s</span>
       <span :class="{problem:r.issues}">{{ t('v.check.issues') }} {{ r.issues }}</span>
     </button>

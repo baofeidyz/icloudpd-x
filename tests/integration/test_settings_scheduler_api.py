@@ -200,3 +200,38 @@ def test_edited_copies_follow_the_checkbox_unless_a_policy_is_named(sched_client
     # Nothing to update when edited copies are not backed up at all.
     assert put(["original"], edited_policy="update").json()["edited_policy"] == "original"
     assert put(["original", "adjusted"], edited_policy="replace").status_code == 400
+
+
+def test_filtered_exports_keep_run_totals_and_limit_paths(sched_client):
+    import csv
+    import io
+
+    from backend.app.downloads import reports
+    from backend.app.persistence.models import VerificationFinding
+
+    client, container, _ = sched_client
+    factory = container.session_factory
+    data = reports.begin(factory, "manual", "full")
+    data.update(issues=3, checked=3, total=3)
+    findings = [
+        VerificationFinding(run_id=data["run_id"], account_id=account, kind=kind, relative_path=name)
+        for account, kind, name in [
+            (1, "missing", "=formula.jpg"),
+            (1, "offline", "offline.jpg"),
+            (2, "missing", "other.jpg"),
+        ]
+    ]
+    reports.save(factory, data, "SUCCEEDED", findings)
+    url = f"/api/v1/verifications/{data['run_id']}/export"
+    assert client.get(url).status_code in (401, 403)
+    login(client)
+    assert len(client.get(url).json()["findings"]) == 3
+    params = {"kind": "missing", "account_id": 1}
+    result = client.get(url, params=params).json()
+    assert result["report"]["issues"] == 3
+    assert result["report"]["exported_findings"] == 1
+    assert [f["path"] for f in result["findings"]] == ["=formula.jpg"]
+    response = client.get(url, params=dict(params, format="csv"))
+    rows = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
+    assert [r[3] for r in rows[4:]] == ["'=formula.jpg"]
+    assert client.get(url, params={"kind": "=formula"}).status_code == 422

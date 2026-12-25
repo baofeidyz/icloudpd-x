@@ -965,3 +965,45 @@ def test_proxy_credentials_and_token_never_logged_or_exposed(caplog):
     for leaked in (secret, "alice", TOKEN, TOKEN_SUFFIX):
         assert leaked not in caplog.text
         assert leaked not in snap
+
+
+def test_scrub_receipt_and_completion_share_run_and_ignore_replay(tmp_path, monkeypatch):
+    import threading
+
+    from backend.app.downloads import reports
+    from backend.app.service import ServiceContainer
+
+    container = ServiceContainer(db_url=f"sqlite+pysqlite:///{tmp_path/'events.db'}")
+    events = container.hub.subscribe()
+    transport = FakeTransport(TOKEN)
+    channel = make_channel(container=container, transport=transport)
+    release = threading.Event()
+    original = reports.run
+
+    def blocked(*args):
+        assert release.wait(5)
+        return original(*args)
+
+    monkeypatch.setattr(reports, "run", blocked)
+    try:
+        receipt = channel.handle_command("/scrub", "42")
+        assert "scheduled" in receipt and "完成" not in receipt
+        duplicate = channel.handle_command("/scrub", "42")
+        assert "running" in duplicate
+        active = container.trigger_scrub()
+        assert active["status"] == "running"
+        run_id = active["run_id"]
+        assert f"#{run_id}" in receipt and f"#{run_id}" in duplicate
+    finally:
+        release.set()
+    event = events.get(timeout=5)
+    assert event["type"] == "verify" and event["run_id"] == run_id
+    channel.on_event(event)
+    channel.on_event(event)
+    assert len(transport.sent) == 1
+    assert f"#{run_id} SUCCEEDED" in transport.sent[0][1]
+    assert wait_until(lambda: not container.scrub_status()["running"])
+    scheduled = container.trigger_scrub()
+    status = container.scrub_status()
+    assert status["manual"]["run_id"] == run_id
+    assert status["scheduled"]["run_id"] == scheduled["run_id"] != run_id

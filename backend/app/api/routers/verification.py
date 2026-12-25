@@ -90,11 +90,22 @@ def register_reports(router, ctx):
             return rows(s, run_id, kind, account_id, offset, limit)
 
     @router.get("/api/v1/verifications/{run_id}/export")
-    def export(request: Request, run_id: int, format: Literal["json", "csv"] = "json"):
+    def export(
+        request: Request,
+        run_id: int,
+        format: Literal["json", "csv"] = "json",
+        account_id: int | None = None,
+        kind: Literal["missing", "corrupt", "offline", "changed", "read_error", "quarantine_failed"]
+        | None = None,
+    ):
         ctx.require_admin(request)
         with factory() as s:
             report = get(s, run_id)
-            items = rows(s, run_id)
+            items = rows(s, run_id, kind, account_id)
+            if account_id is not None or kind:
+                report.update(
+                    findings_account_id=account_id, findings_kind=kind, exported_findings=len(items)
+                )
         headers = {
             "Content-Disposition": f'attachment; filename="verification-{run_id}.{format}"',
             "Cache-Control": "no-store",

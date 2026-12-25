@@ -100,6 +100,7 @@ def prune(factory):
 def run(scrub, factory, data):
     """Freeze identity and baseline before processing. Never paginate on verified_at."""
     pending = []
+    repair_ids = set()
     try:
         q = (
             select(
@@ -167,7 +168,8 @@ def run(scrub, factory, data):
                     data["missing"] += 1
                 if quarantine and current_target(factory, target.resource_id):
                     task_id = scrub.queue.enqueue([target.resource_id])[0]
-                    data["repair_tasks"] += 1
+                    repair_ids.add(task_id)
+                    data["repair_tasks"] = len(repair_ids)
                 pending.append(
                     VerificationFinding(
                         run_id=data["run_id"],
@@ -192,6 +194,8 @@ def run(scrub, factory, data):
 def current_target(factory, rid):
     with factory() as s:
         resource = s.get(CloudResource, rid)
+        if resource is None:
+            return False
         latest = s.scalar(
             select(ScanRun)
             .where(ScanRun.library_id == resource.library_id)

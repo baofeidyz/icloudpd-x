@@ -216,7 +216,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "ev_scan_done": "⟳ 扫描 #{id} 完成：{state} / 覆盖 {coverage}",
         "ev_auth": "🔑 {msg}",
         "ev_auth_default": "需要重新认证（WebUI → iCloud 认证）",
-        "ev_verify": "✓ 校验完成：{summary}",
+        "ev_verify": "🔎 校验：{summary}",
         "tg_scan_head": "⟳ 扫描进行中：run #{run}",
         "tg_scan_expected": " · 云端计数 {n}",
         "tg_scan_pages": "已扫 {n} 页",
@@ -329,7 +329,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "ev_scan_done": "⟳ Scan #{id} finished: {state} / coverage {coverage}",
         "ev_auth": "🔑 {msg}",
         "ev_auth_default": "Re-authentication required (WebUI → iCloud sign-in)",
-        "ev_verify": "✓ Scrub finished: {summary}",
+        "ev_verify": "🔎 Integrity check: {summary}",
         "tg_scan_head": "⟳ Scan in progress: run #{run}",
         "tg_scan_expected": " · cloud count {n}",
         "tg_scan_pages": "{n} pages scanned",
@@ -442,7 +442,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "ev_scan_done": "⟳ 掃描 #{id} 完成：{state} / 覆蓋 {coverage}",
         "ev_auth": "🔑 {msg}",
         "ev_auth_default": "需要重新認證（WebUI → iCloud 登入）",
-        "ev_verify": "✓ 校驗完成：{summary}",
+        "ev_verify": "🔎 校驗：{summary}",
         "tg_scan_head": "⟳ 掃描進行中：run #{run}",
         "tg_scan_expected": " · 雲端計數 {n}",
         "tg_scan_pages": "已掃 {n} 頁",
@@ -555,7 +555,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "ev_scan_done": "⟳ スキャン #{id} 完了：{state} / カバレッジ {coverage}",
         "ev_auth": "🔑 {msg}",
         "ev_auth_default": "再認証が必要です（WebUI → iCloud ログイン）",
-        "ev_verify": "✓ 検証完了：{summary}",
+        "ev_verify": "🔎 検証：{summary}",
         "tg_scan_head": "⟳ スキャン中：run #{run}",
         "tg_scan_expected": " · クラウド件数 {n}",
         "tg_scan_pages": "{n} ページ走査",
@@ -668,7 +668,7 @@ _TG_STRINGS: dict[str, dict[str, str]] = {
         "ev_scan_done": "⟳ 스캔 #{id} 완료: {state} / 커버리지 {coverage}",
         "ev_auth": "🔑 {msg}",
         "ev_auth_default": "재인증이 필요합니다(WebUI → iCloud 로그인)",
-        "ev_verify": "✓ 검사 완료: {summary}",
+        "ev_verify": "🔎 검사: {summary}",
         "tg_scan_head": "⟳ 스캔 진행 중: run #{run}",
         "tg_scan_expected": " · 클라우드 개수 {n}",
         "tg_scan_pages": "{n}페이지 스캔함",
@@ -1114,6 +1114,7 @@ class TelegramChannel(InteractiveChannel):
         self.config_source = config_source
         self._clock = clock
         self._transport: Transport = transport if transport is not None else HttpTransport(token)
+        self._verify_runs: dict[int, None] = {}
         self._offset = 0
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -1235,7 +1236,13 @@ class TelegramChannel(InteractiveChannel):
         if etype == "sync":
             self._on_sync_completed(event)
             return
-        # scan 终态 / auth / verify：逐条即时推送（原行为）
+        if etype == "verify" and isinstance(run_id := event.get("run_id"), int):
+            with self._lock:
+                if run_id in self._verify_runs:
+                    return
+                self._verify_runs[run_id] = None
+                if len(self._verify_runs) > 256:
+                    del self._verify_runs[next(iter(self._verify_runs))]
         text = self.format_event(event)
         if text is None:
             return
