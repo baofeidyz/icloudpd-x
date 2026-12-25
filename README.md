@@ -145,11 +145,12 @@ Tick “Edited JPEG (adjusted)” under backup photo versions on the iCloud acco
 
 Full verification rereads file contents. Fast checks can skip previously hashed files with unchanged size and modification time and may miss same-size corruption. CSV and JSON reports contain relative paths. Keep exports private.
 
-### File cleanup
+### iCloud file cleanup
 
 Select an account and sort files by size in the cleanup tab. The list comes from the latest complete scan and may differ from the current iCloud library.
 
-- Click a filename to view an image or play and seek through a video. Preview uses a verified local copy when available. If the local file is missing or fails to play, the viewer requests an iCloud preview of that file, edited or original as listed (medium, or large or small when no medium exists), then tries the original cloud resource if needed. This uses network data. Files are served without transcoding, so HEIC and HEVC support depends on your browser and device.
+- The grid opens by default. Switch to the list for a denser view. Your browser remembers your choice. Cards show file size, capture time in your local time zone, and the camera model when recorded. Loading thumbnails and device metadata from iCloud uses network data without downloading originals.
+- Click a thumbnail or filename to view an image or play and seek through a video. Preview uses a verified local copy when available. If the local file is missing or fails to play, the viewer requests an iCloud preview of that file, edited or original as listed (medium, or large or small when no medium exists), then tries the original cloud resource if needed. This uses network data. Files are served without transcoding, so HEIC and HEVC support depends on your browser and device.
 - **Each action affects one entire photo or video.** Selecting the MOV component of a Live Photo also affects its paired image. Changes to a shared library may affect other members.
 - Review the affected files in the dialog. Type the exact phrase shown in your interface language, then confirm.
 - The server rechecks the local backups and streams the associated files from iCloud to compare their contents. Large files can take time and consume download bandwidth. A matching filename and size alone are insufficient. If a backup is incomplete or cannot be verified, cleanup is blocked. To proceed independently, use your Apple device.

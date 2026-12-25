@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.app.api.common import ApiContext, ApiError
@@ -52,6 +52,30 @@ def register(app, ctx: ApiContext):
             **inventory(ctx.container, account_id, page, page_size, order, q, min_bytes),
         }
 
+    @router.get("/camera")
+    def camera(
+        request: Request,
+        response: Response,
+        account_id: RecordId,
+        scan_id: RecordId,
+        asset_id: RecordId,
+        resource_id: RecordId,
+    ):
+        from backend.app.service.cleanup import preview_source
+
+        ctx.require_admin(request)
+        response.headers["Cache-Control"] = "private, no-store"
+        try:
+            adapter, resource, _, route, external_id = preview_source(
+                ctx.container, account_id, scan_id, asset_id, resource_id
+            )
+        except CleanupError as exc:
+            raise ApiError(404, exc.code, str(exc)) from exc
+        try:
+            return {"camera": adapter.cleanup_camera(route, external_id, resource.external_resource_key)}
+        except Exception:
+            raise ApiError(502, "CAMERA_UNAVAILABLE", "Camera metadata unavailable") from None
+
     @router.get("/preview")
     def preview(
         request: Request,
@@ -59,7 +83,7 @@ def register(app, ctx: ApiContext):
         scan_id: RecordId,
         asset_id: RecordId,
         resource_id: RecordId,
-        variant: Literal["local", "rendition", "original"] = "local",
+        variant: Literal["local", "rendition", "original", "thumbnail"] = "local",
     ):
         from backend.app.api.preview import media_response
         from backend.app.service.cleanup import preview_source

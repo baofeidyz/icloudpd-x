@@ -236,10 +236,16 @@ def inventory(container, account_id, page, page_size, order, q, min_bytes):
         items = []
         for run, aid, rid in rows:
             parts = groups[run, aid]
+            resource = next(r for r in parts if r.id == rid)
+            try:
+                captured = json.loads(resource.metadata_json or "{}").get("asset_date")
+            except (ValueError, AttributeError):
+                captured = None
             backed = bool(_evidence(assets[aid], parts, copies))
             items.append(
                 {
-                    **_file(next(r for r in parts if r.id == rid)),
+                    **_file(resource),
+                    "captured_at": captured if isinstance(captured, str) else None,
                     "scan_id": run,
                     "asset_id": aid,
                     "resource_id": rid,

@@ -26,6 +26,7 @@ ROUTE_SNAPSHOT = [
  ["GET", "/api/v1/verifications/{run_id}/export", []],
 
  ["GET", "/api/v1/cleanup", []],
+ ["GET", "/api/v1/cleanup/camera", []],
  ["GET", "/api/v1/cleanup/preview", []],
  ["POST", "/api/v1/cleanup", []],
  [

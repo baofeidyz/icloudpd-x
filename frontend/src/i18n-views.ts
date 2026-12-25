@@ -5,6 +5,10 @@ export type Locale = 'zh-Hans' | 'zh-Hant' | 'en' | 'ja' | 'ko'
 export const viewDicts: Record<Locale, Record<string, string>> = {
   'zh-Hans': {
     'v.cleanup.close': '关闭',
+    'v.cleanup.noThumb': '缩略图不可用',
+    'v.cleanup.captured': '拍摄时间', 'v.cleanup.camera': '拍摄设备',
+    'v.cleanup.noCamera': '未记录设备', 'v.cleanup.cameraError': '设备读取失败',
+    'v.cleanup.grid': '网格', 'v.cleanup.list': '列表',
     'v.cleanup.mediaError': '预览失败，请检查本地备份、iCloud 连接或浏览器是否支持该格式。',
     'v.cleanup.intro': '按文件大小查看最近一次完整扫描的结果。删除会将整张照片或整个视频移到 iCloud「最近删除」，保留本地备份。',
     'v.cleanup.select': '请先在顶部选择一个账号。',
@@ -361,6 +365,10 @@ export const viewDicts: Record<Locale, Record<string, string>> = {
   },
   'zh-Hant': {
     'v.cleanup.close': '關閉',
+    'v.cleanup.noThumb': '縮圖無法使用',
+    'v.cleanup.captured': '拍攝時間', 'v.cleanup.camera': '拍攝裝置',
+    'v.cleanup.noCamera': '未記錄裝置', 'v.cleanup.cameraError': '裝置讀取失敗',
+    'v.cleanup.grid': '網格', 'v.cleanup.list': '列表',
     'v.cleanup.mediaError': '預覽失敗，請檢查本機備份、iCloud 連線或瀏覽器是否支援此格式。',
     'v.cleanup.intro': '依檔案大小查看最近一次完整掃描結果。刪除會將整張照片或整部影片移到 iCloud「最近刪除」，保留本機備份。',
     'v.cleanup.select': '請先在上方選擇一個帳號。',
@@ -717,6 +725,10 @@ export const viewDicts: Record<Locale, Record<string, string>> = {
   },
   en: {
     'v.cleanup.close': 'Close',
+    'v.cleanup.noThumb': 'Thumbnail unavailable',
+    'v.cleanup.captured': 'Captured', 'v.cleanup.camera': 'Camera',
+    'v.cleanup.noCamera': 'No camera recorded', 'v.cleanup.cameraError': 'Camera lookup failed',
+    'v.cleanup.grid': 'Grid', 'v.cleanup.list': 'List',
     'v.cleanup.mediaError': 'Preview failed. Check the local backup, iCloud connection and browser format support.',
     'v.cleanup.intro': 'Browse files by size from the latest complete scan. Deleting moves the entire photo or video to Recently Deleted in iCloud. Local backups stay intact.',
     'v.cleanup.select': 'Select one account at the top to continue.',
@@ -1075,6 +1087,10 @@ export const viewDicts: Record<Locale, Record<string, string>> = {
   },
   ja: {
     'v.cleanup.close': '閉じる',
+    'v.cleanup.noThumb': 'サムネイルなし',
+    'v.cleanup.captured': '撮影日時', 'v.cleanup.camera': '撮影機器',
+    'v.cleanup.noCamera': '機器情報なし', 'v.cleanup.cameraError': '機器情報の取得失敗',
+    'v.cleanup.grid': 'グリッド', 'v.cleanup.list': 'リスト',
     'v.cleanup.mediaError': 'プレビューできません。バックアップ、iCloud 接続、ブラウザの対応形式を確認してください。',
     'v.cleanup.intro': '直近の完全なスキャン結果をサイズ順に表示します。削除すると写真やビデオ全体が iCloud の「最近削除した項目」に移り、ローカルのバックアップは残ります。',
     'v.cleanup.select': '上部でアカウントを 1 つ選んでください。',
@@ -1434,6 +1450,10 @@ export const viewDicts: Record<Locale, Record<string, string>> = {
   },
   ko: {
     'v.cleanup.close': '닫기',
+    'v.cleanup.noThumb': '미리보기 없음',
+    'v.cleanup.captured': '촬영 시간', 'v.cleanup.camera': '촬영 기기',
+    'v.cleanup.noCamera': '기기 정보 없음', 'v.cleanup.cameraError': '기기 정보 불러오기 실패',
+    'v.cleanup.grid': '그리드', 'v.cleanup.list': '목록',
     'v.cleanup.mediaError': '미리보기 실패. 백업, iCloud 연결 및 브라우저의 지원 형식을 확인하세요.',
     'v.cleanup.intro': '최근 완료된 스캔의 파일을 크기순으로 표시합니다. 삭제하면 사진이나 비디오 전체가 iCloud의 ‘최근 삭제된 항목’으로 이동합니다. 로컬 백업은 유지됩니다.',
     'v.cleanup.select': '상단에서 계정 하나를 선택하세요.',

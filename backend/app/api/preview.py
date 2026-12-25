@@ -102,13 +102,14 @@ def media_response(value, adapter, resource, copy, route, asset_id, *, variant):
             )
         except Exception:
             raise ApiError(502, "PREVIEW_FAILED", "Cloud preview unavailable") from None
-    elif variant == "rendition":
+    elif variant in ("rendition", "thumbnail"):
         try:
             version = adapter.preview_version(
                 route,
                 asset_id,
                 resource.external_resource_key,
                 resource.role in ("original_video", "edited_video", "live_motion"),
+                thumbnail=variant == "thumbnail",
             )
         except Exception:
             raise ApiError(502, "PREVIEW_FAILED", "Cloud preview unavailable") from None
@@ -142,7 +143,7 @@ def media_response(value, adapter, resource, copy, route, asset_id, *, variant):
         try:
             source = (
                 fetch(start, end)
-                if variant == "rendition" or legacy_edit
+                if variant in ("rendition", "thumbnail") or legacy_edit
                 else adapter.open_preview(
                     resource.external_resource_key, resource.version_key, start, end
                 )

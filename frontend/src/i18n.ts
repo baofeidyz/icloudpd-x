@@ -19,7 +19,7 @@ export const LOCALES: { value: Locale; label: string }[] = [
 
 export const baseDicts: Record<Locale, Record<string, string>> = {
   'zh-Hans': {
-    'nav.cleanup': '文件清理',
+    'nav.cleanup': 'iCloud文件清理',
     'nav.dashboard': '仪表盘',
     'nav.auth': 'iCloud 认证',
     'nav.scans': '扫描历史',
@@ -274,7 +274,7 @@ export const baseDicts: Record<Locale, Record<string, string>> = {
     'auth.smsSent': '短信验证码已发送，请输入后点「验证并登录」。',
   },
   'zh-Hant': {
-    'nav.cleanup': '檔案清理',
+    'nav.cleanup': 'iCloud檔案清理',
     'nav.dashboard': '儀表板',
     'nav.auth': 'iCloud 認證',
     'nav.scans': '掃描歷史',
@@ -527,7 +527,7 @@ export const baseDicts: Record<Locale, Record<string, string>> = {
     'layout.hint': '該目錄就是最終落盤目錄（共享圖庫不再自動新建子目錄）；存量檔案不受影響',
   },
   en: {
-    'nav.cleanup': 'File cleanup',
+    'nav.cleanup': 'iCloud file cleanup',
     'nav.dashboard': 'Dashboard',
     'nav.auth': 'iCloud Auth',
     'nav.scans': 'Scan History',
@@ -773,7 +773,7 @@ export const baseDicts: Record<Locale, Record<string, string>> = {
     'layout.hint': 'This folder is the final destination (the shared library no longer gets an automatic subfolder); existing files are unaffected.',
   },
   ja: {
-    'nav.cleanup': 'ファイル整理',
+    'nav.cleanup': 'iCloudファイル整理',
     'nav.dashboard': 'ダッシュボード',
     'nav.auth': 'iCloud 認証',
     'nav.scans': 'スキャン履歴',
@@ -1019,7 +1019,7 @@ export const baseDicts: Record<Locale, Record<string, string>> = {
     'layout.hint': 'このフォルダが最終的な保存先です（共有ライブラリに自動サブフォルダは作成しません）；既存ファイルは影響を受けません',
   },
   ko: {
-    'nav.cleanup': '파일 정리',
+    'nav.cleanup': 'iCloud 파일 정리',
     'nav.dashboard': '대시보드',
     'nav.auth': 'iCloud 인증',
     'nav.scans': '스캔 기록',

@@ -21,6 +21,12 @@ defineProps<{ name: string; size?: number }>()
       <path d="M12 12 L15.5 8.5" />
       <path d="M12 3 v2 M21 12 h-2 M12 21 v-2 M3 12 h2" />
     </template>
+    <template v-else-if="name === 'grid'">
+      <rect v-for="n in 4" :key="n" :x="n % 2 ? 3 : 14" :y="n <= 2 ? 3 : 14" width="7" height="7" rx="1.5" />
+    </template>
+    <template v-else-if="name === 'list'">
+      <path d="M3 5h1m4 0h13M3 12h1m4 0h13M3 19h1m4 0h13" />
+    </template>
     <template v-else-if="name === 'key'">
       <!-- 钥匙：iCloud 认证 -->
       <circle cx="8" cy="14" r="4" />

@@ -258,16 +258,17 @@ def test_media_preview(setup, monkeypatch, tmp_path):
     assert get("bytes=0-", scan_id=1).status_code == 404
     assert get("bytes=0-", account_id=2).status_code == 404
     assert get("bytes=0-", resource_id=1).content == b"pic"
-    def rendition(route, asset, key, video):
+    def rendition(route, asset, key, video, *, thumbnail=False):
         assert (asset, key, video) == ("live", "b.mov", True)
         def fetch(start, end):
             assert (start, end) == (1, 2)
             data = BytesIO(b"bc")
             return SimpleNamespace(status_code=206, headers={"Content-Range": "bytes 1-2/3"},
                                    raw=data, close=data.close)
-        return 3, "video/mp4", fetch
+        return 3, "image/jpeg" if thumbnail else "video/mp4", fetch
 
     monkeypatch.setattr(service.adapter, "preview_version", rendition, raising=False)
+    assert get("bytes=1-", variant="thumbnail").headers["content-type"] == "image/jpeg"
     preview = get("bytes=1-", variant="rendition")
     assert preview.content == b"bc" and preview.headers["content-type"] == "video/mp4"
     assert preview.headers["content-range"] == "bytes 1-2/3"
@@ -323,3 +324,17 @@ async def test_interrupted_preview_releases_the_cloud_stream():
     # Starlette cancels the response task instead of raising, so only the cleanup is observable.
     await stream({"type": "http", "method": "GET", "headers": []}, receive, send)
     source.close.assert_called_once()
+
+
+def test_camera_is_admin_and_snapshot_scoped(setup, monkeypatch):
+    client, service, writes = setup
+    path = URL + "/camera"
+    params = dict(account_id=1, scan_id=2, asset_id=1, resource_id=2)
+    monkeypatch.setattr(service.adapter, "cleanup_camera", lambda *args: "Camera", raising=False)
+    result = client.get(path, params=params)
+    assert result.json() == {"camera": "Camera"}
+    assert "no-store" in result.headers["cache-control"]
+    assert client.get(path, params=dict(params, scan_id=1)).status_code == 404
+    client.cookies.clear()
+    assert client.get(path, params=params).status_code == 401
+    assert not writes

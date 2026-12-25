@@ -44,7 +44,7 @@ beforeEach(() => {
   locale.value = 'zh-Hans'
   accounts.value = [account]
   selectedAccountId.value = null
-  vi.spyOn(api, 'get').mockResolvedValue(response)
+  vi.spyOn(api, 'get').mockResolvedValue(structuredClone(response))
   vi.spyOn(api, 'postOnce').mockResolvedValue({ status: 'moved' })
 })
 afterEach(() => {
@@ -54,6 +54,45 @@ afterEach(() => {
 })
 
 describe('cleanup', () => {
+  it('uses lazy stills, switches layout without reloading, and opens the viewer from a cover', async () => {
+    await mount()
+    const cover = el.querySelector<HTMLButtonElement>('.tiles .cover')!
+    const image = cover.querySelector('img')!
+    expect(image.getAttribute('loading')).toBe('lazy')
+    expect(image.src).toContain('resource_id=13&variant=thumbnail')
+    vi.mocked(api.get).mockResolvedValueOnce({ camera: null })
+    image.dispatchEvent(new Event('error'))
+    expect(image.hidden).toBe(true)
+    cover.click()
+    await flush()
+    expect(el.querySelector<HTMLDialogElement>('.viewer')!.open).toBe(true)
+    el.querySelector<HTMLButtonElement>('.viewer button')!.click()
+    el.querySelector<HTMLButtonElement>('.layouts button:last-child')!.click()
+    await flush()
+    expect(el.querySelector('.cover')).toBeNull()
+    expect(localStorage.getItem('cleanup-layout')).toBe('list')
+    expect(api.get).toHaveBeenCalledTimes(2)
+    expect(api.postOnce).not.toHaveBeenCalled()
+    localStorage.removeItem('cleanup-layout')
+  })
+
+  it('keeps capture details visible after lazy loading without hovering', async () => {
+    vi.mocked(api.get).mockResolvedValueOnce({
+      ...response, items: [{ ...item, captured_at: '2026-12-13T08:59:03Z' }],
+    }).mockResolvedValueOnce({ camera: 'Camera A' })
+    await mount()
+    const cover = el.querySelector('.cover')!
+    expect(api.get).toHaveBeenCalledTimes(1)
+    cover.querySelector('img')!.dispatchEvent(new Event('load'))
+    await flush()
+    expect(el.querySelector('.capture')?.textContent).toContain('2026-12')
+    await vi.waitFor(() => expect(el.querySelector('.capture')?.textContent).toContain('Camera A'))
+    expect(api.get).toHaveBeenLastCalledWith(expect.stringContaining('/camera?account_id=7&scan_id=11&asset_id=12&resource_id=13'))
+    cover.dispatchEvent(new Event('mouseleave'))
+    await flush()
+    expect(el.querySelector('.capture')?.textContent).toContain('Camera A')
+  })
+
   it('previews even a locked video and releases it on close', async () => {
     const movie = { ...item, filename: 'a.MOV', backed_up: false, can_delete: false }
     vi.mocked(api.get).mockResolvedValue({ ...response, items: [movie] })

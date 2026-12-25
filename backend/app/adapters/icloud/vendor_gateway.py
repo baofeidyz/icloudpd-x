@@ -456,7 +456,7 @@ def _cleanup_records(library: Any, operation: str, data: dict[str, Any]) -> list
     return records
 
 
-def _cleanup_pair(library: Any, asset_id: str, master_id: str) -> tuple[dict, dict]:
+def _record_pair(library: Any, asset_id: str, master_id: str) -> tuple[dict, dict]:
     requested = [
         {"recordName": asset_id, "recordType": "CPLAsset"},
         {"recordName": master_id, "recordType": "CPLMaster"},
@@ -471,9 +471,15 @@ def _cleanup_pair(library: Any, asset_id: str, master_id: str) -> tuple[dict, di
         _require_cleanup(isinstance(tag, str) and bool(tag))
     fields = by_type["CPLAsset"]["fields"]
     _require_cleanup(fields["masterRef"]["value"]["recordName"] == master_id)
+    return by_type["CPLAsset"], by_type["CPLMaster"]
+
+
+def _cleanup_pair(library: Any, asset_id: str, master_id: str) -> tuple[dict, dict]:
+    asset, master = _record_pair(library, asset_id, master_id)
+    fields = asset["fields"]
     for flag in ("isDeleted", "isExpunged"):
         _require_cleanup(flag not in fields or fields[flag]["value"] == 0)
-    return by_type["CPLAsset"], by_type["CPLMaster"]
+    return asset, master
 
 
 def _verify_cleanup_bytes(
@@ -778,7 +784,7 @@ def resource_identity(master, asset, version):
     return f"{identity}:{version.role.value}:{version.size_key}"
 
 
-def preview_version(photos, route, asset_id, resource_key, video):
+def preview_version(photos, route, asset_id, resource_key, video, *, thumbnail=False):
     """Read a display rendition from this asset's zone, independent of backup policy.
 
     An edited asset carries renditions of the adjustment while its master carries
@@ -789,6 +795,10 @@ def preview_version(photos, route, asset_id, resource_key, video):
     master_id = resource_key.split(":", 1)[0].split("@", 1)[0]
     asset, master = _cleanup_pair(_cleanup_library(photos, route), asset_id, master_id)
     prefixes = ("resVidMed", "resVidSmall") if video else ("resJPEGMed", "resJPEGLarge", "resJPEGThumb")
+    if thumbnail:
+        # Video cards use a still poster. Never stream a movie into the grid.
+        video = False
+        prefixes = ("resJPEGThumb", "resJPEGMed")
     segments = resource_key.split(":")
     records = (master, asset)
     if len(segments) >= 3 and segments[-2].startswith("edited_"):
@@ -806,3 +816,11 @@ def preview_version(photos, route, asset_id, resource_key, video):
                 mime = "video/quicktime" if kind == "com.apple.quicktime-movie" else "video/mp4"
             return url, size, mime
     return None
+
+
+def cleanup_camera(photos, route, asset_id, key):
+    from .camera import camera_model
+
+    library = _cleanup_library(photos, route)
+    _, master = _record_pair(library, asset_id, key.split(":", 1)[0].split("@", 1)[0])
+    return camera_model(master["fields"], library.session)

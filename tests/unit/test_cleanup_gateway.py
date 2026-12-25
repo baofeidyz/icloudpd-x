@@ -290,3 +290,44 @@ def test_legacy_edit_preview_uses_asset_and_snapshot_checksum(cloud):
         preview()
     cloud.session.get.assert_called_once()
     assert not cloud.writes
+
+
+def test_video_grid_uses_only_still_previews(cloud):
+    fields = cloud.master["fields"]
+    fields.update(media("resVidMed"))
+    def poster():
+        return cloud.adapter.preview_version("library", "a", "m:original_video:original", True, thumbnail=True)
+
+    assert poster() is None
+    fields.update(media("resJPEGMed"))
+    fields.update(media("resJPEGThumb"))
+    size, mime, fetch = poster()
+    assert (size, mime) == (3, "image/jpeg")
+    fetch(0, 2)
+    assert cloud.session.get.call_args.args[0].endswith("/resJPEGThumb")
+
+
+def test_camera_reads_only_device_from_inline_metadata(cloud):
+    import base64
+    import plistlib
+
+    data = {"{TIFF}": {"Make": "Apple", "Model": "iPhone"}, "{GPS}": {"Latitude": 1}}
+    raw = plistlib.dumps(data, fmt=plistlib.FMT_BINARY)
+    cloud.master["fields"]["mediaMetaDataEnc"] = {"value": base64.b64encode(raw).decode()}
+    assert cloud.adapter.cleanup_camera("library", "a", "m@a:edited_image:adjusted") == "Apple iPhone"
+    cloud.session.get.assert_not_called()
+    cloud.asset["fields"]["masterRef"]["value"]["recordName"] = "other"
+    with pytest.raises(AdapterError):
+        cloud.adapter.cleanup_camera("library", "a", "m:original_image:original")
+
+
+@pytest.mark.parametrize("encoder,expected", [(b"DJI Osmo Nano", "DJI Osmo Nano"), (b"DJI OsmoPocket3", "DJI OsmoPocket3"), (b"FFmpeg", None)])
+def test_quicktime_dji_device_in_nested_encoder(encoder, expected):
+    from backend.app.adapters.icloud.camera import _quicktime
+
+    def atom(key, body):
+        return (len(body) + 8).to_bytes(4, "big") + key + body
+
+    field = atom(b"\xa9too", atom(b"data", bytes(8) + encoder))
+    meta = atom(b"meta", bytes(4) + atom(b"ilst", field))
+    assert _quicktime(atom(b"moov", atom(b"udta", meta))) == (None, expected)

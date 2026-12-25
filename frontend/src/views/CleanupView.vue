@@ -2,6 +2,7 @@
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { accountLabel, accounts, selectedAccountId } from '../accountStore'
 import { api, ApiError } from '../api'
+import { formatLocalTime } from '../format'
 import { fmtBytes } from '../bytes'
 import Icon from '../components/Icon.vue'
 import { useI18n } from '../i18n'
@@ -16,6 +17,9 @@ interface Item extends Part {
   asset_id: number
   resource_id: number
   scope: string
+  captured_at?: string | null
+  camera?: string | null
+  cameraError?: boolean
   local_preview: boolean
   backed_up: boolean
   can_delete: boolean
@@ -68,16 +72,51 @@ function nextVersion() {
   variants.value.shift()
 }
 
-function showPreview(item: Item) {
-  if (!accountId.value) return
+const layoutKey = 'cleanup-layout'
+const layouts = ['grid', 'list'] as const
+const layout = ref(localStorage.getItem(layoutKey) === 'list' ? 'list' : 'grid')
+watch(layout, mode => localStorage.setItem(layoutKey, mode))
+const isVideo = (item: Item) => ['original_video', 'edited_video', 'live_motion'].includes(item.role) || /\.(mov|mp4|m4v|webm)$/i.test(item.filename)
+
+function previewUrl(item: Item, path = 'preview') {
   const params = new URLSearchParams({
     account_id: String(accountId.value), scan_id: String(item.scan_id),
     asset_id: String(item.asset_id), resource_id: String(item.resource_id),
   })
+  return `${endpoint}/${path}?${params}`
+}
+
+// Follow the browser's lazy thumbnail loading and bound concurrent iCloud reads.
+const queue: Item[] = []
+let active = 0
+function enqueueCamera(item: Item) {
+  if (item.camera !== undefined || queue.includes(item)) return
+  queue.push(item)
+  drainCameraQueue()
+}
+
+function drainCameraQueue() {
+  while (active < 3 && queue.length) {
+    const item = queue.shift()!
+    if (layout.value !== 'grid' || !inventory.value?.items.includes(item)) continue
+    active++
+    item.cameraError = false
+    api.get<{ camera: string | null }>(previewUrl(item, 'camera'))
+      .then(result => { item.camera = result.camera })
+      .catch(() => { item.cameraError = true })
+      .finally(() => {
+        active--
+        drainCameraQueue()
+      })
+  }
+}
+
+function showPreview(item: Item) {
+  if (!accountId.value) return
   variants.value = item.local_preview ? ['local', 'rendition', 'original'] : ['rendition', 'original']
   preview.value = {
-    name: item.filename, url: `${endpoint}/preview?${params}`,
-    video: ['original_video', 'edited_video', 'live_motion'].includes(item.role) || /\.(mov|mp4|m4v|webm)$/i.test(item.filename),
+    name: item.filename, url: previewUrl(item),
+    video: isVideo(item),
   }
   viewer.value?.showModal()
 }
@@ -104,6 +143,7 @@ async function review(item: Item) {
 }
 
 async function load(p = 1) {
+  queue.length = 0
   clearTimeout(timer)
   const request = ++revision
   const id = accountId.value
@@ -143,6 +183,7 @@ watch(query, () => {
   timer = window.setTimeout(() => void load(), 300)
 })
 onUnmounted(() => {
+  queue.length = 0
   revision++
   clearTimeout(timer)
 })
@@ -203,6 +244,11 @@ function dismiss() {
       <button class="btn" :disabled="loading" @click="load(page)">
         <Icon name="scan" :size="15" />{{ t('v.cleanup.refresh') }}
       </button>
+      <div class="layouts">
+        <button v-for="mode in layouts" :key="mode" :aria-pressed="layout === mode" @click="layout = mode">
+          <Icon :name="mode" :size="16" />{{ t('v.cleanup.' + mode) }}
+        </button>
+      </div>
     </div>
     <p v-if="success" role="status" class="notice success">{{ success }} · {{ t('v.cleanup.done') }}</p>
     <p v-if="loading" class="notice" role="status">{{ t('v.wh.loading') }}</p>
@@ -214,8 +260,18 @@ function dismiss() {
           <strong>{{ t('v.cleanup.total', { n: inventory.total.toLocaleString(locale) }) }}</strong>
           <span>{{ page }} / {{ pages }}</span>
         </div>
-        <ul class="glass list-wrap files">
-          <li v-for="item in inventory.items" :key="[item.scan_id, item.asset_id, item.resource_id].join('-')">
+        <ul class="files" :class="layout === 'grid' ? 'tiles' : 'glass list-wrap'">
+          <li :class="{ glass: layout === 'grid' }" v-for="item in inventory.items" :key="[item.scan_id, item.asset_id, item.resource_id].join('-')">
+            <button v-if="layout === 'grid'" class="cover" :aria-label="item.filename" @click="showPreview(item)">
+              <span class="missing">{{ t('v.cleanup.noThumb') }}</span>
+              <img :src="previewUrl(item) + '&variant=thumbnail'" alt="" loading="lazy" decoding="async"
+                @load="enqueueCamera(item)" @error="($event.target as HTMLImageElement).hidden = true; enqueueCamera(item)" />
+              <Icon v-if="isVideo(item)" class="play" name="play" :size="32" />
+              <span class="capture">
+                <time v-if="item.captured_at" :datetime="item.captured_at" :title="t('v.cleanup.captured')">{{ formatLocalTime(item.captured_at) }}</time>
+                <span :title="t('v.cleanup.camera')">{{ item.cameraError ? t('v.cleanup.cameraError') : item.camera === undefined ? '…' : item.camera || t('v.cleanup.noCamera') }}</span>
+              </span>
+            </button>
             <div class="name">
               <button class="preview-link" @click="showPreview(item)">
                 <bdi>{{ item.filename }}</bdi>
@@ -345,5 +401,33 @@ dialog .actions { justify-content: flex-end; }
   .files li { grid-template-columns: minmax(0, 1fr) auto; gap: .55rem; padding: .9rem; }
   .filters input { flex-basis: 100%; }
   .filters .btn, .filters select { padding: .5rem .65rem; font-size: .8rem; }
+}
+.layouts { display: flex; padding: 3px; border: 1px solid var(--glass-border); border-radius: 1rem; background: var(--glass); }
+.layouts button { display: flex; align-items: center; gap: .35rem; padding: .5rem .7rem; font: inherit; font-size: .82rem; border: 0; border-radius: .75rem; background: none; color: var(--text-dim); cursor: pointer; }
+.layouts [aria-pressed=true] { background: var(--accent); color: #101828; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 13rem), 1fr)); gap: .85rem; }
+.tiles li { position: relative; overflow: hidden; grid-template-columns: minmax(0,1fr) auto; grid-template-rows: auto 1fr auto; align-items: center; gap: .65rem .25rem; padding: 0 .8rem .8rem; border: 1px solid var(--glass-border); border-radius: 1rem; }
+.tiles .cover { position: relative; grid-column: 1/-1; justify-self: stretch; display: grid; place-items: center; margin: 0 -.8rem; aspect-ratio: 4/3; width: calc(100% + 1.6rem); padding: 0; border: 0; background: var(--track); color: var(--text-dim); cursor: pointer; }
+.cover .capture {
+  position: absolute; inset: auto 0 0; display: grid; gap: .1rem; padding: 1rem .65rem .45rem;
+  background: linear-gradient(to top, #070913eb, #070913bc 72%, transparent); color: white;
+  font: 500 .74rem/1.4 system-ui; text-align: left; overflow-wrap: anywhere; pointer-events: none;
+}
+.capture time { font-variant-numeric: tabular-nums; }
+.capture span { font-weight: 650; }
+.cover .missing { visibility: hidden; font-size: .8rem; }
+.cover:has(img[hidden]) .missing { visibility: visible; }
+.cover:has(img[hidden]) .play { display: none; }
+.cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.cover .play, .tiles .size { position: absolute; color: white; background: #101828bd; pointer-events: none; }
+.cover .play { border-radius: 50%; padding: .4rem; }
+.tiles .size { top: .55rem; right: .55rem; border-radius: .5rem; padding: .22rem .45rem; font-size: .75rem; }
+.tiles .name { grid-column: 1/-1; align-self: start; min-width: 0; }
+.tiles .btn { padding: .4rem .55rem; font-size: .76rem; white-space: normal; }
+@media (max-width: 510px) {
+  .cover .capture { font-size: .67rem; padding: .6rem .4rem .3rem; }
+  .tiles { grid-template-columns: repeat(2,minmax(0,1fr)); gap: .5rem; }
+  .tiles li { grid-template-columns: minmax(0,1fr); grid-template-rows: auto 1fr auto auto; }
+  .tiles .btn { justify-self: stretch; }
 }
 </style>

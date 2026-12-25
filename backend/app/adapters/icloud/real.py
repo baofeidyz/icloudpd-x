@@ -1366,6 +1366,10 @@ class RealICloudAdapter:
             resource=resource, download_url=url, range_resume_supported=False
         )
 
+    def cleanup_camera(self, route, asset_id, key):
+        self.ensure_authenticated()
+        return vendor_gateway.cleanup_camera(self._photos_service(), route, asset_id, key)
+
     def legacy_edit_preview(self, route, asset_id, key, size, algorithm, checksum):
         self.ensure_authenticated()
         photos = self._require_service("download").photos
@@ -1387,10 +1391,10 @@ class RealICloudAdapter:
         ]
         return mime, self._preview_fetcher(url)
 
-    def preview_version(self, route, asset_id, resource_key, video):
+    def preview_version(self, route, asset_id, resource_key, video, *, thumbnail=False):
         self.ensure_authenticated()
         service = self._require_service("download")
-        version = vendor_gateway.preview_version(service.photos, route, asset_id, resource_key, video)
+        version = vendor_gateway.preview_version(service.photos, route, asset_id, resource_key, video, thumbnail=thumbnail)
         if not version:
             return None
         url, size, mime = version
