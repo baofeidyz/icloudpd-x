@@ -29,8 +29,8 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - run: npm ci
+          cache-dependency-path: frontend/package.json
+      - run: npm install --no-package-lock --registry=https://registry.npmjs.org/
         working-directory: frontend
       # 测试防线先于构建：纯函数（节流/CSRF 重试）失败即阻断
       - run: npm run test

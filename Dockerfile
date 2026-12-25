@@ -6,10 +6,10 @@
 # CI/本地均无需预编译 frontend/dist——镜像构建自包含。
 
 # ---------- stage 1: 前端 ----------
-FROM node:22-alpine AS frontend-build
+FROM --platform=$BUILDPLATFORM node:22-alpine AS frontend-build
 WORKDIR /fe
-COPY frontend/package.json frontend/package-lock.json ./
-RUN npm ci
+COPY frontend/package.json ./
+RUN npm install --no-package-lock --registry=https://registry.npmjs.org/
 COPY frontend/ ./
 RUN npm run build
 

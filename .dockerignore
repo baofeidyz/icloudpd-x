@@ -12,3 +12,7 @@ __pycache__
 docs
 openspec
 tests
+
+frontend/package-lock.json
+frontend/dist
+frontend/*.tsbuildinfo

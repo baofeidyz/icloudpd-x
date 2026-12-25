@@ -80,7 +80,7 @@ docker run -d --name icloud-backup --restart unless-stopped \
 
 ```bash
 git clone https://github.com/baofeidyz/icloudpd-x && cd icloudpd-x
-npm ci --prefix frontend && npm run build --prefix frontend   # 生成前端产物
+npm install --prefix frontend --no-package-lock --registry=https://registry.npmjs.org/ && npm run build --prefix frontend   # 生成前端产物
 docker compose up -d --build
 ```
 
@@ -166,7 +166,7 @@ uv sync                                   # 后端（含锁文件 uv.lock）
 uv run pytest -m "not real_icloud"        # 全部模拟测试（105+）
 uv run pytest -m real_icloud              # 真实账户 smoke test（需环境变量，默认跳过）
 uv run ruff check backend tests
-npm ci --prefix frontend && npm run build --prefix frontend
+npm install --prefix frontend --no-package-lock --registry=https://registry.npmjs.org/ && npm run build --prefix frontend
 docker compose up -d --build
 ```
 
