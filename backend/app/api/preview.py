@@ -87,7 +87,22 @@ class MediaStream(StreamingResponse):
 def media_response(value, adapter, resource, copy, route, asset_id, *, variant):
     mime = TYPES.get(Path(resource.original_filename or "").suffix.lower())
     size = resource.expected_size
-    if variant == "rendition":
+    legacy_edit = (
+        variant == "original"
+        and resource.external_resource_key.endswith(":edited_image:adjusted")
+        and "@" not in resource.external_resource_key.split(":", 1)[0]
+    )
+    if legacy_edit:
+        # Old scans stored only the master and size. Bind the edit to the
+        # selected asset and its recorded checksum, without changing downloads.
+        try:
+            mime, fetch = adapter.legacy_edit_preview(
+                route, asset_id, resource.external_resource_key, size,
+                resource.checksum_algorithm, resource.checksum_value,
+            )
+        except Exception:
+            raise ApiError(502, "PREVIEW_FAILED", "Cloud preview unavailable") from None
+    elif variant == "rendition":
         try:
             version = adapter.preview_version(
                 route,
@@ -127,7 +142,7 @@ def media_response(value, adapter, resource, copy, route, asset_id, *, variant):
         try:
             source = (
                 fetch(start, end)
-                if variant == "rendition"
+                if variant == "rendition" or legacy_edit
                 else adapter.open_preview(
                     resource.external_resource_key, resource.version_key, start, end
                 )

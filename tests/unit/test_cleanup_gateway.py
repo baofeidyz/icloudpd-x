@@ -248,3 +248,45 @@ def test_preview_rendition_skips_unusable_fields(cloud):
     cloud.master["fields"]["resJPEGMedRes"]["value"]["size"] = 0
     cloud.asset["fields"].update(media("resJPEGLarge"))
     assert rendition_url(cloud, "m:original_image:original") == "https://media.invalid/resJPEGLarge"
+
+
+def test_legacy_edit_preview_uses_asset_and_snapshot_checksum(cloud):
+    from backend.app.api.common import ApiError
+    from backend.app.api.preview import media_response
+
+    cloud.asset["fields"].update(media("resJPEGFull"))
+    cloud.asset["fields"]["resJPEGFullFileType"]["value"] = "public.jpeg"
+    cloud.lib.private_libraries = {"SharedSync-first": object(), "PrimarySync": cloud.lib}
+    resource = SimpleNamespace(
+        original_filename="old.heic",
+        external_resource_key="m:edited_image:adjusted",
+        expected_size=3,
+        checksum_algorithm="fileChecksum(hex-of-base64)",
+        checksum_value=b"abc".hex(),
+    )
+    remote = cloud.session.get.return_value
+    remote.status_code = 206
+    remote.headers = {"Content-Range": "bytes 1-2/3"}
+
+    def preview():
+        return media_response(
+            "bytes=1-2", cloud.adapter, resource, None, "primary-library", "a", variant="original"
+        )
+
+    response = preview()
+    assert response.status_code == 206
+    assert response.headers["content-type"] == "image/jpeg"
+    assert cloud.session.get.call_args.args[0] == "https://media.invalid/resJPEGFull"
+    assert cloud.session.get.call_args.kwargs["headers"]["Range"] == "bytes=1-2"
+    for field, value in (("size", 4), ("fileChecksum", "ZGVm"), ("downloadURL", "http://bad")):
+        data = cloud.asset["fields"]["resJPEGFullRes"]["value"]
+        old = data[field]
+        data[field] = value
+        with pytest.raises(ApiError):
+            preview()
+        data[field] = old
+    cloud.asset["fields"]["masterRef"]["value"]["recordName"] = "other"
+    with pytest.raises(ApiError):
+        preview()
+    cloud.session.get.assert_called_once()
+    assert not cloud.writes

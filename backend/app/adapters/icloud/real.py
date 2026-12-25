@@ -1366,6 +1366,27 @@ class RealICloudAdapter:
             resource=resource, download_url=url, range_resume_supported=False
         )
 
+    def legacy_edit_preview(self, route, asset_id, key, size, algorithm, checksum):
+        self.ensure_authenticated()
+        photos = self._require_service("download").photos
+        library = vendor_gateway._cleanup_library(photos, route)
+        asset, _ = vendor_gateway._cleanup_pair(library, asset_id, key.split(":", 1)[0])
+        fields = asset["fields"]
+        data = fields["resJPEGFullRes"]["value"]
+        url = data["downloadURL"]
+        if (
+            algorithm != "fileChecksum(hex-of-base64)"
+            or not checksum
+            or cpl_checksum_to_hex(data["fileChecksum"]) != checksum
+            or data["size"] != size
+            or not url.startswith("https://")
+        ):
+            raise AdapterError("PREVIEW_FAILED", "Legacy edit does not match snapshot")
+        mime = {"public.heic": "image/heic", "public.jpeg": "image/jpeg"}[
+            fields["resJPEGFullFileType"]["value"]
+        ]
+        return mime, self._preview_fetcher(url)
+
     def preview_version(self, route, asset_id, resource_key, video):
         self.ensure_authenticated()
         service = self._require_service("download")
@@ -1373,12 +1394,16 @@ class RealICloudAdapter:
         if not version:
             return None
         url, size, mime = version
+        return size, mime, self._preview_fetcher(url)
+
+    def _preview_fetcher(self, url):
+        service = self._require_service("download")
 
         def fetch(start, end):
             headers = {"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
             return service.session.get(url, headers=headers, stream=True, timeout=30)
 
-        return size, mime, fetch
+        return fetch
 
     def open_preview(self, key: str, version: str, start: int, end: int):
         instruction = self.build_download(key, version)
