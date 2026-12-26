@@ -178,6 +178,7 @@ start_builtin_daemon() {
         sleep 1
     done
 
+    log "tailscale: 内置 daemon socket 等待结束"
     adjust_socket_perms || true
 
     # 节点主机名（EditPrefs）：root 调用无权限问题；未登录状态下设置的是默认

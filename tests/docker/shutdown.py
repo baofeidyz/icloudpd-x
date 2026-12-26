@@ -176,7 +176,7 @@ try:
     ready(cid)
     logs = docker("logs", cid)
     assert "TEST tailscaled waiting" in logs and "telegram channel started" in logs
-    assert "tailscale: operator" not in logs
+    assert "内置 daemon socket 等待结束" not in logs
     for path in ("/", "/health/ready"):
         assert docker(
             "exec", cid, "curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
