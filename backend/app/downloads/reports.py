@@ -10,6 +10,7 @@ from sqlalchemy import delete, select
 
 from backend.app.domain.enums import VerifyLevel
 from backend.app.downloads.edited import publication_lock
+from backend.app.lifecycle import stopping
 from backend.app.persistence.models import (
     CloudResource,
     Library,
@@ -126,6 +127,9 @@ def run(scrub, factory, data):
         save(factory, data)
         last = time.monotonic()
         for target in targets:
+            if stopping.is_set():
+                save(factory, data, "INTERRUPTED", pending)
+                return data
             with publication_lock, factory() as session:
                 lf = session.get(LocalFile, target.id)
                 size = 0
@@ -167,8 +171,10 @@ def run(scrub, factory, data):
                 if outcome == "missing":
                     data["missing"] += 1
                 if quarantine and current_target(factory, target.resource_id):
-                    task_id = scrub.queue.enqueue([target.resource_id])[0]
-                    repair_ids.add(task_id)
+                    tasks = scrub.queue.enqueue([target.resource_id])
+                    if tasks:
+                        task_id = tasks[0]
+                        repair_ids.add(task_id)
                     data["repair_tasks"] = len(repair_ids)
                 pending.append(
                     VerificationFinding(

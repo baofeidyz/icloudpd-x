@@ -29,6 +29,7 @@ from backend.app.events import EventHub
 from backend.app.inventory.scanner import InventoryScanner
 from backend.app.jobs.queue import TaskQueue
 from backend.app.jobs.worker import DownloadWorker
+from backend.app.lifecycle import stopping
 from backend.app.persistence.db import create_db_engine
 from backend.app.persistence.models import Base, CloudResource
 from backend.app.persistence.repos import resource_metadata_json
@@ -106,7 +107,7 @@ class ServiceContainer(AccountsMixin, ScanningMixin, SyncingMixin, PacingMixin):
         # 暂停检查注入：用户点「暂停备份」后，进行中的流式下载立即中断（chunk 级）
         pause_setter = getattr(self.downloader, "set_pause_check", None)
         if callable(pause_setter):
-            pause_setter(self.sync_control.is_paused)
+            pause_setter(lambda: stopping.is_set() or self.sync_control.is_paused())
         self.reconciler = Reconciler(self.session_factory, self.queue)
         self.evaluator = CompletionEvaluator(self.session_factory)
         self.scrub = ScrubService(self.session_factory, self.queue)

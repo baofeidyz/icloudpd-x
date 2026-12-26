@@ -23,6 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.domain.enums import LocalFileState, VerifyLevel
+from backend.app.lifecycle import stopping
 from backend.app.persistence.models import (
     CloudResource,
     LocalFile,
@@ -148,6 +149,8 @@ def index_storage_root(
             _emit()
 
         for file_path in _walk(root):
+            if stopping.is_set():
+                break
             counts.scanned_files += 1
             try:
                 stat = file_path.stat()

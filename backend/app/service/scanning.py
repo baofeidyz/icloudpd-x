@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 
 from backend.app.adapters.base import AuthRequiredError
 from backend.app.domain.backup_scope import (
@@ -24,6 +24,7 @@ from backend.app.domain.storage_layout import (
     parse_layout_config,
     structure_prefix,
 )
+from backend.app.lifecycle import stopping
 from backend.app.persistence.models import (
     CloudResource,
     Library,
@@ -120,6 +121,30 @@ class ScanningMixin:
                 )
             return rows
 
+    def resume_interrupted_scans(self):
+        """Repeat only a latest interrupted inventory. Never infer download consent."""
+        import threading
+
+        with self.session_factory() as session:
+            latest = select(func.max(ScanRun.id)).group_by(ScanRun.library_id)
+            accounts = session.scalars(
+                select(Library.account_id).join(ScanRun)
+                .where(ScanRun.id.in_(latest), ScanRun.error_code == "INTERRUPTED")
+                .distinct()
+            ).all()
+
+        def resume():
+            for aid in accounts:
+                runtime = self.account_runtimes.get(aid)
+                if stopping.is_set() or self.sync_control.is_paused():
+                    return
+                if runtime and (runtime.adapter or self.adapter).auth_state() == "AUTHENTICATED":
+                    logger.info("[Storage] resuming interrupted inventory account=%d", aid)
+                    self.start_scan(account_id=aid)
+
+        if accounts:
+            threading.Thread(target=resume, name="resume-scan", daemon=True).start()
+
     def start_scan(
         self, confirmation: bool = False, account_id: int | None = None, mode: str = "full"
     ) -> dict[int, int] | None:
@@ -128,6 +153,8 @@ class ScanningMixin:
         account_id=None → 扫描全部已装配账号（多账号语义）；单账号部署等价旧签名。
         兼容注意：旧调用方期望单 run_id；新返回 dict。API 层负责形态适配。
         """
+        if stopping.is_set():
+            return None
         acquired = self._scan_lock.acquire(blocking=False)
         if not acquired:
             return None
@@ -156,6 +183,8 @@ class ScanningMixin:
                 prune_cursor_secrets(self.session_factory, getattr(adapter, "cursor_store", None))
                 scan_targets = self.selected_scopes(runtime.account_id)
                 for target in scan_targets:
+                    if stopping.is_set():
+                        return None
                     with self.session_factory() as session, session.begin():
                         library=get_or_create_library(
                             session, runtime.account_id, target.external_library_id, target.scope
@@ -241,6 +270,8 @@ class ScanningMixin:
                         routes=target.routes,
                         summary_out=scan_summary,
                     )
+                    if stopping.is_set():
+                        return None
                     with self.session_factory() as session:
                         finished = session.get(ScanRun, run_id)
                         prior = session.get(ScanRun, previous) if previous else None
@@ -328,10 +359,10 @@ class ScanningMixin:
                     # 注意：扫描到此为止——只产出不可变清单，绝不自动生成同步计划/入队。
                     # 下载必须显式调用 start_sync（WebUI「开始备份」或 POST /api/v1/sync/start）。
                 # 范围外标记：不在最新目标集里的本地文件标记 OUT_OF_SCOPE（文件保留，绝不删除）
-                if complete_only:
+                if complete_only and not stopping.is_set():
                     self._mark_out_of_scope(runtime)
             # 本地索引命中的文件默认后台自动哈希核验（无需手动点「重新校验」）
-            if full_scan:
+            if full_scan and not stopping.is_set():
                 self.start_background_verification()
                 # 主账号/主库读取方经派生 property 直取指针（单源，无镜像写）
             return results

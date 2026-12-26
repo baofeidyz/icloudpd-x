@@ -1,5 +1,5 @@
 #!/bin/sh
-# 应用启动：迁移先行，随后服务（SIGTERM 由 tini 转发，uvicorn 优雅停机）
+# 应用启动：迁移先行，随后服务（SIGTERM 由 lifecycle 监督进程转发到本进程组，应用在时限内优雅停机）
 set -e
 cd /app
 

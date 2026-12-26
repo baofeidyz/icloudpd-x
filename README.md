@@ -151,9 +151,10 @@ Select an account and sort files by size in the cleanup tab. The list comes from
 
 - The grid opens by default. Switch to the list for a denser view. Your browser remembers your choice. Cards show file size, capture time in your local time zone, and the camera model when recorded. Loading thumbnails and device metadata from iCloud uses network data without downloading originals.
 - Click a thumbnail or filename to view an image or play and seek through a video. Preview uses a verified local copy when available. If the local file is missing or fails to play, the viewer requests an iCloud preview of that file, edited or original as listed (medium, or large or small when no medium exists), then tries the original cloud resource if needed. This uses network data. Files are served without transcoding, so HEIC and HEVC support depends on your browser and device.
-- **Each action affects one entire photo or video.** Selecting the MOV component of a Live Photo also affects its paired image. Changes to a shared library may affect other members.
-- Review the affected files in the dialog. Type the exact phrase shown in your interface language, then confirm.
-- The server rechecks the local backups and streams the associated files from iCloud to compare their contents. Large files can take time and consume download bandwidth. A matching filename and size alone are insufficient. If a backup is incomplete or cannot be verified, cleanup is blocked. To proceed independently, use your Apple device.
+- Select multiple backed-up items or Shift-click to select a range on the current page. The range skips read-only items. Confirm the batch once to move selected items to Recently Deleted.
+- **Each selection covers an entire photo or video.** Selecting the MOV component of a Live Photo also affects its paired image. Changes to a shared library may affect other members.
+- Review the affected files in the dialog. Type the exact phrase shown in your interface language (in English, `I have backed up and confirm deletion`), then confirm.
+- The server rechecks the local backups and streams the associated files from iCloud to compare their contents. Large files can take time and consume download bandwidth. A matching filename and size alone are insufficient. If a backup is incomplete or cannot be verified, cleanup is blocked. Items without a completed backup are read-only here. To delete them, use Photos on iOS, iPadOS or macOS.
 - Successful cleanup moves the item to Recently Deleted and keeps your local backup. If the outcome is unclear, check your Apple device and rescan before taking further action.
 
 ### Migrating an Existing icloudpd Directory
@@ -178,6 +179,12 @@ re-login). Each account gets:
 
 2FA supports both push codes and **SMS codes** (pick a trusted device when push fails);
 daily scans and confirmation scans are scheduled per account.
+
+## Shutdown and recovery
+
+Use `docker stop -t 10 <container>` or `docker restart -t 10 <container>` with the defaults. The image includes Tini. Keep the existing Unraid template and mounts. Compose allows 15 seconds. The optional `SHUTDOWN_TIMEOUT_SECONDS` sets the internal ceiling (default 8 seconds, range 1–3600). Keep Docker's timeout longer. The supervisor allows up to 5 seconds for the managed group to exit and up to 1 second to reap it after escalation. Check logs for `forced`, `incomplete` and `elapsed_ms`.
+
+Run one instance per data set. Preserve `/config`, `/database`, `/photos` and your original master key. Interrupted downloads restart at byte zero. When a file record was committed before task completion, recovery checks its size and SHA-256 first. Authenticated accounts repeat interrupted scans without starting a new backup. See the [shutdown test report (Chinese)](docs/shutdown.md).
 
 ## Development
 

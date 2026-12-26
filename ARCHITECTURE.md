@@ -30,6 +30,7 @@ flowchart TD
 | `persistence/` | SQLAlchemy 模型与仓储 | SQLite WAL + foreign_keys + busy_timeout |
 | `api/` | REST + SSE + 静态资源服务 | 统一错误结构；秘密零泄露 |
 | `scheduler/` | 定时触发（APScheduler） | 禁止并发扫描；运行中调度合并 |
+| `lifecycle.py` | 容器内独立监督进程（Tini 之下）：在独立会话中启动入口脚本，转发一次 TERM/INT 给受管进程组，逾期只对该组 SIGKILL | 应用进入 STOPPING 后关闭任务入口并取消下载和扫描；不区分归属的全局 kill 被禁止，详见 `docs/shutdown.md` |
 | `channel/` | 通知渠道：EventHub → ChannelManager（单一扇出线程）→ 各渠道 | 扇出线程同步调用 `on_event`，阻塞的发送必须在渠道自己的线程里做；事件经统一脱敏层 |
 | `channel/webhook/` | 阶段事件 → 用户配置的 HTTP 端点（含 MT Photos 扫描预设） | 独立投递线程；密钥只存加密 SecretStore、对外只出掩码；不跟随重定向 |
 

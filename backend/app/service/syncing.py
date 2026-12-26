@@ -8,11 +8,12 @@ import random
 import threading
 import time
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select, update
 
 from backend.app.domain.enums import LocalFileState
 from backend.app.downloads import reports
 from backend.app.downloads.downloader import recover_orphans
+from backend.app.lifecycle import stopping
 from backend.app.persistence.models import LocalFile, ScanRun, Setting, StorageRoot
 from backend.app.service.runtime import SYNC_EVER_STARTED_KEY, AccountRuntime
 
@@ -138,6 +139,8 @@ class SyncingMixin:
         计划文件数 = 差异判定中会生成下载任务的资源数（含已在队列中的），
         供 WebUI 如实反馈「排了多少个文件」/「没有需要备份的新文件」。
         """
+        if stopping.is_set():
+            return {}, {}
         targets: list[AccountRuntime]
         if account_id is not None:
             runtime = self.account_runtimes.get(account_id)
@@ -148,6 +151,8 @@ class SyncingMixin:
         planned_counts: dict[str, int] = {}
         for runtime in targets:
             for target in self.selected_scopes(runtime.account_id):
+                if stopping.is_set():
+                    return results, planned_counts
                 key = f"{runtime.account_id}:{target.external_library_id}"
                 pointers = runtime.run_pointers(target.external_library_id)
                 run_id = pointers["last_scan_run_id"]
@@ -209,6 +214,8 @@ class SyncingMixin:
         return self.reconciler.build_plan(target)
 
     def start_workers(self, worker_count: int = 1) -> None:
+        if stopping.is_set():
+            return
         # 批次节流：每 worker 连续处理一个批次（默认 50–100 条，随机）后，
         # 随机休息 3–60 秒再继续下一批，避免长时间不间断请求（对 Apple 限速友好）。
         # 可用环境变量覆盖；测试与小数据量不受影响（不足一批不触发暂停）。
@@ -225,7 +232,7 @@ class SyncingMixin:
                     self._pacing_states[worker_idx] = entry
                 else:
                     self._pacing_states.append(entry)
-            while not self.worker.stop_event.is_set():
+            while not stopping.is_set() and not self.worker.stop_event.is_set():
                 if self.sync_control.is_paused():
                     self.worker.stop_event.wait(1.0)
                     continue
@@ -248,7 +255,7 @@ class SyncingMixin:
                         # 批间休息推迟到无在途下载时才开始：其他 worker 还在下载时休息
                         # 并不会减少对上游的请求，倒计时也只会让 UI 呈现
                         # 「边休息边下载」的矛盾状态（2026-12 用户反馈）
-                        while not self.worker.stop_event.is_set():
+                        while not stopping.is_set() and not self.worker.stop_event.is_set():
                             with self._pacing_lock:
                                 quiet = self._inflight_downloads == 0
                             if quiet:
@@ -281,16 +288,42 @@ class SyncingMixin:
     def restart_workers(self, worker_count: int = 1) -> None:
         """设置变更（download_workers）后重建 worker 线程池。"""
         self.stop_workers()
+        deadline = time.monotonic() + 5
         for t in self._workers:
-            t.join(timeout=5)
+            t.join(max(0, deadline - time.monotonic()))
+            if stopping.is_set():
+                return
         self._workers.clear()
+        if stopping.is_set():
+            return
         self.worker.stop_event.clear()
         self.start_workers(worker_count=worker_count)
 
     def stop_workers(self) -> None:
         self.worker.request_stop()
 
-    def recover(self) -> dict:
+    def recover_interrupted(self):
+        """Startup only, before any schedulers or workers own leases."""
+        from backend.app.downloads.downloader import recover_verified
+        from backend.app.persistence.models import SyncTask
+
+        recover_verified(self.session_factory, self.queue)
+
+        with self.session_factory() as session, session.begin():
+            count = session.execute(
+                update(SyncTask)
+                .where(SyncTask.state.in_(["DOWNLOADING", "VERIFYING"]))
+                .values(state="PENDING", bytes_downloaded=0, lease_token=None, lease_until=None, next_attempt_at=None,
+                        attempt_count=case((SyncTask.attempt_count > 0, SyncTask.attempt_count - 1), else_=0))
+            ).rowcount
+            scans = session.execute(
+                update(ScanRun).where(ScanRun.state.in_(["CREATED", "SCANNING", "VALIDATING"]))
+                .values(state="CANCELLED", error_code="INTERRUPTED", finished_at=func.now())
+            ).rowcount
+
+        logger.info("[Storage] interrupted downloads=%d scans=%d", count, scans)
+
+    def recover(self, *, startup=False) -> dict:
         """启动恢复：过期 lease 回收 + 孤儿文件识别（T06，多账号全存储根）。
 
         附带把遗留的 AUTH_REQUIRED 任务放回队列：会话若仍无效，worker 首次
@@ -300,6 +333,8 @@ class SyncingMixin:
         from backend.app.downloads.edited import recover_edits
 
         recover_edits(self.session_factory)
+        if startup:
+            self.recover_interrupted()
         recovered = self.queue.recover_expired_leases()
         auth_resumed = self.queue.reset_auth_required()
 
@@ -308,6 +343,8 @@ class SyncingMixin:
             root_ids = session.scalars(select(StorageRoot.id)).all()
         orphans = {"part_removed": 0, "orphan_committed": 0}
         for rid in root_ids:
+            if stopping.is_set():
+                break
             result = recover_orphans(self.session_factory, rid)
             orphans["part_removed"] += result["part_removed"]
             orphans["orphan_committed"] += result["orphan_committed"]
@@ -386,7 +423,7 @@ class SyncingMixin:
         def _loop() -> None:
             logger.info("background verification started: %d files pending", pending)
             try:
-                while True:
+                while not stopping.is_set():
                     data = self._begin_index_scrub()
                     if data is None:
                         logger.warning("background verification gave up: manual scrub busy")
@@ -405,7 +442,8 @@ class SyncingMixin:
                     made_progress = report["promoted"] + report["corrupt"] + report["missing"] > 0
                     if remaining == 0 or not made_progress:
                         return
-                    time.sleep(pause_s)
+                    if stopping.wait(pause_s):
+                        return
             except Exception:  # noqa: BLE001 —— 后台核验失败不拖垮容器
                 logger.exception("background verification failed")
             finally:
@@ -423,5 +461,6 @@ class SyncingMixin:
             with self._scrub_lock:
                 if not self._scrub_running:
                     return self._begin_scrub_locked("index", "fast")
-            time.sleep(1.0)
+            if stopping.wait(1.0):
+                return None
         return None

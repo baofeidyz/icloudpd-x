@@ -18,6 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from backend.app.adapters.base import AdapterError
 from backend.app.domain.backup_scope import PRIMARY_LIBRARY_ID
 from backend.app.domain.enums import ResourceRole
+from backend.app.lifecycle import stopping
 from backend.app.persistence.models import (
     Account,
     CleanupClaim,
@@ -40,7 +41,7 @@ class CleanupError(Exception):
         super().__init__(
             {
                 "STALE_SNAPSHOT": "Refresh the inventory and select the file again.",
-                "BACKUP_REQUIRED": "Backup not verified. Use your Apple device to delete manually.",
+                "BACKUP_REQUIRED": "Backup not verified. Use Photos on iOS, iPadOS or macOS to delete manually.",
                 "CLEANUP_UNAVAILABLE": "Could not verify the current cloud asset.",
                 "CLEANUP_UNCERTAIN": "Check Recently Deleted on your Apple device and rescan.",
             }[code]
@@ -307,6 +308,8 @@ def _target(container, account_id, scan_id, asset_id, resource_id, *, claim_for=
 
 
 def remove_asset(container, account_id, scan_id, asset_id, resource_id):
+    if stopping.is_set():
+        raise CleanupError("CLEANUP_UNAVAILABLE")
     args = container, account_id, scan_id, asset_id, resource_id
     target = _target(*args)
     key, adapter, route, external_id, evidence = target
@@ -321,6 +324,8 @@ def remove_asset(container, account_id, scan_id, asset_id, resource_id):
 
         def before_write():
             nonlocal claimed
+            if stopping.is_set():
+                raise CleanupError("CLEANUP_UNAVAILABLE")
             if not container._scan_lock.acquire(blocking=False):
                 raise CleanupError("STALE_SNAPSHOT")
             stack.callback(container._scan_lock.release)

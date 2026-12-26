@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
+import signal
+from contextlib import nullcontext
 from pathlib import Path
 
+from backend.app import lifecycle
 from backend.app.api.app import create_app
 from backend.app.observability.redaction import configure_root_logging
 from backend.app.service import ServiceContainer
@@ -78,8 +80,24 @@ def mount_frontend(app) -> None:  # noqa: ANN001
 
 
 def main() -> None:
+    import uvicorn
+
+    server = container = None
+
+    def stop(sig, frame):
+        lifecycle.request_stop(sig, container)
+        if server is not None:
+            server.should_exit = True
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, stop)
+
+    class Server(uvicorn.Server):
+        # Own signals across startup and cleanup, including repeated TERM/INT.
+        def capture_signals(self):
+            return nullcontext()
+
     configure_root_logging()
-    logger = logging.getLogger("main")
     container = build_container()
     config_dir = os.environ.get("CONFIG_DIR", "/config")
 
@@ -88,39 +106,24 @@ def main() -> None:
 
     # Telegram 渠道控制面：装配/热重启/状态（WebUI 端点与扇出线程共用同一实例）
     telegram = TelegramControl(container, config_dir=config_dir)
-    telegram.start()
     # scheduler 先于 app 构造：PATCH /settings 写库后经 app 调 apply_settings() 即时生效
     # （此前硬编码默认值，daily_scan_enabled 等设置写入全项目无人读取）
     scheduler = BackupScheduler(container)
-    app = create_app(container, config_dir=config_dir, telegram_control=telegram, scheduler=scheduler)
+    app = create_app(container, config_dir=config_dir, telegram_control=telegram, scheduler=scheduler, managed=True)
     mount_frontend(app)
 
-    scheduler.start()
-    # 备份完成信号线程（Telegram 完成汇总 / Webhook「备份完成」通知的数据源）
-    container.sync_watcher.start()
-    # 上次未跑完的本地索引文件哈希核验：启动即续跑（无待核验文件时不起线程）
-    container.start_background_verification()
-    logger.info("service starting")
-
+    server = Server(uvicorn.Config(
+        app, host=os.environ.get("BIND_HOST", "0.0.0.0"),
+        port=int(os.environ.get("PORT", "7788")),
+        log_config=None, access_log=False, timeout_graceful_shutdown=1,
+    ))
     try:
-        import uvicorn
-
-        uvicorn.run(
-            app,
-            host=os.environ.get("BIND_HOST", "0.0.0.0"),
-            port=int(os.environ.get("PORT", "7788")),
-            log_config=None,  # 使用已配置的脱敏日志
-            access_log=False,
-        )
+        if not lifecycle.stopping.is_set():
+            server.run()
+            if not server.started and not lifecycle.stopping.is_set():
+                raise SystemExit(3)
     finally:
-        scheduler.shutdown()
-        container.sync_watcher.stop()
-        telegram.stop()
-        # 渠道线程挂在 telegram.manager 上，已随 manager.stop() 停止扇出；
-        # 这里显式停 webhook 自己的投递线程（允许在途请求收尾，超时 5s）
-        app.state.webhook.stop()
-        container.stop_workers()
-    _ = sys
+        lifecycle.cleanup(container, scheduler, telegram)
 
 
 if __name__ == "__main__":

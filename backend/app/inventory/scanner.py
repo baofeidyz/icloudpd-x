@@ -26,6 +26,7 @@ from backend.app.domain.enums import ResourceRole, ScanState
 from backend.app.domain.identity import normalize_external_asset_id
 from backend.app.domain.policy import DEFAULT_POLICY, BackupPolicy
 from backend.app.domain.state_machines import transition_scan
+from backend.app.lifecycle import stopping
 from backend.app.persistence.models import (
     CloudAsset,
     CloudResource,
@@ -152,7 +153,11 @@ class InventoryScanner:
         _emit(on_progress, ctx, phase="started")
         try:
             self._enumerate_routes(session_factory, ctx, on_progress)
-            self._validate_and_finalize(session_factory, ctx, on_progress)
+            if stopping.is_set():
+                self._finalize(session_factory, ctx, ScanState.CANCELLED,
+                               error_code="INTERRUPTED", coverage_state="UNKNOWN")
+            else:
+                self._validate_and_finalize(session_factory, ctx, on_progress)
         except PaginationProtocolError as exc:
             logger.warning("scan %s pagination protocol failure: %s", ctx.run_id, exc.message)
             ctx.problems.append(ScanProblem(PROBLEM_FATAL, exc.code, exc.message))
@@ -223,6 +228,8 @@ class InventoryScanner:
         terminal = False
 
         while not terminal:
+            if stopping.is_set():
+                return
             page = self.adapter.fetch_page(route, cursor, self.page_size)
 
             # ---- 协议校验（异常必须显式抛出，绝不静默吞掉；按路由独立判定）----

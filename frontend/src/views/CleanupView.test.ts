@@ -12,7 +12,7 @@ const item = {
   backed_up: true, can_delete: true,
   components: [part, { filename: 'IMG_01.MOV', size_bytes: 12000, role: 'live_motion' }],
 }
-const response = { phrase: '我已完成确认删除', total: 1, items: [item] }
+const response = { phrase: '我已备份确认删除', total: 1, items: [item] }
 let app: App
 const el = document.createElement('div')
 const row = () => el.querySelector<HTMLButtonElement>('.files button.btn')!
@@ -162,7 +162,7 @@ describe('cleanup', () => {
   it.each([{ backed_up: false }, { can_delete: false }, { components: [] }])('blocks unsafe rows %o', async overrides => {
     vi.mocked(api.get).mockResolvedValue({ ...response, items: [{ ...item, ...overrides }] })
     await mount()
-    expect(el.textContent).toContain('Apple 设备上手动删除')
+    expect(el.textContent).toContain('iOS、iPadOS 或 macOS 的「照片」App')
     expect(row().disabled).toBe(true)
     row().click()
     expect(dialog().open).toBe(false)
@@ -204,16 +204,16 @@ describe('cleanup', () => {
     row().click()
     await nextTick()
     expect(input().value).toBe('')
-    vi.mocked(api.get).mockResolvedValue({ ...response, phrase: 'I confirm deletion' })
+    vi.mocked(api.get).mockResolvedValue({ ...response, phrase: 'I have backed up and confirm deletion' })
     locale.value = 'en'
     await flush()
     expect(dialog().open).toBe(false)
     row().click()
     await nextTick()
-    expect(dialog().textContent).toContain('I confirm deletion')
+    expect(dialog().textContent).toContain('I have backed up and confirm deletion')
     await type(response.phrase)
     expect(confirm()?.disabled).toBe(true)
-    await type('I confirm deletion')
+    await type('I have backed up and confirm deletion')
     expect(confirm()?.disabled).toBe(false)
     expect(api.postOnce).not.toHaveBeenCalled()
   })
@@ -226,8 +226,134 @@ describe('cleanup', () => {
     await type(response.phrase)
     confirm()!.click()
     await flush()
-    expect(dialog().querySelector('[role=alert]')?.textContent).toContain('Apple 设备上手动删除')
+    expect(dialog().querySelector('[role=alert]')?.textContent).toContain('iOS、iPadOS 或 macOS 的「照片」App')
     expect(confirm()).toBeNull()
     expect(api.postOnce).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('cleanup selection', () => {
+  const another = (asset_id: number) => {
+    const file = { ...part, filename: 'asset-' + asset_id + '.HEIC' }
+    return { ...item, ...file, scope: 'personal', asset_id, resource_id: asset_id + 100, components: [file] }
+  }
+  const items = [
+    item,
+    { ...another(20), backed_up: false },
+    another(21),
+    { ...item, ...item.components[1], resource_id: 14 },
+    { ...another(22), can_delete: false },
+    another(23),
+  ]
+  const boxes = () => Array.from(el.querySelectorAll<HTMLInputElement>('.files .pick'))
+  const checked = () => boxes().map(box => box.checked)
+  const all = () => el.querySelector<HTMLInputElement>('.selection input')!
+  const bulk = () => el.querySelector<HTMLButtonElement>('.selection button')!
+  async function choose(i: number, shiftKey = false) {
+    boxes()[i].dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey }))
+    await nextTick()
+  }
+  async function reviewAll() {
+    all().click()
+    await nextTick()
+    bulk().click()
+    await nextTick()
+    await type(response.phrase)
+  }
+
+  beforeEach(async () => {
+    vi.mocked(api.get).mockResolvedValue({ ...response, items, total: items.length })
+    await mount()
+  })
+
+  it('selects the reverse Shift range, skips read-only rows and groups Live Photo parts across layouts', async () => {
+    expect(bulk().disabled).toBe(true)
+    expect(boxes().map(r => r.disabled)).toEqual([false, true, false, false, true, false])
+    await choose(5)
+    expect(all().indeterminate).toBe(true)
+    await choose(2, true)
+    expect(checked()).toEqual([true, false, true, true, false, true])
+    expect(all().checked).toBe(true)
+    expect(bulk().textContent).toContain('3 项')
+    el.querySelector<HTMLButtonElement>('.layouts button:last-child')!.click()
+    await flush()
+    expect(checked()).toEqual([true, false, true, true, false, true])
+    await choose(5, true)
+    expect(checked().some(Boolean)).toBe(false)
+    expect(api.postOnce).not.toHaveBeenCalled()
+    localStorage.removeItem('cleanup-layout')
+  })
+
+  it('supports disjoint multi-select and clears hidden choices and anchor on refresh', async () => {
+    await choose(0)
+    await choose(5)
+    expect(checked()).toEqual([true, false, false, true, false, true])
+    el.querySelector<HTMLButtonElement>('.filters button:nth-of-type(2)')!.click()
+    await flush()
+    expect(bulk().disabled).toBe(true)
+    await choose(0, true)
+    expect(checked()).toEqual([true, false, false, true, false, false])
+  })
+
+  it('reviews all parts once before posting only verified unique assets, even after double-click', async () => {
+    await reviewAll()
+    expect(dialog().querySelectorAll('li')).toHaveLength(4)
+    expect(dialog().querySelector('[role=status]')).toBeNull()
+    expect(dialog().textContent).toContain('共享图库的所有成员')
+    expect(dialog().textContent).not.toContain('asset-20.HEIC')
+    expect(api.postOnce).not.toHaveBeenCalled()
+    const button = confirm()!
+    button.click()
+    button.click()
+    await flush()
+    expect(vi.mocked(api.postOnce).mock.calls.map(([, body]) => body)).toEqual(
+      [item, items[2], items[5]].map(({ scan_id, asset_id, resource_id }) =>
+        ({ scan_id, asset_id, resource_id, account_id: 7, confirmation: response.phrase, locale: 'zh-Hans' })),
+    )
+    expect(dialog().open).toBe(false)
+    await vi.waitFor(() => expect(bulk()?.disabled).toBe(true))
+  })
+
+  it.each(['STALE_SNAPSHOT', 'BACKUP_REQUIRED', 'CLEANUP_UNCERTAIN', 'STOPPING'])(
+    'stops on %s and reports partial progress without replaying', async code => {
+      vi.mocked(api.postOnce).mockResolvedValueOnce({ status: 'moved' })
+        .mockRejectedValueOnce(new ApiError(409, code, ''))
+      await reviewAll()
+      confirm()!.click()
+      await flush()
+      expect(api.postOnce).toHaveBeenCalledTimes(2)
+      expect(dialog().querySelector('[role=status]')?.textContent).toContain('已移除 1 / 3 项')
+      expect(dialog().querySelector('[role=status]')?.textContent).toContain('asset-21.HEIC')
+      expect(dialog().querySelector('[role=alert]')?.textContent).toContain('后续 1 项未提交')
+      expect(confirm()).toBeNull()
+    },
+  )
+
+  it('reports a stopping service as not submitted', async () => {
+    vi.mocked(api.postOnce).mockRejectedValueOnce(new ApiError(503, 'STOPPING', ''))
+    await reviewAll()
+    confirm()!.click()
+    await flush()
+    expect(api.postOnce).toHaveBeenCalledTimes(1)
+    const alert = dialog().querySelector('[role=alert]')!
+    expect(alert.textContent).toContain('服务正在停止')
+    expect(alert.textContent).not.toContain('无法确定操作结果')
+    expect(confirm()).toBeNull()
+  })
+
+  it.each(['account', 'stop'])('sends no further requests after %s change', async mode => {
+    let finish!: (value: unknown) => void
+    vi.mocked(api.postOnce).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await reviewAll()
+    confirm()!.click()
+    await nextTick()
+    if (mode === 'account') accounts.value = [{ ...account, account_id: 8 }]
+    else dialog().querySelector<HTMLButtonElement>('.actions button')!.click()
+    await flush()
+    finish({ status: 'moved' })
+    await flush()
+    expect(api.postOnce).toHaveBeenCalledTimes(1)
+    expect(dialog().open).toBe(false)
+    expect(bulk().disabled).toBe(true)
   })
 })

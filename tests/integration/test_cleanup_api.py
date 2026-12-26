@@ -23,7 +23,7 @@ from backend.app.service import ServiceContainer
 
 URL = "/api/v1/cleanup"
 PARAMS = {"account_id": 1, "locale": "zh-Hans"}
-BODY = dict(PARAMS, asset_id=1, resource_id=1, scan_id=2, confirmation="我已完成确认删除")
+BODY = dict(PARAMS, asset_id=1, resource_id=1, scan_id=2, confirmation="我已备份确认删除")
 
 
 @pytest.fixture()
@@ -338,3 +338,64 @@ def test_camera_is_admin_and_snapshot_scoped(setup, monkeypatch):
     client.cookies.clear()
     assert client.get(path, params=params).status_code == 401
     assert not writes
+
+
+@pytest.mark.parametrize(("locale", "phrase"), [
+    ("zh-Hans", "我已备份确认删除"),
+    ("zh-Hant", "我已備份確認刪除"),
+    ("en", "I have backed up and confirm deletion"),
+    ("ja", "バックアップ済みであることを確認し、削除します"),
+    ("ko", "백업을 완료했으며 삭제를 확인합니다"),
+])
+def test_backup_confirmation_by_locale(setup, locale, phrase):
+    client, _, writes = setup
+    assert client.get(URL, params=dict(PARAMS, locale=locale)).json()["phrase"] == phrase
+    assert client.post(URL, json=dict(BODY, confirmation="我已完成确认删除")).status_code == 400
+    assert client.post(URL, json=dict(BODY, locale=locale, confirmation=phrase)).status_code == 200
+    assert len(writes) == 1
+
+
+def test_batch_members_rechecked_independently(setup, tmp_path):
+    client, service, writes = setup
+    with service.session_factory() as db, db.begin():
+        for i in (3, 4):
+            name = f"picture-{i}.jpg"
+            db.add(CloudAsset(id=i, library_id=1, external_asset_id=name,
+                              expected_roles_json='["original_image"]'))
+            db.add(CloudResource(id=i, library_id=1, external_resource_key=name,
+                                 version_key="v1", role="original_image",
+                                 expected_size=3, original_filename=name))
+            db.flush()
+            db.add(ScanAsset(scan_id=2, asset_id=i))
+            db.flush()
+            db.add(ScanAssetResource(scan_id=2, asset_id=i, resource_id=i))
+            (tmp_path / name).write_bytes(b"pic")
+            db.add(LocalFile(resource_id=i, storage_root_id=1, relative_path=name,
+                             size_bytes=3, sha256=hashlib.sha256(b"pic").hexdigest(),
+                             verify_level="TRANSFER_VERIFIED", verified_at=datetime.now(UTC)))
+    assert all(item["can_delete"] for item in client.get(URL, params=PARAMS).json()["items"])
+    assert client.post(URL, json=BODY).status_code == 200
+    assert client.post(URL, json=dict(BODY, resource_id=2)).status_code == 409
+    assert client.post(URL, json=dict(BODY, asset_id=3, resource_id=3)).status_code == 200
+    (tmp_path / "picture-4.jpg").write_bytes(b"bad")
+    assert client.post(URL, json=dict(BODY, asset_id=4, resource_id=4)).status_code == 409
+    assert [write[1] for write in writes] == ["live", "picture-3.jpg"]
+
+
+def test_shutdown_during_cloud_comparison_blocks_write(setup):
+    from backend.app.lifecycle import stopping
+
+    client, service, writes = setup
+
+    def move(*args, before_write, **kwargs):
+        stopping.set()
+        before_write()
+        writes.append(args)
+
+    service.adapter.move_to_recently_deleted = move
+    try:
+        assert client.post(URL, json=BODY).status_code == 409
+        assert client.post(URL, json=BODY).status_code == 503
+        assert not writes
+    finally:
+        stopping.clear()

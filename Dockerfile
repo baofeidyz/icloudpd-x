@@ -79,4 +79,5 @@ HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -fsS http://127.0.0.1:7788/health/ready || exit 1
 
 # tini：正确转发 SIGTERM（stop_grace_period 内安全收尾）
-ENTRYPOINT ["/usr/bin/tini", "--", "/entrypoint.sh"]
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/bin/tini", "--", "/opt/venv/bin/python", "-I", "/app/backend/app/lifecycle.py"]

@@ -12,6 +12,7 @@ from sse_starlette.sse import EventSourceResponse
 from backend.app.api.common import (
     ApiContext,
 )
+from backend.app.lifecycle import stopping
 
 
 def register(app, ctx: ApiContext):
@@ -39,15 +40,18 @@ def register(app, ctx: ApiContext):
                 # 回放 after_seq 之后的既有日志（订阅已建立，不会漏；重复由 seq 去重）
                 for entry in container.scan_logs(after_seq=after_seq, limit=500)["entries"]:
                     yield {"event": "scan_progress", "data": json.dumps(entry)}
-                while True:
+                ticks = 0
+                while not stopping.is_set():
                     if await request.is_disconnected():
                         break
                     try:
                         # EventHub 在工作线程发布：阻塞 get 放到线程池，避免占用事件循环
-                        event = await asyncio.to_thread(hub_queue.get, True, 15.0)
+                        event = await asyncio.to_thread(hub_queue.get, True, 0.5)
                         yield {"event": event.get("type", "update"), "data": json.dumps(event)}
                     except queue.Empty:
-                        yield {"event": "ping", "data": "{}"}
+                        ticks += 1
+                        if ticks % 30 == 0:
+                            yield {"event": "ping", "data": "{}"}
             finally:
                 container.hub.unsubscribe(hub_queue)
 

@@ -19,6 +19,7 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import JSONResponse
 
+from backend.app import lifecycle
 from backend.app.api.admin_mfa import AdminMfa
 from backend.app.api.common import ApiContext
 from backend.app.api.routers import (
@@ -98,6 +99,8 @@ def create_app(
     tailscale_service: TailscaleService | None = None,
     telegram_control: TelegramControl | None = None,
     scheduler=None,  # noqa: ANN001 —— BackupScheduler；传入后 PATCH settings 即时生效
+    *,
+    managed: bool = False,
 ) -> FastAPI:
     sessions = AdminSessionManager(config_dir=config_dir or os.environ.get("CONFIG_DIR"))
     # 管理员 MFA：TOTP + 通行密钥（复用 sessions 的加密 SecretStore；无 store 时仅内存）
@@ -113,13 +116,14 @@ def create_app(
         )
     else:
         telegram_control.set_store(sessions.secret_store)
-        # main.py 在 store 注入前已 start()：此时才读得到 secrets 里的 token，补启动（幂等）
-        telegram_control.ensure_started()
+        if not managed:
+            telegram_control.ensure_started()
     # Webhook 控制面：配置存 sessions 的 SecretStore（与 Telegram token 同一加密存储、
     # 同一实例——多实例会相互覆盖整份 secrets.json）。渠道挂到 TelegramControl 的
     # ChannelManager 上共享同一扇出线程：渠道自身有独立投递线程，不会拖慢他人。
     webhook_control = WebhookControl(container.hub, sessions.secret_store, manager=telegram_control.manager)
-    webhook_control.start()
+    if not managed:
+        webhook_control.start()
     completion_cache = CompletionSnapshotCache(container)
     # Tailscale 管理服务：默认从环境读取（entrypoint 探测后的生效模式经 TS_EFFECTIVE_MODE 传入）
     ts = tailscale_service if tailscale_service is not None else TailscaleService(
@@ -131,13 +135,29 @@ def create_app(
         # 等待 adapter 后台会话恢复离开 CONNECTING（上限 60s），避免 worker
         # 首任务撞上未就绪 adapter 被标 AUTH_REQUIRED 冻结全队列
         deadline = time.monotonic() + 60
-        while time.monotonic() < deadline and not container.adapter_ready():
+
+        while not lifecycle.stopping.is_set() and time.monotonic() < deadline and not container.adapter_ready():
             await asyncio.sleep(0.5)
-        recovery = container.recover()
+        if lifecycle.stopping.is_set():
+            yield
+            return
+        recovery = container.recover(startup=True)
         logger.info("startup recovery: %s", recovery)
-        container.start_workers(worker_count=_read_worker_count(container))
+        if not lifecycle.stopping.is_set():
+            if managed:
+                telegram_control.start()
+                scheduler.start()
+                container.sync_watcher.start()
+                container.start_background_verification()
+                if not lifecycle.stopping.is_set():
+                    lifecycle.state = "RUNNING"
+                    logger.info("[Lifecycle] state=RUNNING")
+            container.start_workers(worker_count=_read_worker_count(container))
+            if managed:
+                container.resume_interrupted_scans()
         yield
-        container.stop_workers()
+        if not managed:
+            container.stop_workers()
 
     app = FastAPI(title="icloudpd-x", version="0.1.0", lifespan=lifespan)
     app.state.admin_mfa = mfa  # 测试与诊断可直达 MFA 状态
@@ -149,6 +169,8 @@ def create_app(
     @app.middleware("http")
     async def error_middleware(request: Request, call_next):
         request_id = uuid.uuid4().hex[:12]
+        if lifecycle.stopping.is_set():
+            return error_response(503, "STOPPING", "Service stopping", request_id)
         request.state.request_id = request_id  # 异常 handler 同信封复用
         try:
             response = await call_next(request)

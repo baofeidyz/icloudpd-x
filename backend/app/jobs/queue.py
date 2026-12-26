@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from backend.app.domain.enums import ErrorCode, SyncTaskState
 from backend.app.domain.state_machines import transition_task
 from backend.app.jobs.backoff import BackoffPolicy
+from backend.app.lifecycle import stopping
 from backend.app.persistence.models import CloudResource, Library, SyncTask, TaskAttempt
 
 logger = logging.getLogger(__name__)
@@ -49,8 +50,13 @@ class TaskQueue:
         """幂等入队。返回与输入等长的任务 ID 列表：
         已有活动任务的资源返回既有任务 ID，否则新建。"""
         task_ids: list[int] = []
+        if stopping.is_set():
+            return []
         with self.session_factory() as session, session.begin():
             for rid in resource_ids:
+                if stopping.is_set():
+                    session.rollback()
+                    return []
                 active = session.scalars(
                     select(SyncTask.id).where(
                         SyncTask.resource_id == rid,
@@ -85,6 +91,8 @@ class TaskQueue:
         任务不参与认领——一个账号掉线绝不冻结其他账号的下载。
         """
         now = datetime.now(UTC)
+        if stopping.is_set():
+            return None
         lease_token = uuid.uuid4().hex
         due = (SyncTask.next_attempt_at.is_(None)) | (SyncTask.next_attempt_at <= now)
         states = [SyncTaskState.PENDING.value, SyncTaskState.RETRY_WAIT.value]
@@ -99,7 +107,7 @@ class TaskQueue:
                 .order_by(SyncTask.id)
                 .limit(1)
             ).first()
-            if candidate is None:
+            if candidate is None or stopping.is_set():
                 return None
             # 事务内 UPDATE 保证原子认领（SQLite 单写者 + 行级条件）
             result = session.execute(
@@ -344,6 +352,9 @@ class TaskQueue:
             if SyncTaskState(task.state) != SyncTaskState.DOWNLOADING:
                 return False
             task.state = SyncTaskState.PENDING.value
+            task.bytes_downloaded = 0
+            task.lease_token = task.lease_until = None
+            task.attempt_count = max(0, task.attempt_count - 1)
             task.next_attempt_at = None
             return True
 

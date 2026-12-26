@@ -52,6 +52,7 @@ from backend.app.domain.dtos import (
     ScanPageDTO,
 )
 from backend.app.domain.enums import AuthState, ResourceRole
+from backend.app.lifecycle import stopping
 
 logger = logging.getLogger(__name__)
 
@@ -465,7 +466,8 @@ class RealICloudAdapter:
                 with self._lock:
                     if not self._resuming or self._state == AuthState.AUTHENTICATED.value:
                         return  # 用户已手动登录，重试作废
-                time.sleep(self.RESUME_RETRY_DELAY_SECONDS)
+                if stopping.wait(self.RESUME_RETRY_DELAY_SECONDS):
+                    return
                 logger.info(
                     "icloud session resume retry %d/%d", attempt, self.RESUME_RETRY_ATTEMPTS
                 )
@@ -479,7 +481,8 @@ class RealICloudAdapter:
             self._auto_relogin_with_stored_password(username, domain)
             deadline = time.monotonic() + self.AUTO_RELOGIN_SETTLE_SECONDS
             while self._state == "CONNECTING" and time.monotonic() < deadline:
-                time.sleep(0.5)
+                if stopping.wait(0.5):
+                    return
             if self._state != AuthState.AUTHENTICATED.value:
                 self._notify_auth_event()
 
@@ -1446,35 +1449,38 @@ class RealICloudAdapter:
             if str(getattr(exc, "code", "") or "") == "410":
                 raise DownloadURLExpiredError("URL_EXPIRED", "download URL gone (410); refresh required") from exc
             raise AdapterError("TRANSFER_FAILED", f"{type(exc).__name__}: download request failed") from exc
-        if response.status_code == 429:
-            retry_after = response.headers.get("Retry-After")
-            raise RateLimitedError(int(retry_after) if retry_after and retry_after.isdigit() else None)
-        if response.status_code in (401, 403, 421):
-            # Apple 临时 URL 过期或会话失效：重扫可刷新 URL
-            raise DownloadURLExpiredError("AUTH_EXPIRED", f"download rejected: HTTP {response.status_code}")
-        if response.status_code >= 400:
-            raise AdapterError("HTTP_ERROR", f"HTTP {response.status_code}")
+        try:
+            if response.status_code == 429:
+                retry_after = response.headers.get("Retry-After")
+                raise RateLimitedError(int(retry_after) if retry_after and retry_after.isdigit() else None)
+            if response.status_code in (401, 403, 421):
+                # Apple 临时 URL 过期或会话失效：重扫可刷新 URL
+                raise DownloadURLExpiredError("AUTH_EXPIRED", f"download rejected: HTTP {response.status_code}")
+            if response.status_code >= 400:
+                raise AdapterError("HTTP_ERROR", f"HTTP {response.status_code}")
 
-        content_type = response.headers.get("Content-Type", "")
-        if content_type.startswith(("text/html", "application/json")):
+            content_type = response.headers.get("Content-Type", "")
+            if content_type.startswith(("text/html", "application/json")):
+                return DownloadOutcome(
+                    bytes_written=0,
+                    http_status=response.status_code,
+                    content_type=content_type,
+                    complete_transfer=False,
+                    error_code="NON_MEDIA_RESPONSE",
+                )
+
+            total = 0
+            for chunk in response.iter_content(chunk_size=1 << 20):
+                write_chunk(chunk)
+                total += len(chunk)
             return DownloadOutcome(
-                bytes_written=0,
+                bytes_written=total,
                 http_status=response.status_code,
                 content_type=content_type,
-                complete_transfer=False,
-                error_code="NON_MEDIA_RESPONSE",
+                complete_transfer=True,
             )
-
-        total = 0
-        for chunk in response.iter_content(chunk_size=1 << 20):
-            write_chunk(chunk)
-            total += len(chunk)
-        return DownloadOutcome(
-            bytes_written=total,
-            http_status=response.status_code,
-            content_type=content_type,
-            complete_transfer=True,
-        )
+        finally:
+            response.close()
 
     def move_to_recently_deleted(
         self,

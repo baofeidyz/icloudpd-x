@@ -666,3 +666,48 @@ def test_auth_transient_backoff_when_routed_adapter_connecting(env):
     with Session(env["engine"]) as s:
         assert s.get(SyncTask, task_id).state == "RETRY_WAIT"
     assert queue.paused_account_ids() == set()
+
+
+@pytest.mark.parametrize("corrupt", [True, False])
+def test_restart_after_file_record_before_task_commit(env, monkeypatch, corrupt):
+    from types import SimpleNamespace
+
+    from backend.app.service.syncing import SyncingMixin
+
+    _, queue, downloader = make_pipeline(env)
+    queue.enqueue([301])
+    task_id, token = queue.claim_next()
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "mark_verified", lambda *_: False)
+        assert downloader.execute(task_id, token).final_state == "STALE_LEASE"
+    with env["session_factory"]() as session:
+        path = env["storage"] / session.scalar(select(LocalFile.relative_path))
+    if corrupt:
+        path.write_bytes(b"x" * SIZE)
+    service = SimpleNamespace(session_factory=env["session_factory"], queue=queue)
+    SyncingMixin.recover_interrupted(service)
+    SyncingMixin.recover_interrupted(service)
+    with env["session_factory"]() as session:
+        task = session.get(SyncTask, task_id)
+        assert task.state == ("PENDING" if corrupt else "VERIFIED")
+        assert task.attempt_count == (0 if corrupt else 1)
+        assert task.lease_token is None
+    assert bool(queue.claim_next()) == corrupt
+
+
+def test_shutdown_refuses_work_and_does_not_charge_attempt(env):
+    from backend.app.lifecycle import stopping
+
+    _, queue, downloader = make_pipeline(env)
+    queue.enqueue([301])
+    task_id, token = queue.claim_next()
+    stopping.set()
+    try:
+        assert downloader.execute(task_id, token).final_state == "PENDING"
+        assert not queue.claim_next()
+        assert not queue.enqueue([301])
+    finally:
+        stopping.clear()
+    assert queue.claim_next()[0] == task_id
+    with env["session_factory"]() as session:
+        assert session.get(SyncTask, task_id).attempt_count == 1

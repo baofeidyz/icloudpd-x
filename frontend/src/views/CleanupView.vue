@@ -48,7 +48,11 @@ const loading = ref(false)
 const failed = ref(false)
 const success = ref('')
 const dialog = ref<HTMLDialogElement>()
-const target = ref<Item>()
+const targets = ref<Item[]>([])
+const moved = ref(0)
+const stopAfterCurrent = ref(false)
+const selected = ref(new Set<string>())
+let anchor: number | undefined
 const confirmation = ref('')
 const submitting = ref(false)
 const problem = ref('')
@@ -56,8 +60,37 @@ const size = (n: number | null) => n == null ? t('v.scans.unknown') : fmtBytes(n
 const eligible = (item: Item) =>
   item.can_delete && item.backed_up && item.components.length > 0 &&
   ['personal', 'shared_library'].includes(item.scope) && !!inventory.value?.phrase
-const confirmed = computed(() => !problem.value && !submitting.value && target.value &&
-  eligible(target.value) && confirmation.value === inventory.value?.phrase)
+// An asset can occupy several file rows (e.g. both parts of a Live Photo).
+const assetKey = (item: Item) => item.scan_id + ':' + item.asset_id
+const selectable = computed(() => {
+  const unique = new Map<string, Item>()
+  for (const item of inventory.value?.items ?? []) {
+    if (eligible(item) && !unique.has(assetKey(item))) unique.set(assetKey(item), item)
+  }
+  return [...unique.values()]
+})
+const selection = computed(() => selectable.value.filter(item => selected.value.has(assetKey(item))))
+const confirmed = computed(() => !problem.value && !submitting.value && targets.value.length > 0 &&
+  targets.value.every(eligible) && confirmation.value === inventory.value?.phrase)
+
+function selectPage(checked: boolean) {
+  anchor = undefined
+  selected.value = new Set(checked ? selectable.value.map(assetKey) : [])
+}
+
+function toggle(index: number, shift: boolean) {
+  const rows = inventory.value?.items
+  if (!rows || !eligible(rows[index]) || submitting.value) return
+  const start = shift && anchor != null ? anchor : index
+  const checked = !selected.value.has(assetKey(rows[index]))
+  for (const item of rows.slice(Math.min(start, index), Math.max(start, index) + 1)) {
+    if (!eligible(item)) continue
+    if (checked) selected.value.add(assetKey(item))
+    else selected.value.delete(assetKey(item))
+  }
+  anchor = index
+}
+
 
 let revision = 0
 let timer: number | undefined
@@ -129,20 +162,23 @@ function closePreview() {
 function close() {
   closePreview()
   dialog.value?.close()
-  target.value = undefined
+  targets.value = []
   confirmation.value = ''
   problem.value = ''
 }
 
-async function review(item: Item) {
-  if (!eligible(item) || submitting.value || !dialog.value) return
+async function review(items: Item[]) {
+  if (!items.length || !items.every(eligible) || submitting.value || !dialog.value) return
   success.value = ''
-  target.value = item
+  moved.value = 0
+  stopAfterCurrent.value = false
+  targets.value = [...items]
   await nextTick()
-  if (target.value === item) dialog.value?.showModal()
+  if (targets.value.length) dialog.value?.showModal()
 }
 
 async function load(p = 1) {
+  selectPage(false)
   queue.length = 0
   clearTimeout(timer)
   const request = ++revision
@@ -176,6 +212,7 @@ watch([accountId, locale], () => {
 }, { immediate: true })
 watch([order, minBytes], () => void load())
 watch(query, () => {
+  selectPage(false)
   clearTimeout(timer)
   revision++
   inventory.value = undefined
@@ -189,25 +226,35 @@ onUnmounted(() => {
 })
 
 async function remove() {
-  const item = target.value
-  if (!item || !accountId.value || !confirmed.value || !dialog.value?.open) return
+  const id = accountId.value
+  if (!id || !confirmed.value || !dialog.value?.open) return
   const request = revision
+  const batch = targets.value
+  const language = locale.value
+  const phrase = confirmation.value
   submitting.value = true
   try {
-    const result = await api.postOnce<{ status: string }>(endpoint, {
-      account_id: accountId.value, locale: locale.value, scan_id: item.scan_id,
-      asset_id: item.asset_id, resource_id: item.resource_id, confirmation: confirmation.value,
-    })
-    if (request !== revision) return
-    if (result?.status !== 'moved') throw new Error()
+    // Revalidate each asset on the server. A rejection or ambiguous result stops the batch.
+    for (const item of batch) {
+      if (request !== revision || id !== accountId.value || language !== locale.value) return
+      if (stopAfterCurrent.value) break
+      const result = await api.postOnce<{ status: string }>(endpoint, {
+        account_id: id, locale: language, scan_id: item.scan_id,
+        asset_id: item.asset_id, resource_id: item.resource_id, confirmation: phrase,
+      })
+      if (request !== revision) return
+      if (result?.status !== 'moved') throw new Error()
+      moved.value++
+    }
+    success.value = batch.length === 1 ? batch[0].filename
+      : t('v.cleanup.progress', { n: moved.value, total: batch.length })
     close()
-    success.value = item.filename
     void load(page.value)
   } catch (e) {
     if (request !== revision) return
     const messages: Record<string, string> = {
       BACKUP_REQUIRED: 'guard', STALE_SNAPSHOT: 'stale', CLEANUP_UNAVAILABLE: 'unavailable',
-      CONFIRMATION_REQUIRED: 'unavailable',
+      CONFIRMATION_REQUIRED: 'unavailable', STOPPING: 'stopping',
     }
     problem.value = e instanceof ApiError ? messages[e.code] ?? 'uncertain' : 'uncertain'
     confirmation.value = ''
@@ -260,9 +307,26 @@ function dismiss() {
           <strong>{{ t('v.cleanup.total', { n: inventory.total.toLocaleString(locale) }) }}</strong>
           <span>{{ page }} / {{ pages }}</span>
         </div>
+        <div class="actions selection">
+          <label>
+            <input type="checkbox" :checked="selection.length > 0 && selection.length === selectable.length"
+              :indeterminate="selection.length > 0 && selection.length < selectable.length"
+              :disabled="!selectable.length || submitting"
+              @change="selectPage(($event.target as HTMLInputElement).checked)" />
+            {{ t('v.cleanup.selectPage') }}
+          </label>
+          <span class="meta">{{ t('v.cleanup.range') }}</span>
+          <button class="btn danger" :disabled="!selection.length || submitting" @click="review(selection)">
+            <Icon name="trash" :size="14" />{{ t('v.cleanup.deleteSelected', { n: selection.length }) }}
+          </button>
+        </div>
         <ul class="files" :class="layout === 'grid' ? 'tiles' : 'glass list-wrap'">
-          <li :class="{ glass: layout === 'grid' }" v-for="item in inventory.items" :key="[item.scan_id, item.asset_id, item.resource_id].join('-')">
-            <button v-if="layout === 'grid'" class="cover" :aria-label="item.filename" @click="showPreview(item)">
+          <li :class="{ glass: layout === 'grid', chosen: eligible(item) && selected.has(assetKey(item)) }"
+            v-for="(item, index) in inventory.items" :key="[item.scan_id, item.asset_id, item.resource_id].join('-')">
+            <input type="checkbox" class="pick" :disabled="!eligible(item) || submitting"
+              :aria-label="item.filename" :checked="eligible(item) && selected.has(assetKey(item))"
+              @click="toggle(index, $event.shiftKey)" />
+            <button v-if="layout === 'grid'" class="cover" :aria-label="item.filename" @click="$event.shiftKey ? toggle(index, true) : showPreview(item)">
               <span class="missing">{{ t('v.cleanup.noThumb') }}</span>
               <img :src="previewUrl(item) + '&variant=thumbnail'" alt="" loading="lazy" decoding="async"
                 @load="enqueueCamera(item)" @error="($event.target as HTMLImageElement).hidden = true; enqueueCamera(item)" />
@@ -273,7 +337,7 @@ function dismiss() {
               </span>
             </button>
             <div class="name">
-              <button class="preview-link" @click="showPreview(item)">
+              <button class="preview-link" @click="$event.shiftKey ? toggle(index, true) : showPreview(item)">
                 <bdi>{{ item.filename }}</bdi>
               </button>
               <div class="meta">
@@ -293,7 +357,7 @@ function dismiss() {
             </span>
             <button class="btn" :class="{ danger: eligible(item) }" :disabled="!eligible(item) || submitting"
               :aria-label="t(eligible(item) ? 'v.wh.delete' : 'v.cleanup.locked') + ' ' + item.filename"
-              @click="review(item)">
+              @click="review([item])">
               <Icon :name="eligible(item) ? 'trash' : 'lock'" :size="14" />
               {{ t(eligible(item) ? 'v.wh.delete' : 'v.cleanup.locked') }}
             </button>
@@ -308,18 +372,30 @@ function dismiss() {
     </template>
   </template>
   <dialog ref="dialog" aria-labelledby="cleanup-title" @cancel.prevent="dismiss">
-    <section v-if="target && account">
+    <section v-if="targets.length && account">
       <h2 id="cleanup-title">{{ t('v.cleanup.title') }}</h2>
-      <b>{{ accountLabel(account, t) }} · {{ t(target.scope === 'shared_library' ? 'scope.sharedLibs' : 'scope.personal') }} · #{{ target.scan_id }}/{{ target.asset_id }}</b>
-      <strong v-if="target.scope === 'shared_library'" class="ops-bad">{{ t('v.cleanup.shared') }}</strong>
+      <b>{{ accountLabel(account, t) }}</b>
+      <strong v-if="targets.some(item => item.scope === 'shared_library')" class="ops-bad">{{ t('v.cleanup.shared') }}</strong>
       <p>{{ t('v.cleanup.effect') }}</p>
-      <ul>
-        <li v-for="(part, i) in target.components" :key="i">
-          <bdi>{{ part.filename }}</bdi><strong class="size">{{ size(part.size_bytes) }}</strong>
-        </li>
-      </ul>
+      <div class="review">
+        <div v-for="item in targets" :key="assetKey(item)">
+          <b>{{ t(item.scope === 'shared_library' ? 'scope.sharedLibs' : 'scope.personal') }} · #{{ item.scan_id }}/{{ item.asset_id }}</b>
+          <ul>
+            <li v-for="(part, i) in item.components" :key="i">
+              <bdi>{{ part.filename }}</bdi><strong class="size">{{ size(part.size_bytes) }}</strong>
+            </li>
+          </ul>
+        </div>
+      </div>
       <p>{{ t('v.cleanup.check') }}</p>
-      <p v-if="problem" role="alert" class="ops-bad">{{ t('v.cleanup.' + problem) }}</p>
+      <p v-if="targets.length > 1 && (submitting || problem)" role="status">
+        {{ t('v.cleanup.progress', { n: moved, total: targets.length }) }}
+        <template v-if="targets[moved]"> · <bdi>{{ targets[moved].filename }}</bdi></template>
+      </p>
+      <p v-if="problem" role="alert" class="ops-bad">
+        {{ t('v.cleanup.' + problem) }}
+        <template v-if="targets.length > moved + 1">{{ t('v.cleanup.skipped', { n: targets.length - moved - 1 }) }}</template>
+      </p>
       <label v-else>
         {{ t('v.cleanup.type') }}
         <strong class="phrase">{{ inventory?.phrase }}</strong>
@@ -327,10 +403,12 @@ function dismiss() {
           autocorrect="off" autocapitalize="off" spellcheck="false" @paste.prevent @drop.prevent />
       </label>
       <div class="actions">
-        <button class="btn" :disabled="submitting" @click="dismiss">{{ t('layout.cancel') }}</button>
+        <button v-if="submitting && targets.length > moved + 1" class="btn" :disabled="stopAfterCurrent"
+          @click="stopAfterCurrent = true">{{ t('v.cleanup.stop') }}</button>
+        <button v-else class="btn" :disabled="submitting" @click="dismiss">{{ t(problem ? 'v.cleanup.close' : 'layout.cancel') }}</button>
         <button v-if="!problem" class="btn danger" :disabled="!confirmed" @click="remove">
           <Icon :name="submitting ? 'scan' : 'trash'" :class="{ spin: submitting }" :size="16" />
-          {{ t(submitting ? 'v.cleanup.busy' : 'v.cleanup.confirm') }}
+          {{ submitting ? t('v.cleanup.busy') : targets.length > 1 ? t('v.cleanup.deleteSelected', { n: targets.length }) : t('v.cleanup.confirm') }}
         </button>
       </div>
     </section>
@@ -371,8 +449,17 @@ function dismiss() {
 .summary, dialog li { display: flex; justify-content: space-between; gap: .75rem; }
 .summary { margin: 1rem .3rem .7rem; font-size: .8rem; }
 ul { padding: 0; list-style: none; }
+.selection { align-items: center; gap: .6rem 1rem; margin-bottom: .85rem; font-size: .84rem; }
+.selection label { display: flex; align-items: center; gap: .55rem; }
+.selection .btn { margin-left: auto; }
+.selection .meta { flex: 1 1 14rem; }
+.selection input, .pick { margin: 0; width: 1.2rem; height: 1.2rem; accent-color: var(--accent); cursor: pointer; }
+input[type=checkbox]:disabled { cursor: not-allowed; }
+.tiles .pick { position: absolute; top: .65rem; left: .65rem; z-index: 1; box-shadow: 0 0 0 3px #fff9; border-radius: .2rem; }
+.files .chosen { outline: 2px solid var(--accent); outline-offset: -2px; }
+.review { max-height: 30dvh; overflow-y: auto; display: grid; gap: .65rem; }
 .files li {
-  display: grid; grid-template-columns: minmax(0, 1fr) 7rem 10rem 9rem;
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto auto;
   gap: 1rem; align-items: center; padding: .8rem 1.2rem; font-size: .83rem;
 }
 li + li { border-top: 1px solid var(--track); }
@@ -398,7 +485,8 @@ dialog li { padding: .6rem .85rem; }
 .phrase { display: block; margin: .25rem 0 .6rem; }
 dialog .actions { justify-content: flex-end; }
 @media (max-width: 720px) {
-  .files li { grid-template-columns: minmax(0, 1fr) auto; gap: .55rem; padding: .9rem; }
+  .list-wrap .pick { grid-row: span 2; }
+  .files li { grid-template-columns: auto minmax(0, 1fr) auto; gap: .55rem; padding: .9rem; }
   .filters input { flex-basis: 100%; }
   .filters .btn, .filters select { padding: .5rem .65rem; font-size: .8rem; }
 }

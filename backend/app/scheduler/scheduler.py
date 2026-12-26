@@ -20,6 +20,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from sqlalchemy import delete, select, update
 from tzlocal import get_localzone
 
+from backend.app.lifecycle import stopping
 from backend.app.service import ServiceContainer
 
 logger = logging.getLogger(__name__)
@@ -147,11 +148,14 @@ class BackupScheduler:
         )
 
     def shutdown(self) -> None:
-        self._scheduler.shutdown(wait=False)
+        if self._scheduler.running:
+            self._scheduler.shutdown(wait=False)
 
     # ---------- 触发器 ----------
 
     def _daily_scan(self) -> None:
+        if stopping.is_set():
+            return
         if self.container.sync_control.is_paused():
             logger.info("daily scan skipped: sync paused")
             return
@@ -174,6 +178,8 @@ class BackupScheduler:
 
     def _maybe_confirmation_scan(self) -> None:
         """首次成功扫描 + 目标任务全部终态 → 延迟确认扫描（逐账号 × 逐库，备份范围语义）。"""
+        if stopping.is_set():
+            return
         c = self.container
         # 每 (账号, 库) 独立判定：确认扫描完成即从待确认集合移除
         pending: list[tuple[int, str]] = []
@@ -220,11 +226,15 @@ class BackupScheduler:
                 logger.info("confirmation scan triggered: account=%s runs=%s", aid, results)
 
     def _monthly_scrub(self) -> None:
+        if stopping.is_set():
+            return
         report = self.container.trigger_scrub()
         logger.info("monthly scrub: %s", report)
 
     def _prune_history(self) -> None:
         """清理超期终态扫描记录（保留上一成功清单引用链不动）。"""
+        if stopping.is_set():
+            return
         cutoff = datetime.now(UTC) - timedelta(days=self.history_retention_days)
         with self.container.session_factory() as session, session.begin():
             from backend.app.persistence.models import ScanPage, ScanRun

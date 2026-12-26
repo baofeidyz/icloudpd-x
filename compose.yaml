@@ -17,6 +17,7 @@ services:
       - '127.0.0.1:7788:7788'
     environment:
       TZ: Asia/Shanghai
+      SHUTDOWN_TIMEOUT_SECONDS: '${SHUTDOWN_TIMEOUT_SECONDS:-8}'
       PUID: '1000'
       PGID: '1000'
       # —— 出站代理（可选，默认直连，行为与不配置时完全一致）——
@@ -58,4 +59,4 @@ services:
       - ./config:/config
       - ./database:/database
       - ./photos:/photos
-    stop_grace_period: 60s
+    stop_grace_period: 15s

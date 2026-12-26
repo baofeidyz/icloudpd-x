@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import time
 from collections import deque
 from collections.abc import Callable
@@ -42,6 +43,7 @@ from backend.app.domain.enums import ErrorCode, VerifyLevel
 from backend.app.domain.path_policy import build_relative_path
 from backend.app.downloads.verifier import TransferEvidence, verify_transfer
 from backend.app.jobs.queue import TaskQueue
+from backend.app.lifecycle import stopping
 from backend.app.persistence.models import CloudResource, LocalFile, StorageRoot, SyncTask
 
 logger = logging.getLogger(__name__)
@@ -186,6 +188,9 @@ class ResourceDownloader:
 
         # ---- 流式下载 + 哈希 ----
         try:
+            if stopping.is_set():
+                self.queue.release_to_pending(task_id, lease_token)
+                return ExecutionResult(task_id, "PENDING")
             instruction = adapter.build_download(
                 resource.external_resource_key, resource.version_key
             )
@@ -224,6 +229,8 @@ class ResourceDownloader:
                     if entry is not None:
                         entry["bytes_written"] = bytes_written
 
+            if stopping.is_set():
+                raise DownloadPausedError("PAUSED", "shutdown")
             outcome = adapter.stream_download(instruction, write_chunk)
         except LeaseLostError:
             _cleanup(part_path)
@@ -234,15 +241,15 @@ class ResourceDownloader:
             _cleanup(part_path)
             code = ErrorCode.DISK_FULL if _looks_disk_full(exc) else ErrorCode.LOCAL_IO
             logger.error("local IO error on task %s: %s", task_id, exc)
-            self.queue.mark_retry_wait(task_id, lease_token, code, str(exc), None)
-            return ExecutionResult(task_id, "RETRY_WAIT", error_code=code)
+            return self._retry(task_id, lease_token, code, str(exc), None)
         except RateLimitedError as exc:
             _cleanup(part_path)
             return self._retry(task_id, lease_token, ErrorCode.RATE_LIMITED, "rate limited mid-stream", exc.retry_after_seconds)
         except DownloadPausedError:
             # 用户暂停：任务无损退回队列（不消耗重试次数），恢复同步后自动继续
             _cleanup(part_path)
-            self.queue.release_to_pending(task_id, lease_token)
+            if self.queue.release_to_pending(task_id, lease_token):
+                logger.info("[Storage] interrupted task=%d persisted=PENDING", task_id)
             return ExecutionResult(task_id, "PENDING", error_code=None)
         except AuthRequiredError as exc:
             _cleanup(part_path)
@@ -253,7 +260,7 @@ class ResourceDownloader:
             # 刷新成功立即重试（retry_after=0，不消耗退避等待）；刷新失败才退避
             refreshed = False
             refresh = getattr(adapter, "refresh_download_url", None)
-            if callable(refresh):
+            if not stopping.is_set() and callable(refresh):
                 try:
                     refreshed = refresh(resource.external_resource_key, resource.version_key) is not None
                 except Exception:  # noqa: BLE001 —— 刷新失败退回普通重试路径
@@ -315,17 +322,23 @@ class ResourceDownloader:
                         None,
                     )
             else:
-                _atomic_commit(part_path, final_path)
-                # DB 落库；同名竞态由 IntegrityError 兜底（确定性回退，见方法 docstring）
-                self._upsert_local_file(
-                    storage_root_id,
-                    resource,
-                    relative,
-                    final_path,
-                    bytes_written,
-                    verdict,
-                    sha.hexdigest(),
-                )
+                from backend.app.downloads.edited import publication_lock
+
+                # A second worker may have published this name while the stream was open.
+                with publication_lock:
+                    relative = self._dedup_relative_path(storage_root_id, resource, relative)
+                    final_path = root_path / relative
+                    _atomic_commit(part_path, final_path)
+                    # DB 落库；同名竞态由 IntegrityError 兜底（确定性回退，见方法 docstring）
+                    self._upsert_local_file(
+                        storage_root_id,
+                        resource,
+                        relative,
+                        final_path,
+                        bytes_written,
+                        verdict,
+                        sha.hexdigest(),
+                    )
             if self.queue.mark_verified(task_id, lease_token):
                 return ExecutionResult(task_id, "VERIFIED", verify_level=verdict.level)
             # 检查点 3（残窗）：文件已提交但终态推进被拒。文件与记录均已落盘，
@@ -433,12 +446,18 @@ class ResourceDownloader:
         self, task_id: int, lease_token: str, code: ErrorCode, message: str,
         retry_after: int | None,
     ) -> ExecutionResult:
+        if stopping.is_set():
+            self.queue.release_to_pending(task_id, lease_token)
+            return ExecutionResult(task_id, "PENDING")
         self.queue.mark_retry_wait(task_id, lease_token, code, message, retry_after)
         return ExecutionResult(task_id, "RETRY_WAIT", error_code=code, retry_after_seconds=retry_after)
 
     def _auth(
         self, task_id: int, lease_token: str, message: str, adapter: ICloudAdapter
     ) -> ExecutionResult:
+        if stopping.is_set():
+            self.queue.release_to_pending(task_id, lease_token)
+            return ExecutionResult(task_id, "PENDING")
         # adapter 初始化中（后台会话恢复未完成）属瞬时态：短退避重试，
         # 不标 AUTH_REQUIRED——单个僵尸标记会冻结其所属账号的任务认领。
         # 必须用【按资源路由后】的 adapter 判断（多账号隔离，审计主题 B3）：
@@ -464,10 +483,42 @@ def _dedup_name(resource: CloudResource, relative: str) -> str:
     return str(path.with_name(dedup_name))
 
 
+def recover_verified(factory, queue):
+    """Close the crash window between committing LocalFile and marking its task."""
+    from backend.app.domain.path_policy import validate_relative_path
+    from backend.app.downloads.scrub import _changed, _sha256_of_file
+
+    with factory() as session:
+        candidates = session.execute(
+            select(SyncTask, LocalFile, StorageRoot, CloudResource.expected_size)
+            .join(LocalFile, LocalFile.resource_id == SyncTask.resource_id)
+            .join(StorageRoot, StorageRoot.id == LocalFile.storage_root_id)
+            .join(CloudResource, CloudResource.id == SyncTask.resource_id)
+            .where(SyncTask.state == "VERIFYING", SyncTask.lease_token.is_not(None),
+                   LocalFile.state == "ACTIVE", LocalFile.verify_level == "TRANSFER_VERIFIED",
+                   LocalFile.sha256.is_not(None))
+        ).all()
+    for task, local, root, expected in candidates:
+        if stopping.is_set():
+            return
+        try:
+            base = Path(root.root_path).resolve()
+            path = validate_relative_path(base, local.relative_path)
+            if path != base / local.relative_path or not path.is_file():
+                continue
+            stat = path.stat()
+            if stat.st_size != local.size_bytes or expected not in (None, stat.st_size):
+                continue
+            if _sha256_of_file(path) == local.sha256 and not _changed(path, stat):
+                queue.mark_verified(task.id, task.lease_token)
+        except (OSError, ValueError):
+            logger.warning("[Storage] cannot validate interrupted task=%d", task.id)
+
+
 def recover_orphans(session_factory: sessionmaker[Session], storage_root_id: int) -> dict[str, int]:
     """识别 .part 残留与孤儿已提交文件（os.walk 全树，覆盖子目录布局）。
 
-    - .part 文件：任意深度直接删除（内容未验证，且源任务会重新下载）。
+    - 仅清理匹配下载器命名且不在 local_file 的临时文件。
     - 已提交但无 local_file 记录的文件：保留（rename 安全覆盖），记录计数。
       判定键为相对存储根的 POSIX 路径（与 DB relative_path 一致）。
       隔离文件 .corrupt-* 的路径在隔离时已更新入 DB，不会误计。
@@ -490,13 +541,15 @@ def recover_orphans(session_factory: sessionmaker[Session], storage_root_id: int
     if not root_path.exists():
         return stats
     for dirpath, _dirnames, filenames in os.walk(root_path):
+        if stopping.is_set():
+            break
         for name in filenames:
             entry = Path(dirpath) / name
-            if name.startswith(".part-"):
+            rel = entry.relative_to(root_path).as_posix()
+            if rel not in known_relative and re.fullmatch(r"\.part-[0-9a-f]{3,12}-.+", name):
                 _cleanup(entry)
                 stats["part_removed"] += 1
                 continue
-            rel = entry.relative_to(root_path).as_posix()
             if rel not in known_relative:
                 stats["orphan_committed"] += 1  # 保留；重新下载时原子覆盖
     return stats

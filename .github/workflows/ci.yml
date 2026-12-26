@@ -52,9 +52,13 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
+          load: true
+          tags: icloudpd-x:shutdown-ci
           push: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Verify shutdown and restart recovery
+        run: python3 tests/docker/shutdown.py icloudpd-x:shutdown-ci
       - name: Build arm64
         uses: docker/build-push-action@v6
         with:

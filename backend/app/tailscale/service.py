@@ -20,6 +20,8 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from backend.app.lifecycle import stopping
+
 logger = logging.getLogger(__name__)
 
 AUTH_URL_RE = re.compile(r"https://login\.tailscale\.com/a/[0-9A-Za-z]+")
@@ -97,6 +99,8 @@ class TailscaleService:
     # ---------- CLI 基础 ----------
 
     def _cli(self, args: list[str], timeout: int | None = None) -> tuple[int, str, str]:
+        if stopping.is_set():
+            raise TailscaleError("STOPPING", "Service stopping", 503)
         cmd = [*self._cfg.cmd_prefix(), self._cfg.binary, f"--socket={self._cfg.socket}", *args]
         try:
             proc = subprocess.run(  # noqa: S603
@@ -222,6 +226,8 @@ class TailscaleService:
             cmd.extend(self._cfg.extra_args.split())
             logger.info("tailscale login: starting up process (mode=%s)", self._cfg.mode)
             try:
+                if stopping.is_set():
+                    raise TailscaleError("STOPPING", "Service stopping", 503)
                 proc = subprocess.Popen(  # noqa: S603
                     cmd,
                     stdout=subprocess.PIPE,
@@ -262,8 +268,13 @@ class TailscaleService:
         finally:
             proc.stdout.close()
 
-        rc = proc.wait()
-        self._finalize(session, proc_rc=rc)
+        try:
+            rc = proc.wait(timeout=LOGIN_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            self._finalize(session, error="login timed out")
+            return
+        if not stopping.is_set():
+            self._finalize(session, proc_rc=rc)
 
     def _drain_stderr(self, session: dict) -> None:
         """stderr 排水线程：解析认证 URL + 写入有界环形缓冲，进程退出后自然结束。
@@ -346,7 +357,8 @@ class TailscaleService:
                     break
             except TailscaleError:
                 pass
-            time.sleep(0.3)
+            if stopping.wait(0.3):
+                return
 
     def _auto_serve(self) -> None:
         """登录成功后自动开启 serve（entrypoint 只在启动时配置，网页登录路径靠这里补上）。
@@ -382,6 +394,7 @@ class TailscaleService:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                proc.wait(timeout=1)
 
     def poll_login(self) -> dict:
         with self._lock:

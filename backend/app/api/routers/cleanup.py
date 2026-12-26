@@ -11,11 +11,11 @@ from backend.app.service.cleanup import CleanupError, inventory, remove_asset
 RecordId = Annotated[int, Field(gt=0, le=2**63 - 1)]
 Locale = Literal["zh-Hans", "zh-Hant", "en", "ja", "ko"]
 PHRASES = {
-    "zh-Hans": "我已完成确认删除",
-    "zh-Hant": "我已完成確認刪除",
-    "en": "I confirm deletion",
-    "ja": "削除を確認しました",
-    "ko": "삭제를 확인했습니다",
+    "zh-Hans": "我已备份确认删除",
+    "zh-Hant": "我已備份確認刪除",
+    "en": "I have backed up and confirm deletion",
+    "ja": "バックアップ済みであることを確認し、削除します",
+    "ko": "백업을 완료했으며 삭제를 확인합니다",
 }
 
 
