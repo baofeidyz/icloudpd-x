@@ -2,15 +2,15 @@
 # PUID/PGID 入口（spec §13）：以指定 uid/gid 运行服务。
 # 注意：PUID/PGID 由本脚本显式实现，不是自动生效的通用变量。
 #
-# 内置 Tailscale（可选）：TAILSCALE_ENABLED=true 时在本 root 分支先启动 tailscaled，
-# 登录成功后再 gosu 降权运行服务。默认 true（开箱即用）；设为 false 可完全关闭，
+# 内置 Tailscale（可选）：TAILSCALE_ENABLED=true 时在 root 分支后台初始化，
+# 同时 gosu 降权运行服务。默认 true（开箱即用）；设为 false 可完全关闭，
 # 行为与本文件无 Tailscale 时完全一致。
 #
 # 运行模式 TAILSCALE_MODE（auto/builtin/external）：
 #   builtin  容器内启动 tailscaled（历史行为）
 #   external 使用外部挂载的 tailscaled.sock（Unraid Tailscale 插件 "Use Tailscale"
 #            会把宿主机插件 socket 挂载到与内置相同的路径），容器内不再起 daemon
-#   auto     socket 存在且可响应 CLI → external；存在但无响应（陈旧文件）→ 清理后
+#   auto     socket 存在且有监听者 → external；明确拒绝连接（陈旧文件）→ 清理后
 #            builtin；不存在 → builtin。默认 auto，无外部 socket 时与 builtin 一致。
 # 生效模式经 TS_EFFECTIVE_MODE 传给服务进程，后端只消费、不重复探测。
 #
@@ -110,12 +110,18 @@ resolve_tailscale_mode() {
     TS_EFFECTIVE_MODE="$TS_MODE"
     if [ "$TS_MODE" = "auto" ]; then
         if [ -S "$TS_SOCKET" ]; then
-            # 判定依据是「socket 可响应」而非文件存在：探测含未登录在内的任何 status 响应
-            if timeout 5 tailscale --socket="$TS_SOCKET" status >/dev/null 2>&1; then
+            # 仅探测本地监听，不等 CLI 或登录。权限不足或队列满时保留外部 socket。
+            if python3 -I - "$TS_SOCKET" <<'PYTHON'
+import errno, socket, sys
+with socket.socket(socket.AF_UNIX) as sock:
+    sock.setblocking(False)
+    sys.exit(int(sock.connect_ex(sys.argv[1]) in (errno.ECONNREFUSED, errno.ENOENT)))
+PYTHON
+            then
                 TS_EFFECTIVE_MODE=external
                 log "tailscale: 检测到外部 tailscaled socket（Unraid 插件？），使用 external 模式"
             else
-                log "tailscale: socket 存在但无响应（陈旧文件），清理后使用内置模式"
+                log "tailscale: socket 明确拒绝连接（陈旧文件），清理后使用内置模式"
                 rm -f "$TS_SOCKET" 2>/dev/null || true
                 TS_EFFECTIVE_MODE=builtin
             fi
@@ -268,8 +274,7 @@ grant_cli_sudo() {
     fi
 }
 
-start_tailscale() {
-    resolve_tailscale_mode
+configure_tailscale() {
 
     if [ "$TS_EFFECTIVE_MODE" = "external" ]; then
         if [ ! -S "$TS_SOCKET" ]; then
@@ -320,7 +325,9 @@ if [ "$(id -u)" = "0" ]; then
     apply_proxy_defaults
     grant_cli_sudo
     if [ "${TAILSCALE_ENABLED:-true}" = "true" ]; then
-        start_tailscale
+        # 父进程导出生效模式，后台任务留在受监督的进程组内。
+        resolve_tailscale_mode
+        configure_tailscale &
     fi
     log "handing over to service (gosu ${PUID}:${PGID} /run.sh)"
     exec gosu "$PUID:$PGID" /run.sh

@@ -164,3 +164,24 @@ with tempfile.TemporaryDirectory() as folder:
         docker(*compose, "down")
         print("compose down", round(time.monotonic() - start, 3))
         assert time.monotonic() - start < 10
+
+# A configured Telegram channel and a stalled tailscaled must not prevent HTTP startup.
+cid = docker(
+    "run", "-d", "--network", "none",
+    "-e", "ADAPTER=fake", "-e", "TAILSCALE_ENABLED=true",
+    "-e", "TELEGRAM_BOT_TOKEN=999999:FAKE",
+    "-v", f"{probe}/slow-tailscaled.sh:/usr/sbin/tailscaled:ro", image,
+)
+try:
+    ready(cid)
+    logs = docker("logs", cid)
+    assert "TEST tailscaled waiting" in logs and "telegram channel started" in logs
+    assert "tailscale: operator" not in logs
+    for path in ("/", "/health/ready"):
+        assert docker(
+            "exec", cid, "curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
+            f"http://127.0.0.1:7788{path}",
+        ) == "200"
+finally:
+    docker("stop", "-t", "12", cid)
+    docker("rm", "-v", cid)

@@ -3,6 +3,7 @@
 ## v0.0.7
 
 - 修复已在 WebUI 保存 Telegram Bot Token 或通过环境变量配置 Token 时，容器启动失败并反复重启的问题。升级时保留原配置和数据库。
+- Tailscale 在后台启动和登录，本地 Web 服务不再等待 Tailscale 就绪。
 
 ## v0.0.6
 

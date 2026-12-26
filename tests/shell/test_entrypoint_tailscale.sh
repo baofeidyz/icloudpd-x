@@ -101,6 +101,7 @@ run_ts() {  # $@ = 要执行的 entrypoint 函数名
     : > "$FAKE_TS_LOG"
     # shellcheck disable=SC1090
     . "$ENTRYPOINT"
+    start_tailscale() { resolve_tailscale_mode; configure_tailscale; }
     "$@"
   ) > "$TMP/last_log" 2>&1
 }
@@ -132,8 +133,18 @@ check "A1 auto 无socket 判定为 builtin" grep -q "生效模式 builtin" "$TMP
 check "A2 auto 无socket 不创建 socket" test ! -e "$SOCK"
 
 # B. auto + 可响应的外部 socket → external，且不起容器内 daemon、不配置 serve
-rm -f "$SOCK"; make_socket "$SOCK"
+python3 - "$SOCK" <<'PY' &
+import socket, sys
+with socket.socket(socket.AF_UNIX) as sock:
+    sock.bind(sys.argv[1])
+    sock.listen()
+    sock.settimeout(5)
+    sock.accept()[0].close()
+PY
+listener=$!
+for _ in {1..100}; do [ -S "$SOCK" ] && break; sleep 0.02; done
 FAKE_TS_STATUS_RC=0 run_ts start_tailscale
+wait "$listener"
 check "B1 auto 可响应 socket 判定为 external" grep -q "生效模式 external" "$TMP/last_log"
 check_not "B2 external 不启动 tailscaled" grep -q "启动 tailscaled" "$TMP/last_log"
 check "B3 external 不配置 serve" grep -q "容器内不配置 serve" "$TMP/last_log"
