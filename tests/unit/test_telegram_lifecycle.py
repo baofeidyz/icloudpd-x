@@ -1007,3 +1007,22 @@ def test_scrub_receipt_and_completion_share_run_and_ignore_replay(tmp_path, monk
     status = container.scrub_status()
     assert status["manual"]["run_id"] == run_id
     assert status["scheduled"]["run_id"] == scheduled["run_id"] != run_id
+
+
+@pytest.mark.parametrize("source", ["store", "env"])
+def test_start_with_existing_token(tmp_path, monkeypatch, source):
+    control = TelegramControl(make_container(), config_dir=str(tmp_path))
+    store = SecretStore(tmp_path / "store")
+    if source == "store":
+        TelegramControl(make_container(), store=store).save_config(TOKEN, [42])
+    else:
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TOKEN)
+    control.set_store(SecretStore(tmp_path / "store"))
+    try:
+        control.start()
+        channel = control.manager.find("telegram")
+        assert channel is not None and channel.is_running()
+        control.start()
+        assert control.manager.find("telegram") is channel
+    finally:
+        control.stop()

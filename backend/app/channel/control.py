@@ -103,10 +103,12 @@ class TelegramControl:
 
     def start(self) -> None:
         """进程启动装配：有 token 即注册并启动（chat_ids 为空时以发现模式运行）。"""
-        token, chats, source = self.resolve_config()
-        if token:
-            self._spawn(token, chats, source)
-        self.manager.start()
+        with self._lock:
+            if self._channel() is None:
+                token, chats, source = self.resolve_config()
+                if token:
+                    self.manager.register(TelegramChannel(self.container, token, chats, config_source=source))
+            self.manager.start()
 
     def stop(self) -> None:
         self.manager.stop()
@@ -121,11 +123,7 @@ class TelegramControl:
             channel.register_commands()
 
     def ensure_started(self) -> None:
-        """store 注入后补启动渠道（幂等）。
-
-        进程启动路径（main.py）先 start() 再经 create_app 注入 store：启动时
-        secrets 层读不到 token（渠道未注册），store 就绪后在此补装配。
-        """
+        """非托管启动时，在共享 store 注入后补装配 Telegram 渠道（幂等）。"""
         with self._lock:
             if self._channel() is not None:
                 return
