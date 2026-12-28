@@ -3,6 +3,7 @@ import { ref, onMounted, onUnmounted } from 'vue'
 import { api } from '../api'
 import { useI18n } from '../i18n'
 import Icon from '../components/Icon.vue'
+import ActivityHistory from '../components/ActivityHistory.vue'
 import ScanDetailsPanel from '../components/ScanDetailsPanel.vue'
 import { formatLocalTime } from '../format'
 import { accountLabel, selectedAccountId, sharedLibraryLabel } from '../accountStore'
@@ -34,6 +35,7 @@ const scanning = ref(false)
 // 实时进度（日志与最近扫描详情由 ScanDetailsPanel 自行轮询）
 const progress = ref<ScanProgressEntry[]>([])
 const scanActive = ref(false)
+const historyRevision = ref(0)
 let timer: number | null = null
 
 async function refresh() {
@@ -44,6 +46,7 @@ async function refresh() {
       scan_progress?: ScanProgressEntry[]
     }>('/api/v1/status')
     checkpoints.value = status.library_checkpoints ?? []
+    if (scanActive.value && !status.scan_in_progress) historyRevision.value++
     scanActive.value = status.scan_in_progress
     progress.value = status.scan_progress ?? []
   } catch (e: any) {
@@ -55,6 +58,7 @@ async function startScan() {
   scanning.value = true
   try {
     await api.post('/api/v1/scans', { account_id: selectedAccountId.value ?? undefined, mode: mode.value })
+    historyRevision.value++
     await refresh()
   } catch (e: any) {
     error.value = e.message
@@ -90,6 +94,7 @@ onUnmounted(() => {
       <Icon name="scan" :size="15" /> {{ scanning || scanActive ? t('v.scans.scanning') : t('v.scans.scanNow') }}
     </button>
   </div>
+  <ActivityHistory kind="scan" :revision="historyRevision" />
   <div class="glass panel" v-for="c in checkpoints.filter(x => selectedAccountId == null || x.account_id === selectedAccountId)" :key="c.account_id + c.library">
     <b>{{ t('auth.accountNo', {id:c.account_id}) }} · {{ sharedLibraryLabel(c.library.replace('shared-lib:', ''), t) }}</b>
     <template v-if="c.full_at">

@@ -19,6 +19,7 @@ from backend.app.api.app import create_app
 from backend.app.service import ServiceContainer
 
 ROUTE_SNAPSHOT = [
+ ["GET", "/api/v1/dashboard/history/{kind}", []],
  ["GET", "/api/v1/sync/preview", []],
  ["GET", "/api/v1/verifications/history", []],
  ["GET", "/api/v1/verifications/{run_id}", []],

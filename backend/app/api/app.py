@@ -159,7 +159,7 @@ def create_app(
         if not managed:
             container.stop_workers()
 
-    app = FastAPI(title="icloudpd-x", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="icloudpd-x", version="0.0.8-beta.1", lifespan=lifespan)
     app.state.admin_mfa = mfa  # 测试与诊断可直达 MFA 状态
     app.state.telegram = telegram_control  # 测试可注入 fake transport 驱动全链路
     app.state.webhook = webhook_control

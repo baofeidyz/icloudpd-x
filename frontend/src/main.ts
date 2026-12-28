@@ -7,6 +7,7 @@ import { fetchSetupRequired } from './bootstrap'
 import { refreshAccounts } from './accountStore'
 
 import DashboardView from './views/DashboardView.vue'
+import BackupsView from './views/BackupsView.vue'
 import ScansView from './views/ScansView.vue'
 import CloudAuthView from './views/CloudAuthView.vue'
 import CleanupView from './views/CleanupView.vue'
@@ -21,11 +22,16 @@ import NotFoundView from './views/NotFoundView.vue'
 // meta.titleKey：文档标题用的页面名（App.vue 据此设置「<页面名> · iCloudPD X」）
 const router = createRouter({
   history: createWebHistory(),
+  scrollBehavior(to, from, saved) {
+    if (saved) return saved
+    if (to.path !== from.path) return { top: 0 }
+  },
   routes: [
     { path: '/login', component: LoginView, meta: { titleKey: 'nav.login' } },
     { path: '/', component: DashboardView, meta: { titleKey: 'nav.dashboard' } },
     { path: '/scans', component: ScansView, meta: { titleKey: 'nav.scans' } },
     { path: '/icloud-auth', component: CloudAuthView, meta: { titleKey: 'nav.auth' } },
+    { path: '/backups', component: BackupsView, meta: { titleKey: 'nav.backups' } },
     { path: '/verify', component: VerifyView, meta: { titleKey: 'nav.verify' } },
     { path: '/cleanup', component: CleanupView, meta: { titleKey: 'nav.cleanup' } },
     { path: '/tailscale', component: TailscaleView, meta: { titleKey: 'nav.tailscale' } },

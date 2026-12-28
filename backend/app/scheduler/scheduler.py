@@ -104,6 +104,16 @@ class BackupScheduler:
             self.auto_scan, self.confirmation_delay_minutes, self.scrub_interval_days,
         )
 
+    def dashboard_schedule(self):
+        if not self._scheduler.running:
+            return None
+
+        def next_time(job_id):
+            job = self._scheduler.get_job(job_id)
+            return job.next_run_time if job else None
+
+        return {"scan": next_time("daily-scan"), "verify": next_time("monthly-scrub")}
+
     def _reschedule_jobs(self) -> None:
         """按当前属性重排可变任务（已 start 才会调用）。"""
         if self._scheduler.get_job("daily-scan") is not None:

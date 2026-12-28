@@ -8,6 +8,7 @@ from backend.app.api.common import (
     ApiContext,
     ApiError,
 )
+from backend.app.api.routers.dashboard import activity, register_history
 
 
 def register(app, ctx: ApiContext):
@@ -17,6 +18,8 @@ def register(app, ctx: ApiContext):
     require_admin = ctx.require_admin
 
     router = APIRouter()
+    register_history(router, ctx)
+
     @router.get("/api/v1/status")
     def global_status(request: Request) -> dict:
         require_admin(request)
@@ -28,6 +31,7 @@ def register(app, ctx: ApiContext):
         from backend.app.persistence.models import CloudResource, SyncTask
 
         with container.session_factory() as session:
+            overview = activity(session, container, ctx.scheduler)
             active_tasks = int(
                 session.execute(
                     select(func.count())
@@ -73,6 +77,7 @@ def register(app, ctx: ApiContext):
                 )
         return {
             "completion": completion,
+            **overview,
             "adapter": container.adapter_kind,
             "sync_paused": container.sync_control.is_paused(),
             # 同步是否至少成功启动过一次（前端区分「暂停中→恢复同步」与「从未启动→开始同步」）

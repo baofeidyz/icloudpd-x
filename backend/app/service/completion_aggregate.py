@@ -59,9 +59,12 @@ def _merge_evaluations(evaluations: list, all_complete_label: str = "全部账�
         "missing_components", "missing_assets", "missing_resources",
         "unresolved_tasks", "failed_tasks", "waiting_retry",
         "corrupted_resources", "insufficiently_verified_resources",
-        "size_match_only_resources",
+        "size_match_only_resources", "pending_bytes", "pending_unknown",
     ):
         factors[key] = _sum(key)
+    factors["incremental"] = all(e.coverage_ok or e.coverage == "INCREMENTAL" for e in evaluations) and any(
+        e.coverage == "INCREMENTAL" for e in evaluations
+    )
     factors["coverage_ok"] = all(e.coverage_ok for e in evaluations)
     factors["validation_passed"] = all(e.validation_passed for e in evaluations)
     factors["waiting_auth"] = any(e.waiting_auth for e in evaluations)

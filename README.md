@@ -4,6 +4,11 @@
 
 # icloudpd-x — Reliable iCloud Photos Backup
 
+> [!WARNING]
+> **icloudpd-x is in beta and may contain bugs.** A backup may miss files or report incorrect progress. Keep an independent copy of your photos and videos, and verify your backup before deleting any originals.
+>
+> Beta releases use tags such as `v0.0.8-beta.1` and `v0.0.8-beta.2`. Docker image tags omit the leading `v`. During beta, `latest` may also point to a beta build.
+
 A derivative work based on [icloudpd](https://github.com/icloud-photos-downloader/icloud_photos_downloader)
 (icloud-photos-downloader): the same proven download engine, wrapped in a fully
 managed experience.

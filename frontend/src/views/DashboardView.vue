@@ -6,7 +6,10 @@ import ScanDetailsPanel from '../components/ScanDetailsPanel.vue'
 import { SSE_FALLBACK_POLL_MS, createThrottled, subscribeEvents } from '../events'
 import { formatClock } from '../format'
 import { fmtBytePair, fmtBytes } from '../bytes'
-import { tState, useI18n } from '../i18n'
+import { useI18n } from '../i18n'
+import { d as dashboardText } from '../dashboardText'
+import DashboardOverview from '../components/DashboardOverview.vue'
+import { verdict, type Factors, type Activity } from '../dashboardStatus'
 import { accountLabel, selectedAccountId } from '../accountStore'
 import {
   aggregateDiskUsage,
@@ -57,12 +60,10 @@ interface Status {
     empty_library: boolean
     problems: string[]
     // 判定因子明细（后端 summary().factors）：本地索引计数 + 「开始备份」门禁的未备份文件数
-    factors?: {
-      size_match_only_resources?: number
-      missing_resources?: number
-      insufficiently_verified_resources?: number
-    }
+    factors?: Factors
+    zero_required_tracked?: boolean
   }
+  activity?: Activity
   sync_paused: boolean
   // 同步是否至少成功启动过一次：区分「暂停中→恢复同步」与「从未启动→开始同步」
   sync_ever_started?: boolean
@@ -78,12 +79,17 @@ interface Status {
   recent_downloads?: Array<{ task_id: number; file_name: string; file_path?: string; bytes_written: number }>
   scan_in_progress: boolean
   active_tasks: number
+  last_scan_at?: string | null
+  last_verification_at?: string | null
   last_scan_run_id: number | null
   // 多账号：逐账号完成判定（多账号时展示分账号进度）
   accounts?: Array<{
     account_id: number
     display_name: string | null
     completion: {
+      complete?: boolean
+      factors?: Factors
+      empty_library?: boolean
       state_label: string
       asset_rate: number | null
       resource_rate: number | null
@@ -210,7 +216,7 @@ const syncRunning = computed(() => backupQueueBusy(status.value))
 const startGate = computed(() => status.value?.pending_archive && !status.value.scan_in_progress ? 'ready' : backupStartGate(status.value))
 const startHint = computed(() => {
   if (startGate.value === 'scanning') return t('dash.startSyncAfterScan')
-  if (startGate.value === 'up_to_date') return t('dash.startUpToDate')
+  if (startGate.value === 'up_to_date') return status.value?.completion.complete ? t('dash.startUpToDate') : dashboardText('local')
   if (startGate.value === 'nothing') {
     return status.value?.completion.empty_library ? t('dash.emptyLibrary') : t('dash.startNeedsScan')
   }
@@ -273,12 +279,13 @@ function showScanToast(ev: any) {
 // ---------- 备份完成 toast：仅在页面打开期间目睹「进行中 → 完成」时弹一次（8s）----------
 // 与常驻横幅互补：横幅说明当前状态，toast 负责在下载面板清空的那一刻提醒用户。
 // 刷新页面 / 再次进入不算事件，不弹（否则每次打开仪表盘都会打扰）。
+const backupHeadline = computed(() => status.value?.completion.complete ? t('dash.backupDone') : dashboardText('local'))
 const backupToast = ref('')
 let backupToastTimer: number | null = null
 
 watch(syncRunning, (running, wasRunning) => {
   if (running || !wasRunning || !backupDone.value) return
-  backupToast.value = `✅ ${t('dash.backupDone')}\n${t('dash.backupDoneBody', {
+  backupToast.value = `✅ ${backupHeadline.value}\n${t('dash.backupDoneBody', {
     n: status.value?.completion.denominators.resources ?? 0,
   })}`
   if (backupToastTimer !== null) clearTimeout(backupToastTimer)
@@ -386,27 +393,8 @@ const pacingLine = computed(() => {
   return t('dash.batchProgress', { p: p.processed, l: p.limit })
 })
 
-// 结论条的动态原因徽章：从 factors 里挑未满足的条件（最多 4 个，控制一行宽度）。
-// 判定标准的完整说明走 ⓘ 悬浮提示，不再整段常驻。
-const conclusionReasons = computed(() => {
-  const f = (status.value?.completion as any)?.factors
-  if (!f) return []
-  const out: string[] = []
-  // 从未扫描/同步（云端一个条目都没有）时不构成「覆盖不完整」告警：
-  // coverage_ok=false 只是"还没数据"的副产物，不是需要处理的问题
-  const notStarted = nothingTracked(status.value)
-  if (f.waiting_auth) out.push(t('dash.r.auth'))
-  if (f.failed_tasks > 0) out.push(t('dash.r.failed', { n: f.failed_tasks }))
-  if (f.waiting_retry > 0) out.push(t('dash.r.retry', { n: f.waiting_retry }))
-  if (f.missing_components > 0) out.push(t('dash.r.missing', { n: f.missing_components }))
-  if (f.corrupted_resources > 0) out.push(t('dash.r.corrupt', { n: f.corrupted_resources }))
-  if (f.insufficiently_verified_resources > 0)
-    out.push(t('dash.r.unverified', { n: f.insufficiently_verified_resources }))
-  if (f.unresolved_tasks > 0) out.push(t('dash.r.unresolved', { n: f.unresolved_tasks }))
-  if (!f.coverage_ok && !notStarted) out.push(t('dash.r.coverage'))
-  if (f.confirmation_scan_matches === false) out.push(t('dash.r.confirm'))
-  return out.slice(0, 4)
-})
+const detailDialog = ref<HTMLDialogElement>()
+const badge = computed(() => status.value && verdict(status.value))
 
 // 完成判定由 SSE 事件驱动：任一状态变化事件到达即刷新（节流，事件风暴下至多每秒一次）。
 const throttledRefresh = createThrottled(refresh, 1000)
@@ -451,15 +439,16 @@ onUnmounted(() => {
   <h1>{{ t('dash.title') }}</h1>
   <div class="page-sub">
     {{ t('dash.updatedAt', { time: updatedAt ? formatClock(updatedAt) : '—' }) }}
-    <!-- 备份结论：常驻大横幅取消（扫描完成有 toast），压成时间戳旁的小徽章；
-         未满足原因进悬浮提示，诚实语义不丢 -->
-    <span
-      v-if="status"
-      class="verdict-chip"
-      :class="status.completion.complete ? 'ok' : 'warn'"
-      :title="conclusionReasons.join(' · ') || t('dash.hint')"
-    >{{ tState(status.completion.state_label) }}</span>
+    <button v-if="badge" class="verdict-chip" :class="badge.tone" aria-haspopup="dialog"
+      @click="detailDialog?.showModal()">{{ badge.label }} ›</button>
   </div>
+  <dialog ref="detailDialog" class="glass dashboard-dialog" aria-labelledby="verdict-title">
+    <header><h3 id="verdict-title">{{ badge?.label }}</h3>
+      <button class="btn" @click="detailDialog?.close()">{{ t('v.cleanup.close') }}</button>
+    </header>
+    <p v-if="completion?.denominators.resources">{{ resourceFoot }}</p>
+    <p>{{ badge?.detail }}</p>
+  </dialog>
   <div v-if="error" class="error-box" style="margin-top: 1rem">{{ error }}</div>
   <div v-if="lastScan" class="banner bad" style="margin-top: 1rem">
     <Icon name="verify" :size="20" />
@@ -522,6 +511,7 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <DashboardOverview :status="status" />
     <h2 class="section">{{ t('dash.actions') }}</h2>
     <div class="actions">
       <!-- 扫描组：只读云端，产出不可变清单，绝不自动下载 -->
@@ -585,7 +575,7 @@ onUnmounted(() => {
     <div v-if="backupDone" class="banner backup-done" role="status">
       <Icon name="check" :size="20" />
       <div>
-        <b>{{ t('dash.backupDone') }}</b>
+        <b>{{ backupHeadline }}</b>
         <p>
           {{ t('dash.backupDoneBody', { n: status.completion.denominators.resources }) }}
           {{ t('dash.backupDoneNext') }}
@@ -699,8 +689,8 @@ onUnmounted(() => {
           }"
         >
           <span style="font-size: 0.9rem; min-width: 10rem">{{ accountLabel(acc, t) }}</span>
-          <span class="state-badge" :class="acc.completion.state_label.startsWith('已验证备份') ? 'ok' : ''">
-            {{ tState(acc.completion.state_label) }}
+          <span class="state-badge" :class="acc.completion.complete ? 'ok' : ''">
+            {{ verdict(acc).label }}
           </span>
           <span style="margin-left: auto; font-size: 0.85rem">
             {{ acc.completion.asset_rate === null ? '—' : (acc.completion.asset_rate * 100).toFixed(1) + '%' }}
@@ -719,3 +709,15 @@ onUnmounted(() => {
     <pre>{{ backupToast }}</pre>
   </div>
 </template>
+
+<style>
+button.verdict-chip { border:0; cursor:pointer; font-family:inherit; padding:.25rem .65rem; }
+.verdict-chip.run { color:var(--run); background:var(--run-bg); }
+.verdict-chip.bad { color:var(--bad); background:var(--bad-bg); }
+.verdict-chip.neutral { color:var(--text); background:var(--track); }
+.dashboard-dialog { margin:auto; width:min(580px,94vw); max-height:82vh; overflow:auto; background:var(--wallpaper); color:var(--text); padding:22px; font-size:14px; line-height:1.6; }
+.dashboard-dialog::backdrop { background:#13193155; backdrop-filter:blur(4px); }
+.dashboard-dialog header { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:14px; }
+.dashboard-dialog p+p { margin-top:8px; }
+@media(max-width:490px){ button.verdict-chip { display:block; margin:8px 0; } }
+</style>

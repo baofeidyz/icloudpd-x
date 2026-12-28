@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, nextTick, type App } from 'vue'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import { setLocale } from '../i18n'
 
 // 仪表盘「开始备份」门禁与「备份完成」提示的视图级测试：用 createApp 直接挂载
@@ -79,6 +80,10 @@ async function mount(): Promise<HTMLElement> {
   el = document.createElement('div')
   document.body.appendChild(el)
   app = createApp(DashboardView)
+  app.use(createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: '/:pathMatch(.*)*', component: DashboardView }],
+  }))
   app.mount(el)
   await flush()
   return el
@@ -114,7 +119,8 @@ describe('仪表盘「开始备份」按钮', () => {
   it('按钮文案是「开始备份」，不再出现「同步」', async () => {
     await mount()
     expect(labels()).toEqual(['立即扫描', '开始备份', '重试全部失败', '重新校验'])
-    expect(el!.textContent).not.toContain('同步')
+    expect(el!.querySelector('.actions')!.textContent).not.toContain('同步')
+    expect(el!.querySelector('.strip')!.textContent).toContain('同步待命')
   })
 
   it('清单里还有文件没在本机 → 可点击，无「备份完成」横幅', async () => {
@@ -298,4 +304,61 @@ describe('开始备份前的预览', () => {
       confirm.mockRestore()
     }
   })
+})
+
+it('刷新后以本地时间展示上一次扫描和校验，缺少记录时显示占位符', async () => {
+  const root = await mount()
+  const times = () => Array.from(root.querySelectorAll('.groups section:nth-child(-n+2) dl div:first-child dd'), node => node.textContent)
+  expect(times()).toEqual(['—', '—'])
+  current = makeStatus({
+    last_scan_at: new Date(2026, 11, 28, 9, 5, 1).toISOString(),
+    last_verification_at: new Date(2026, 11, 27, 18, 30, 2).toISOString(),
+  })
+  refreshFns[0]!()
+  await flush()
+  expect(times()).toEqual(['12-28 09:05', '12-27 18:30'])
+})
+
+it('文件已在本机但等待确认时，顶部和操作区都不宣称已验证', async () => {
+  current = makeStatus()
+  current.completion.complete = false
+  current.completion.state_label = '待确认扫描'
+  const root = await mount()
+  expect(root.querySelector('.verdict-chip')?.textContent).toContain('等待再次扫描确认')
+  expect(banner()).toContain('清单文件已全部在本机')
+  expect(actionButton('开始备份')?.disabled).toBe(true)
+})
+
+it('五种语言的全部历史入口都直接指向对应页面', async () => {
+  const root = await mount()
+  for (const [lang, history] of [
+    ['zh-Hans', '全部历史'], ['zh-Hant', '全部歷史'], ['en', 'All history'], ['ja', '全履歴'], ['ko', '전체 기록'],
+  ] as const) {
+    setLocale(lang)
+    await flush()
+    const links = Array.from(root.querySelectorAll('a.history-link'))
+    expect(links.map(link => link.getAttribute('href'))).toEqual(['/scans', '/verify#history', '/backups'])
+    expect(links.every(link => link.textContent?.includes(history))).toBe(true)
+    expect(root.querySelector('.overview dialog')).toBeNull()
+  }
+  setLocale('zh-Hans')
+})
+
+it('五种语言的备份历史空状态和标题', async () => {
+  const { default: BackupsView } = await import('./BackupsView.vue')
+  getMock.mockResolvedValue([])
+  el = document.createElement('div')
+  app = createApp(BackupsView)
+  app.mount(el)
+  for (const [lang, title, empty] of [
+    ['zh-Hans', '备份历史', '暂无记录'], ['zh-Hant', '備份歷史', '暫無記錄'],
+    ['en', 'Backup History', 'No records'], ['ja', 'バックアップ履歴', '記録なし'],
+    ['ko', '백업 기록', '기록 없음'],
+  ] as const) {
+    setLocale(lang)
+    await flush()
+    expect(el.querySelector('h1')?.textContent).toBe(title)
+    expect(el.querySelector('.activity-history p')?.textContent).toBe(empty)
+  }
+  setLocale('zh-Hans')
 })

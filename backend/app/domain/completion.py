@@ -97,6 +97,8 @@ class CompletionEvaluation:
     missing_components: int = 0  # 上游期望组件缺失（T04）
     missing_assets: int = 0
     missing_resources: int = 0
+    pending_bytes: int = 0
+    pending_unknown: int = 0
     unresolved_tasks: int = 0
     failed_tasks: int = 0
     waiting_retry: int = 0
@@ -145,6 +147,9 @@ class CompletionEvaluation:
                 "missing_components": self.missing_components,
                 "missing_assets": self.missing_assets,
                 "missing_resources": self.missing_resources,
+                "pending_bytes": self.pending_bytes,
+                "pending_unknown": self.pending_unknown,
+                "incremental": self.coverage == "INCREMENTAL",
                 "unresolved_tasks": self.unresolved_tasks,
                 "failed_tasks": self.failed_tasks,
                 "waiting_retry": self.waiting_retry,
@@ -280,10 +285,17 @@ def _evaluate_target_set(
             # 大小未知：只计数，绝不冒充可估算进度（spec §11）
             ev.byte_unknown_resources += 1
 
+        # Same outstanding set as the dashboard gate. SIZE_MATCH awaits local hashing.
+        strength = best.get(rid, -1)
+        if rid in corrupt_ids or (strength < min_strength and strength != VerifyLevel.strength(VerifyLevel.SIZE_MATCH)):
+            if expected is None:
+                ev.pending_unknown += 1
+            else:
+                ev.pending_bytes += expected
+
         if rid in corrupt_ids:
             ev.insufficiently_verified_resources += 1
             continue
-        strength = best.get(rid, -1)
         if strength >= min_strength:
             ev.resource_complete += 1
         elif rid in has_active_file:

@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { selectedAccountId } from '../accountStore'
 import { api } from '../api'
 import { fmtBytes } from '../bytes'
 import { formatLocalTime } from '../format'
 import { useI18n } from '../i18n'
+import { d } from '../dashboardText'
 import Icon from '../components/Icon.vue'
 
 interface Report {
@@ -119,7 +120,12 @@ async function start() {
   finally { busy.value = false }
 }
 watch([kind, selectedAccountId], () => { offset.value = 0; void details() })
-onMounted(() => refresh(true))
+const historyHeading = ref<HTMLElement>()
+onMounted(async () => {
+  await refresh(true)
+  await nextTick()
+  if (window.location.hash === '#history') historyHeading.value?.scrollIntoView({ block: 'start' })
+})
 onUnmounted(() => { disposed = true; window.clearTimeout(timer) })
 </script>
 
@@ -179,7 +185,8 @@ onUnmounted(() => { disposed = true; window.clearTimeout(timer) })
       </div>
     </template>
   </template>
-  <h2 v-if="history.length" class="section">{{ t('v.check.history') }}</h2>
+  <h2 id="history" ref="historyHeading" class="section" style="scroll-margin-top:100px">{{ t('v.check.history') }}</h2>
+  <p v-if="!history.length && !historyOffset && !error">{{ d('none') }}</p>
   <div v-if="history.length || historyOffset" class="glass panel">
     <button v-for="r in history" :key="r.run_id" class="row" :class="{chosen: r.run_id === selected?.run_id}" :disabled="r.state === 'RUNNING'" @click="choose(r)">
       <span>#{{ r.run_id }} · {{ scope(r) }} · {{ formatLocalTime(r.started_at) }}</span>

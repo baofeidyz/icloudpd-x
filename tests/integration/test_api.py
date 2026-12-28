@@ -210,7 +210,14 @@ def test_sync_start_reports_planned_files_and_zero_when_backup_complete(client):
     finally:
         container.stop_workers()
     assert {t["state"] for t in tasks["items"]} == {"VERIFIED"}
-    factors = c.get("/api/v1/status", headers=headers).json()["completion"]["factors"]
+    status = c.get("/api/v1/status", headers=headers).json()
+    factors = status["completion"]["factors"]
+    assert factors["pending_bytes"] == 0
+    attempts = c.get("/api/v1/dashboard/history/backup").json()
+    assert len(attempts) == 5
+    assert attempts[0]["at"] == status["activity"]["last_download"]
+    assert attempts[0]["state"] == "COMPLETED"
+    assert c.get(f"/api/v1/dashboard/history/backup?before={attempts[0]['id']}").json() == attempts[1:]
     assert (
         factors["missing_resources"]
         + factors["insufficiently_verified_resources"]
@@ -529,3 +536,38 @@ def test_telegram_control_shares_secret_store_instance(tmp_path):
 
     # telegram 侧同实例立即可见 sessions 刚写入的哈希（内存条目共享）
     assert tg._store.get("admin_password_hash") is not None
+
+
+def test_status_activity_times(client):
+    from backend.app.downloads import reports
+
+    c, container = client
+    headers = login(c)
+    initial = c.get("/api/v1/status").json()
+    assert initial["last_scan_at"] is None
+    assert initial["last_verification_at"] is None
+    container.adapter.submit_mfa("123456")
+    assert c.post("/api/v1/scans", json={}, headers=headers).status_code == 202
+    factory = container.session_factory
+    manual = reports.begin(factory, "manual", "full")
+    reports.save(factory, manual, "SUCCEEDED")
+    reports.save(factory, reports.begin(factory, "index", "full"), "SUCCEEDED")
+    reports.save(factory, reports.begin(factory, "scheduled", "full"), "FAILED")
+    status = c.get("/api/v1/status").json()
+    assert status["last_scan_at"]
+    assert status["activity"]["full_at"] == status["last_scan_at"]
+    assert status["activity"]["mode"] == "full"
+    assert status["activity"]["connected"] == 1
+    assert status["activity"]["free_bytes"] > 0
+    assert status["activity"]["verification"]["mode"] == "full"
+    assert status["completion"]["factors"]["pending_bytes"] == 5 * 512
+    scans = c.get("/api/v1/dashboard/history/scan").json()
+    assert scans[0]["at"] == status["last_scan_at"]
+    assert scans[0]["count"] == 5
+    assert status["last_verification_at"] == manual["finished_at"]
+
+
+def test_dashboard_history_requires_admin(client):
+    c, _ = client
+    for kind in ("scan", "backup"):
+        assert c.get(f"/api/v1/dashboard/history/{kind}").status_code == 401

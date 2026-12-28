@@ -12,7 +12,7 @@ const at = '2026-12-25T00:00:00Z'
 
 it('says why a library fell back to a full scan, with the raw reason only in the tooltip', async () => {
   setLocale('zh-Hans')
-  const get = vi.spyOn(api, 'get').mockImplementation(async () => ({
+  const get = vi.spyOn(api, 'get').mockImplementation(async (url) => url.includes('/history/') ? [] : ({
     scan_in_progress: false,
     library_checkpoints: [
       {

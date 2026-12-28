@@ -4,6 +4,11 @@
 
 # icloudpd-x — 可靠的 iCloud 照片备份
 
+> [!WARNING]
+> **icloudpd-x 目前处于 Beta 测试阶段，可能存在 Bug。** 备份可能遗漏文件，进度显示也可能不准确。请另外保留一份独立的照片和视频副本，删除原件前务必核验备份。
+>
+> Beta 版本按 `v0.0.8-beta.1`、`v0.0.8-beta.2` 的格式递增。Docker 镜像标签省略开头的 `v`。测试期间，`latest` 也可能指向 Beta 版本。
+
 基于 [icloudpd](https://github.com/icloud-photos-downloader/icloud_photos_downloader)（icloud-photos-downloader）
 **二次开发**的增强版：同样的成熟下载引擎，套上一层完全托管的使用体验。
 

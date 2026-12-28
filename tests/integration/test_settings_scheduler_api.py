@@ -235,3 +235,18 @@ def test_filtered_exports_keep_run_totals_and_limit_paths(sched_client):
     rows = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
     assert [r[3] for r in rows[4:]] == ["'=formula.jpg"]
     assert client.get(url, params={"kind": "=formula"}).status_code == 422
+
+
+def test_dashboard_reads_live_schedule(sched_client):
+    c, _, scheduler = sched_client
+    headers = login(c)
+    assert c.get("/api/v1/status").json()["activity"]["schedule"] is None
+    scheduler.start()
+    try:
+        schedule = c.get("/api/v1/status").json()["activity"]["schedule"]
+        assert schedule["scan"] and schedule["verify"]
+        c.patch("/api/v1/settings", json={"daily_scan_enabled": False}, headers=headers)
+        updated = c.get("/api/v1/status").json()["activity"]["schedule"]
+        assert updated["scan"] is None and updated["verify"]
+    finally:
+        scheduler.shutdown()
