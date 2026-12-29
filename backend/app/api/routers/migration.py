@@ -99,9 +99,7 @@ def register(app, ctx: ApiContext):
 
     _SETTINGS_WHITELIST = {
         "download_workers": (1, 3),
-        "daily_scan_enabled": None,
         "confirmation_scan_interval_minutes": (1, 1440),
-        "scrub_interval_days": (1, 365),
         "min_verify_level": None,
     }
     app.include_router(router)

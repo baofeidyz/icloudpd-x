@@ -62,7 +62,10 @@
 * { box-sizing: border-box; margin: 0; }
 
 body {
+  /* 让顶部导航的外边距留在视口高度内，避免短页面产生额外滚动。 */
+  display: flow-root;
   min-height: 100vh;
+  min-height: 100dvh;
   font-family: -apple-system, 'SF Pro Display', 'PingFang SC', system-ui, sans-serif;
   color: var(--text);
   background: var(--wallpaper);
@@ -197,7 +200,7 @@ body {
 
 /* ---------- 页面骨架 ---------- */
 
-main.page { max-width: 1000px; margin: 0 auto; padding: 1.8rem 1.5rem 120px; }
+main.page { max-width: 1000px; margin: 0 auto; padding: 1.8rem 1.5rem 1.5rem; }
 h1 { font-size: 1.45rem; font-weight: 700; letter-spacing: -0.02em; }
 .page-sub { color: var(--text-dim); font-size: 0.8rem; margin-top: 0.2rem; }
 h2.section { font-size: 0.85rem; font-weight: 600; color: var(--text-dim); margin: 1.6rem 0 0.8rem; }

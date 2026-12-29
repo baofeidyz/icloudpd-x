@@ -25,7 +25,7 @@ ESTIMATE_FIELDS = ("conflict", "bytes", "unknown_size", "history_bytes", "free_b
 
 
 class SyncingMixin:
-    """同步编排：start_sync / worker 生命周期 / recover / trigger_scrub。"""
+    """同步编排：start_sync / worker 生命周期 / recover / 本地校验。"""
 
     def edit_preview(self, account_id=None, *, archive_only=False, estimate=False):
         """What an explicit backup would do for edited copies.
@@ -356,19 +356,6 @@ class SyncingMixin:
         self._active_report = data.copy()
         self._scrub_running = True
         return data
-
-    def trigger_scrub(self) -> dict:
-        """Scheduled checks share the same run and lock as manual checks."""
-        with self._scrub_lock:
-            if self._scrub_running:
-                return {"status": "running", **self._active_report}
-            data = self._begin_scrub_locked("scheduled", "full")
-        try:
-            return self._run_scrub_once(data)
-        finally:
-            with self._scrub_lock:
-                self._active_report = None
-                self._scrub_running = False
 
     def _run_scrub_once(self, data) -> dict:
         try:

@@ -332,7 +332,6 @@ class ServiceContainer(AccountsMixin, ScanningMixin, SyncingMixin, PacingMixin):
                 "active_run": latest(VerificationRun.state == "RUNNING"),
                 "report": latest(done, VerificationRun.source != "index") or self.last_scrub_report,
                 "manual": latest(done, VerificationRun.source.in_(["manual", "telegram"])),
-                "scheduled": latest(done, VerificationRun.source == "scheduled"),
             }
 
     def trigger_scrub_background(self, mode="full", account_id=None, source="manual") -> dict:

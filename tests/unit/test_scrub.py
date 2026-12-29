@@ -153,8 +153,7 @@ def test_rotation_wraps_around_when_anchor_is_at_tail(env):
 
 
 def test_trigger_scrub_reentry_guard(tmp_path,monkeypatch):
-    """scrub 防重入唯一入口回归：后台运行期间，调度器/Telegram 的同步入口
-    （trigger_scrub）与 WebUI 后台入口幂等返回 running，绝不并发第二个 run
+    """scrub 防重入唯一入口回归：后台运行期间，重复请求幂等返回 running，绝不并发第二个 run
     （并发会交错同一 _anchor 键集游标，产生重复修复任务）。"""
     import threading
     import time
@@ -181,9 +180,6 @@ def test_trigger_scrub_reentry_guard(tmp_path,monkeypatch):
     assert bg["status"] == "scheduled"
     assert started.wait(5)
 
-    # 运行期间：同步入口（调度器 _monthly_scrub / Telegram _cmd_scrub 路径）幂等
-    sync = container.trigger_scrub()
-    assert sync["status"] == "running"
     # WebUI 后台入口同样幂等
     assert container.trigger_scrub_background()["status"] == "running"
     assert len(entries) == 1  # 第二个 run 从未启动（防重入生效）
@@ -199,9 +195,6 @@ def test_trigger_scrub_reentry_guard(tmp_path,monkeypatch):
     assert container.last_scrub_report["checked"] == 3
     assert len(entries) == 1
 
-    # 运行结束后同步入口恢复正常执行
-    assert container.trigger_scrub()["checked"] == 3
-    assert len(entries) == 2
 
 
 # ---------- 本地索引行的基线建立（SIZE_MATCH → TRANSFER_VERIFIED 升级） ----------

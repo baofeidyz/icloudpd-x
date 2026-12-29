@@ -43,7 +43,6 @@ const groups = computed<{ kind: Kind; icon: string; rows: Row[] }[]>(() => {
       icon: 'scan',
       rows: [
         time(d('lastScan'), s.last_scan_at),
-        time(d('nextScan'), a?.schedule?.scan),
         [d('mode'), a?.mode ? t(a.mode === 'incremental' ? 'v.check.incremental' : 'v.check.fullScan') : dash],
         time(d('baseline'), a?.full_at),
         [d('duration'), duration(a?.scan_started, s.last_scan_at)],
@@ -55,7 +54,6 @@ const groups = computed<{ kind: Kind; icon: string; rows: Row[] }[]>(() => {
       icon: 'verify',
       rows: [
         time(d('lastVerify'), s.last_verification_at),
-        time(d('nextVerify'), a?.schedule?.verify),
         [d('method'), v?.mode ? t('v.check.' + v.mode) : dash],
         [d('checked'), number(v?.checked)],
         [d('duration'), duration(v?.started_at, s.last_verification_at)],
@@ -84,15 +82,11 @@ const indicators = computed(() => {
   const a = s.activity
   const online = a?.accounts && a.connected === a.accounts
   const factors = s.completion.factors
-  const schedule = (key: 'scan' | 'verify') =>
-    !a?.schedule ? d('inactive') : a.schedule[key] ? d('on') : d('off')
   return [
     {
       label: online ? d('online') : a?.accounts ? 'iCloud ' + a.connected + '/' + a.accounts : 'iCloud —',
       ok: online,
     },
-    { label: d('auto') + ' ' + schedule('scan'), ok: a?.schedule?.scan },
-    { label: d('periodic') + ' ' + schedule('verify'), ok: a?.schedule?.verify },
     {
       label: s.sync_paused
         ? d('paused')

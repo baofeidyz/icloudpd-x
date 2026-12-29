@@ -1,4 +1,4 @@
-"""全局状态 / 扫描 / 资源与任务 / 同步控制 / 周期校验。"""
+"""全局状态 / 扫描 / 资源与任务 / 同步控制 / 手动校验。"""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def register(app, ctx: ApiContext):
         from backend.app.persistence.models import CloudResource, SyncTask
 
         with container.session_factory() as session:
-            overview = activity(session, container, ctx.scheduler)
+            overview = activity(session, container)
             active_tasks = int(
                 session.execute(
                     select(func.count())

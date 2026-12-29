@@ -29,7 +29,7 @@ const browserTarget = ref<'personal' | 'shared' | null>(null)
 // 打开目录弹窗的按钮：弹窗关闭后焦点还给它
 const browserTrigger = ref<HTMLElement | null>(null)
 // 加载完成时的快照：有未保存修改（changed()）供父级离开确认使用
-const snapshot = ref('')
+const snapshot = ref(JSON.stringify(config.value))
 
 // 自定义模板即时校验（规则与后端 normalize_dir_template 对齐）；提示在离开输入框后才出现，
 // 避免边输入边报错；保存按钮在无效期间始终禁用
@@ -88,10 +88,14 @@ function changed(): boolean {
 async function save() {
   error.value = ''
   try {
-    return await api.put<{ sync_paused?: boolean }>('/api/v1/storage-layout', {
+    const submitted = { ...config.value }
+    const result = await api.put<{ sync_paused?: boolean }>('/api/v1/storage-layout', {
       account_id: props.accountId,
-      ...config.value,
+      ...submitted,
     })
+    snapshot.value = JSON.stringify(submitted)
+    loadedTemplate.value = submitted.dir_template
+    return result
   } catch (e: any) {
     error.value = e.message
   }

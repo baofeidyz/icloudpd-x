@@ -2,8 +2,9 @@
 import { ref, watch, onMounted, onUnmounted } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { api } from '../api'
-import { accountLabel, accounts as storeAccounts, refreshAccounts } from '../accountStore'
+import { accountLabel, accounts as storeAccounts } from '../accountStore'
 import { createThrottled, SSE_FALLBACK_POLL_MS, subscribeEvents } from '../events'
+import { loginAccount, loginMessage, type AuthAccount } from '../cloudAuthStatus'
 import Icon from '../components/Icon.vue'
 import ScopeEditor from '../components/ScopeEditor.vue'
 import LayoutEditor from '../components/LayoutEditor.vue'
@@ -21,7 +22,7 @@ watch(locale, (l) => {
 })
 const digits = ref<string[]>(Array(6).fill(''))
 const codeInputs = ref<HTMLInputElement[]>([])
-const state = ref<string>('NOT_CONFIGURED')
+let revision = 0
 const message = ref('')
 const error = ref('')
 // 轮询治理：不再 3s 盲轮询。SSE snapshot（建连/重连）事件驱动节流刷新 + 30s 兜底；
@@ -43,15 +44,12 @@ watch(loginPending, setShortPolling)
 // 第二步（2FA 输入区）只在后端真的要求验证码时才展开
 const mfaActive = ref(false)
 // 多账号体系：账号清单来自全局 accountStore（与顶栏/守卫共享同一请求）+ 当前登录流程针对的账号
-const accounts = storeAccounts
+const accounts = ref<AuthAccount[]>(storeAccounts.value)
 const activeAccountId = ref<number | null>(null)
 // SMS 2FA 备用通道：可信号码列表 + 当前选择的号码（push 不可用时）
 const phones = ref<Array<{ id: number; obfuscated_number: string }>>([])
 const selectedPhoneId = ref<number | null>(null)
 const smsSent = ref(false)
-
-// 后端 auth_next 的 MFA 引导信号（real.py:324-338）
-const MFA_NEXT = new Set(['mfa_required', 'mfa_sms_available', '2sa_required'])
 
 // 后端可解析的登录失败错误码（real.py login_error_code）→ 本地语言文案；
 // 未识别的码回退显示后端详情（login_error，已脱敏）
@@ -70,7 +68,7 @@ function applyStatus(st: string, next?: string, loginError?: string, loginErrorC
     return
   }
   const n = next ?? ''
-  if (MFA_NEXT.has(n)) {
+  if (st === 'PENDING_MFA') {
     if (!mfaActive.value) {
       mfaActive.value = true
       message.value = n === 'mfa_sms_available' ? 'auth.mfaSmsAvailable' : 'auth.mfaPushed'
@@ -78,11 +76,16 @@ function applyStatus(st: string, next?: string, loginError?: string, loginErrorC
       loginPending.value = false // 等用户输入验证码，无需短轮询
     }
     loadPhones(n)
-  } else if (st === 'AUTHENTICATED' || n === 'authenticated') {
-    message.value = 'auth.success'
+  } else if (st === 'AUTHENTICATED') {
+    message.value = ''
+    error.value = ''
     password.value = ''
     mfaActive.value = false // 登录成功：收回 2FA 输入区
     loginPending.value = false // 终态：撤短轮询
+  } else {
+    mfaActive.value = false
+    loginPending.value = st === 'CONNECTING'
+    message.value = ''
   }
 }
 
@@ -146,23 +149,26 @@ function onPaste(e: ClipboardEvent) {
   codeInputs.value[Math.min(text.length, 5)]?.focus()
 }
 
-// fresh=false：挂载/轮询刷新走共享 store 的短复用窗口（与 App 挂载、SSE snapshot 的拉取合并）；
-// fresh=true：登录刚新增/更新了账号，必须立刻读到最新清单
-async function refresh(fresh = false) {
+// 徽标、提示和验证码输入区共用逐账号快照，忽略提交之前发出的旧轮询。
+async function refresh() {
+  const request = ++revision
   try {
-    const s = await api.get<{
-      state: string
-      next?: string
-      login_error?: string
-      login_error_code?: string
-    }>('/api/v1/auth/status')
-    state.value = s.state
-    applyStatus(s.state, s.next, s.login_error, s.login_error_code)
+    const s = await api.get<{ accounts: AuthAccount[]; login_error?: string }>('/api/v1/auth/status')
+    if (request !== revision) return
+    accounts.value = s.accounts
+    storeAccounts.value = s.accounts
+    const account = loginAccount(s.accounts, activeAccountId.value)
+    if (!account) {
+      mfaActive.value = false
+      loginPending.value = false
+      return
+    }
+    activeAccountId.value = account.account_id
+    const detail = account === s.accounts[0] && account.auth_state === 'ERROR' ? s.login_error : undefined
+    applyStatus(account.auth_state, account.next, detail, account.login_error_code)
   } catch {
     /* 轮询错误忽略 */
   }
-  // 账号清单走共享 store（失败静默）
-  void refreshAccounts({ maxAgeMs: fresh ? 0 : 2000 })
 }
 
 async function startLogin() {
@@ -187,6 +193,9 @@ async function startLogin() {
         domain,
       },
     )
+    mfaActive.value = false
+    digits.value = Array(6).fill('')
+    code.value = ''
     activeAccountId.value = r.account_id
     smsSent.value = false
     selectedPhoneId.value = null
@@ -195,7 +204,7 @@ async function startLogin() {
     // connecting = 异步登录进行中 → 保持 3s 短轮询；applyStatus 命中终态时撤除
     loginPending.value = r.next === 'connecting'
     applyStatus(r.status, r.next)
-    await refresh(true)
+    await refresh()
   } catch (e: any) {
     error.value = e.code === 'PASSWORD_REQUIRED' ? t('auth.passwordRequired') : e.message
   }
@@ -210,11 +219,16 @@ async function submitMfa() {
       // SMS 通道：携带所选号码 device_id（后端走 validate_2fa_code_sms）
       device_id: smsSent.value ? selectedPhoneId.value : null,
     })
-    state.value = s.status
-    message.value = s.status === 'AUTHENTICATED' ? 'auth.success' : 'auth.mfaFailed'
-    if (s.status === 'AUTHENTICATED') mfaActive.value = false // 登录成功：隐藏验证码输入框
+    if (s.status === 'AUTHENTICATED') {
+      const account = loginAccount(accounts.value, activeAccountId.value)
+      if (account) account.auth_state = s.status
+      applyStatus(s.status)
+    } else {
+      message.value = 'auth.mfaFailed'
+    }
     digits.value = Array(6).fill('')
     code.value = ''
+    await refresh()
   } catch (e: any) {
     error.value = e.message
   }
@@ -248,8 +262,18 @@ const photoSizeEd = ref<InstanceType<typeof PhotoSizeEditor> | null>(null)
 function isDirty(): boolean {
   return !!(scopeEd.value?.changed() || layoutEd.value?.changed() || photoSizeEd.value?.changed())
 }
-function confirmDiscard(): boolean {
-  return !isDirty() || window.confirm(t('scope.unsavedConfirm'))
+const discardDialog = ref<HTMLDialogElement | null>(null)
+let saving: Promise<void> | null = null
+async function confirmDiscard(): Promise<boolean> {
+  if (saving) await saving
+  if (!isDirty()) return true
+  const dialog = discardDialog.value
+  if (!dialog || dialog.open) return false
+  dialog.returnValue = ''
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'discard'), { once: true })
+    dialog.showModal()
+  })
 }
 function onBeforeUnload(e: BeforeUnloadEvent): void {
   if (!isDirty()) return
@@ -257,9 +281,9 @@ function onBeforeUnload(e: BeforeUnloadEvent): void {
   e.returnValue = ''
 }
 
-function toggleScopeEditor(accountId: number) {
+async function toggleScopeEditor(accountId: number) {
+  if (scopeFor.value !== null && !(await confirmDiscard())) return
   if (scopeFor.value === accountId) {
-    if (!confirmDiscard()) return
     scopeFor.value = null
     return
   }
@@ -274,7 +298,19 @@ function toggleScopeEditor(accountId: number) {
 const saveAllBusy = ref(false)
 const allSaved = ref(false)
 const syncAutoPaused = ref(false)
-async function saveAll(accountId: number) {
+const savedNeedsRescan = ref(false)
+watch(isDirty, dirty => {
+  if (dirty) allSaved.value = false
+})
+function saveAll() {
+  if (saving) return
+  saving = persistSettings().finally(() => {
+    saveAllBusy.value = false
+    saving = null
+  })
+}
+async function persistSettings() {
+  savedNeedsRescan.value = !!(scopeEd.value?.changed() || photoSizeEd.value?.changed())
   saveAllBusy.value = true
   allSaved.value = false
   syncAutoPaused.value = false
@@ -283,8 +319,7 @@ async function saveAll(accountId: number) {
   if (!scopeEd.value?.error) r2 = await layoutEd.value?.save()
   // 照片版本保存独立于范围/目录校验结果（互不依赖），失败由组件内错误框展示
   await photoSizeEd.value?.save()
-  saveAllBusy.value = false
-  if (!scopeEd.value?.error && !layoutEd.value?.error && !photoSizeEd.value?.error) {
+  if (!isDirty() && !scopeEd.value?.error && !layoutEd.value?.error && !photoSizeEd.value?.error) {
     allSaved.value = true
     syncAutoPaused.value = !!(r1?.sync_paused || r2?.sync_paused)
   }
@@ -385,9 +420,9 @@ async function saveAll(accountId: number) {
           {{ t(`auth.state.${acc.auth_state}`) }}
         </span>
         <span
-          v-if="activeAccountId === acc.account_id && message"
+          v-if="activeAccountId === acc.account_id && loginMessage(acc.auth_state, message)"
           style="font-size: 0.78rem; color: var(--text-dim)"
-        >{{ t(message) }}</span>
+        >{{ t(loginMessage(acc.auth_state, message)) }}</span>
         <button
           class="btn"
           style="margin-left: auto; white-space: nowrap"
@@ -400,7 +435,7 @@ async function saveAll(accountId: number) {
       </div>
 
     <!-- 编辑器独立成块：范围/布局细节在子组件内，父级只负责开关 + 合并保存 -->
-    <div v-if="scopeFor === acc.account_id" class="scope-editor">
+    <div v-if="scopeFor === acc.account_id" class="scope-editor" :inert="saveAllBusy">
       <ScopeEditor
         :ref="(el) => (scopeEd = el as any)"
         :account-id="acc.account_id"
@@ -416,7 +451,7 @@ async function saveAll(accountId: number) {
         />
 
         <div class="scope-actions">
-          <span v-if="allSaved" class="saved-tip">{{ (scopeEd?.changed() || photoSizeEd?.changed()) ? t('scope.savedAllRescan') : t('scope.savedAllLayoutOnly') }}</span>
+          <span v-if="allSaved" class="saved-tip">{{ savedNeedsRescan ? t('scope.savedAllRescan') : t('scope.savedAllLayoutOnly') }}</span>
           <span v-else class="hint">{{ (scopeEd?.changed() || photoSizeEd?.changed()) ? t('scope.saveAllHintRescan') : t('scope.saveAllHintLayoutOnly') }}</span>
           <span v-if="allSaved && syncAutoPaused" class="paused-tip">{{ t('scope.savedPaused') }}</span>
           <button
@@ -424,7 +459,7 @@ async function saveAll(accountId: number) {
             type="button"
             :disabled="saveAllBusy || layoutEd?.invalid"
             :title="layoutEd?.invalid ? t('layout.saveBlocked') : undefined"
-            @click="saveAll(acc.account_id)"
+            @click="saveAll()"
           >
             {{ t('scope.save') }}
           </button>
@@ -434,9 +469,27 @@ async function saveAll(accountId: number) {
     </div>
   </div>
   </div>
+  <dialog ref="discardDialog" class="discard-dialog" aria-labelledby="discard-title" aria-describedby="discard-detail">
+    <h3 id="discard-title">{{ t('scope.title') }}</h3>
+    <p id="discard-detail">{{ t('scope.unsavedConfirm') }}</p>
+    <form method="dialog">
+      <button class="btn" value="stay" autofocus>{{ t('scope.keepEditing') }}</button>
+      <button class="btn primary" value="discard">{{ t('scope.discard') }}</button>
+    </form>
+  </dialog>
 </template>
 
 <style scoped>
+.discard-dialog {
+  margin: auto; width: min(92vw, 26rem); padding: 1.4rem;
+  border: 1px solid var(--glass-border); border-radius: 1.25rem;
+  color: var(--text); background: #fafafd; box-shadow: 0 18px 50px #0004;
+}
+:global([data-theme='dark'] .discard-dialog) { background: #191c30; }
+.discard-dialog::backdrop { background: #080b1c88; backdrop-filter: blur(4px); }
+.discard-dialog h3 { margin: 0; font-size: 1rem; }
+.discard-dialog p { margin: .7rem 0 1.3rem; font-size: .9rem; line-height: 1.6; }
+.discard-dialog form { display: flex; justify-content: flex-end; gap: .6rem; }
 .account-block { padding: 0.45rem 0; }
 .account-row {
   display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;

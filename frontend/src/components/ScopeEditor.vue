@@ -31,7 +31,7 @@ const loading = ref(false)
 const error = ref('')
 // 快照打开时的范围：保存后对比判断「范围是否变化」——
 // 目录改动对新下载立即生效，只有范围变化才需要重新扫描
-const snapshot = ref('')
+const snapshot = ref(JSON.stringify(config.value))
 
 const changed = () => JSON.stringify(config.value) !== snapshot.value
 
@@ -94,10 +94,13 @@ async function save() {
   }
   error.value = ''
   try {
-    return await api.put<{ sync_paused?: boolean }>(`/api/v1/scope`, {
+    const submitted = { ...config.value }
+    const result = await api.put<{ sync_paused?: boolean }>(`/api/v1/scope`, {
       account_id: props.accountId,
-      ...config.value,
+      ...submitted,
     })
+    snapshot.value = JSON.stringify(submitted)
+    return result
   } catch (e: any) {
     error.value = e.message
   }

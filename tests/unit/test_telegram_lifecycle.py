@@ -990,7 +990,7 @@ def test_scrub_receipt_and_completion_share_run_and_ignore_replay(tmp_path, monk
         assert "scheduled" in receipt and "完成" not in receipt
         duplicate = channel.handle_command("/scrub", "42")
         assert "running" in duplicate
-        active = container.trigger_scrub()
+        active = container.trigger_scrub_background()
         assert active["status"] == "running"
         run_id = active["run_id"]
         assert f"#{run_id}" in receipt and f"#{run_id}" in duplicate
@@ -1003,10 +1003,8 @@ def test_scrub_receipt_and_completion_share_run_and_ignore_replay(tmp_path, monk
     assert len(transport.sent) == 1
     assert f"#{run_id} SUCCEEDED" in transport.sent[0][1]
     assert wait_until(lambda: not container.scrub_status()["running"])
-    scheduled = container.trigger_scrub()
     status = container.scrub_status()
     assert status["manual"]["run_id"] == run_id
-    assert status["scheduled"]["run_id"] == scheduled["run_id"] != run_id
 
 
 @pytest.mark.parametrize("source", ["store", "env"])

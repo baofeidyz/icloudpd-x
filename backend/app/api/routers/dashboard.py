@@ -32,7 +32,7 @@ def _available_space(session, runtimes):
     return None
 
 
-def activity(session, container, scheduler):
+def activity(session, container):
     scopes = [
         (aid, target.external_library_id)
         for aid in container.account_order
@@ -113,7 +113,6 @@ def activity(session, container, scheduler):
             "connected": auth.count("AUTHENTICATED"),
             "needs_login": any(state in ("EXPIRED", "PENDING_MFA") for state in auth),
             "accounts": len(runtimes),
-            "schedule": scheduler.dashboard_schedule() if scheduler else None,
         },
     }
 

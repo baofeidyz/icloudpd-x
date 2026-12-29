@@ -30,7 +30,6 @@ export interface Activity {
   needs_login?: boolean
   connected: number
   accounts: number
-  schedule?: { scan?: string; verify?: string }
 }
 
 export interface DashboardData {

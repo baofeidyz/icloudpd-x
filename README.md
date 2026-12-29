@@ -26,7 +26,7 @@ trustworthy scans, resumable tasks, honest verification.
 - **Back up your important data yourself.** Photos and videos are irreplaceable: disk failure, filesystem corruption, software defects, or misoperation can all destroy data on the backup target. Always keep **multiple independent copies** of your important data (e.g. cloud originals plus another physical medium, beyond this service). **Never treat any single copy as your only backup.**
 - **Do not expose the service port directly to the public internet.** The WebUI is not hardened for public-internet exposure (plaintext HTTP, no network-layer protection). Direct exposure risks scanning, intrusion, and data leakage. For remote access use the **built-in Tailscale** (recommended, zero public exposure) or a **reverse proxy with HTTPS**.
 - This project is provided **"AS IS", without warranty of any kind** (express or implied, including merchantability and fitness for a particular purpose). By using it you understand and agree that **the authors and contributors are not liable for any data loss, damage, or consequential loss**.
-- Enable periodic scrub and Telegram completion notifications to catch backup anomalies early; run a full verification before replacing or migrating disks.
+- Run manual checks and enable Telegram completion notifications to catch backup anomalies early; run a full verification before replacing or migrating disks.
 
 ## Screenshots
 
@@ -45,7 +45,7 @@ trustworthy scans, resumable tasks, honest verification.
 - Full cloud scan with a persistent, immutable inventory (offset pagination + cloud count cross-check)
 - Cloud-vs-local diff by asset identity and version (never trusts database state; verifies the disk)
 - Independent download tasks: lease claiming, exponential backoff retries, 429 rate-limit pause, container-restart recovery
-- Four-level verification model (UNVERIFIED → TRANSFER_VERIFIED: the bytes equal what was downloaded and hashed) + periodic scrub
+- Four-level verification model (UNVERIFIED → TRANSFER_VERIFIED: the bytes equal what was downloaded and hashed) + manual scrub
 - WebUI shows real progress and **conditional** backup verdicts (never an unconditional "everything is forever complete")
 - Read-only migration from existing icloudpd directories (dry-run first; never moves or deletes)
 - Telegram Bot remote control (full whitelisted command set + client menu button) with WebUI-based setup and automatic chat_id discovery; status/event pushes share the same event source as the WebUI SSE
@@ -183,7 +183,7 @@ re-login). Each account gets:
   verdict is the honest AND across accounts (never the best case)
 
 2FA supports both push codes and **SMS codes** (pick a trusted device when push fails);
-daily scans and confirmation scans are scheduled per account.
+confirmation scans are scheduled per account.
 
 ## Shutdown and recovery
 

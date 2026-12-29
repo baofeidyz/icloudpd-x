@@ -20,7 +20,7 @@ const sizes = ref<Record<string, boolean>>({
 const busy = ref(false)
 const error = ref('')
 // 最近一次从后端加载/保存成功的集合，用于 changed() 判断是否有未保存修改
-const loadedKeys = ref<Set<string>>(new Set())
+const loadedKeys = ref(new Set(Object.keys(sizes.value).filter(k => sizes.value[k])))
 
 const KEYS = ['original', 'adjusted', 'alternative', 'medium', 'thumb', 'live_photo'] as const
 

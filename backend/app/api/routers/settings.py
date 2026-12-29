@@ -26,9 +26,7 @@ def register(app, ctx: ApiContext):
 
     _SETTINGS_WHITELIST = {
         "download_workers": (1, 3),
-        "daily_scan_enabled": None,
         "confirmation_scan_interval_minutes": (1, 1440),
-        "scrub_interval_days": (1, 365),
         "min_verify_level": None,
         "ui_language": None,  # WebUI 语种：Telegram 命令菜单说明跟随（值域单独校验）
     }
@@ -49,6 +47,8 @@ def register(app, ctx: ApiContext):
             # value 落库为 JSON 编码；返回给前端前解析回真实类型（数字/布尔）
             parsed: dict = {}
             for r in rows:
+                if r.key in {"daily_scan_enabled", "scrub_interval_days"}:
+                    continue
                 try:
                     parsed[r.key] = json.loads(r.value)
                 except (TypeError, ValueError):
@@ -91,8 +91,7 @@ def register(app, ctx: ApiContext):
                 telegram_control.refresh_commands()
             except Exception:  # noqa: BLE001 —— 设置已落库，菜单刷新失败不回滚响应
                 logger.exception("refreshing telegram command menu after language change failed")
-        # 调度设置即时生效：重排 daily-scan / scrub 任务、更新确认扫描延迟
-        if scheduler is not None:
+        if scheduler is not None and "confirmation_scan_interval_minutes" in body:
             try:
                 scheduler.apply_settings()
             except Exception:  # noqa: BLE001 —— 设置已落库，生效失败不回滚响应
