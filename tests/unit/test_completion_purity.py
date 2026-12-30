@@ -118,7 +118,7 @@ def test_service_package_domains_and_facade():
     for method in (
         "bootstrap_accounts", "add_account", "resolve_download_target",
         "start_scan", "start_sync", "start_workers", "recover",
-        "trigger_scrub", "download_pacing", "get_scope_config", "set_layout_config",
+        "trigger_scrub_background", "download_pacing", "get_scope_config", "set_layout_config",
         "scan_logs", "adapter_ready",
     ):
         assert callable(getattr(svc.ServiceContainer, method)), method
