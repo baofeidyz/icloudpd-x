@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import LoadingRows from '../components/LoadingRows.vue'
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import {
   webhookApi,
@@ -325,7 +326,7 @@ onUnmounted(() => {
   <div v-if="error" class="error-box" style="margin-bottom: 1rem" role="alert">{{ error }}</div>
   <div v-if="info" class="notice" style="margin-bottom: 1rem" role="status">{{ info }}</div>
 
-  <div v-if="loading" class="glass panel">{{ t('v.wh.loading') }}</div>
+  <LoadingRows v-if="loading" />
   <div v-else-if="loadError" class="glass panel">
     <div class="error-box">{{ loadError }}</div>
     <button class="btn" @click="load">{{ t('v.wh.retry') }}</button>
@@ -776,18 +777,18 @@ onUnmounted(() => {
 .wh-list { list-style: none; margin: 0.8rem 0 0; padding: 0; display: flex; flex-direction: column; gap: 0.7rem; }
 .wh-item {
   display: flex; justify-content: space-between; gap: 1rem; flex-wrap: wrap;
-  padding: 0.8rem 1rem; border-radius: 16px;
+  min-height: var(--row-height); padding: 4px var(--row-inset); border-radius: 16px; align-items: center; row-gap: .35rem;
   background: var(--input-bg); border: 1px solid var(--glass-border);
 }
-.wh-item-main { min-width: 0; flex: 1 1 16rem; }
+.wh-item-main { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .8rem; min-width: 0; flex: 1 1 16rem; }
 .wh-item-title { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; font-size: 0.9rem; }
 .wh-kind {
   font-size: 0.7rem; padding: 0.1rem 0.5rem; border-radius: 999px;
   border: 1px solid var(--glass-border); color: var(--text-dim);
 }
 .wh-name { font-weight: 600; }
-.wh-item-meta { display: flex; gap: 0.7rem; flex-wrap: wrap; margin-top: 0.25rem; font-size: 0.78rem; }
-.wh-item-meta .mono { overflow-wrap: anywhere; }
+.wh-item-meta { display: flex; gap: 0.7rem; flex-wrap: wrap; font-size: 0.78rem; }
+.wh-item-meta.mono, .wh-name { overflow-wrap: anywhere; }
 .wh-item-actions { display: flex; gap: 0.45rem; flex-wrap: wrap; align-items: center; }
 .wh-item-actions .btn { padding: 0.35rem 0.75rem; font-size: 0.76rem; }
 .wh-add { display: flex; gap: 0.6rem; flex-wrap: wrap; margin-top: 1rem; }

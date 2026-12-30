@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref, watch } from 'vue'
+import LoadingRows from './LoadingRows.vue'
 import { api } from '../api'
 import { d, outcome } from '../dashboardText'
 import { formatLocalTime } from '../format'
@@ -51,25 +52,27 @@ watch(
 
 <template>
   <section
-    class="glass panel activity-history"
+    class="activity-history"
     ref="panel"
     :aria-label="t(kind === 'scan' ? 'nav.scans' : 'nav.backups')"
   >
-    <p v-if="loading" role="status">{{ d('loading') }}</p>
+    <LoadingRows v-if="loading && !records.length" />
     <p v-if="failure" role="alert">{{ failure }}</p>
     <p v-if="!loading && !failure && !records.length">{{ d('none') }}</p>
-    <ul v-if="records.length">
-      <li v-for="row in records.slice(0, 20)" :key="row.id">
-        <div>
+    <div v-if="records.length" class="glass list-wrap">
+      <details v-for="row in records.slice(0, 20)" :key="row.id" class="record">
+        <summary>
           <b>{{ row.name || (row.mode ? t('v.check.' + row.mode) : '—') }}</b>
-          <template v-if="row.count != null">
-            · {{ d('observed') }} {{ row.count.toLocaleString(locale) }}</template
-          >
-          <div class="stamp">{{ formatLocalTime(row.at) }} · #{{ row.id }}</div>
+          <time :datetime="row.at">{{ formatLocalTime(row.at) }}</time>
+          <span :class="{ problem: row.error }">{{ outcome(row.state) }}</span>
+        </summary>
+        <div class="record-body">
+          <span>#{{ row.id }}</span>
+          <span v-if="row.count != null">{{ d('observed') }} {{ row.count.toLocaleString(locale) }}</span>
+          <span v-if="row.error" class="problem">{{ row.error }}</span>
         </div>
-        <span :class="{ problem: row.error }">{{ outcome(row.state) }} {{ row.error }}</span>
-      </li>
-    </ul>
+      </details>
+    </div>
     <div class="actions" v-if="cursors.length || records.length > 20">
       <button class="btn" :disabled="loading || !cursors.length" @click="load(cursors.slice(0, -1), true)">
         {{ t('v.cleanup.prev') }}
@@ -90,26 +93,6 @@ watch(
   margin-top: 1rem;
   scroll-margin-top: 100px;
   font-size: 0.88rem;
-}
-ul {
-  padding: 0;
-}
-li {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 12px 0;
-  flex-wrap: wrap;
-  overflow-wrap: anywhere;
-}
-li + li {
-  border-top: 1px solid var(--track);
-}
-.stamp {
-  color: var(--text-dim);
-  font-size: 0.8rem;
-  font-variant-numeric: tabular-nums;
 }
 .problem {
   color: var(--bad);

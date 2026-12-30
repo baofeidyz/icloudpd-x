@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import LoadingRows from '../components/LoadingRows.vue'
 import { computed, ref, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api'
@@ -204,7 +205,7 @@ onUnmounted(() => {
   </div>
 
   <!-- 加载中 -->
-  <div v-else-if="view === 'loading'" class="glass panel">{{ t('v.ts.loading') }}</div>
+  <LoadingRows v-else-if="view === 'loading'" />
 
   <!-- 不可用：模式化修复指引 -->
   <div v-else-if="view === 'unavailable'" class="glass panel">
@@ -259,7 +260,7 @@ onUnmounted(() => {
   <div v-else-if="view === 'running' && status" class="row2">
     <div class="glass panel">
       <h3>{{ t('v.ts.title') }}</h3>
-      <table style="width: 100%; font-size: 0.82rem">
+      <table class="status-table">
         <tbody>
           <tr>
             <td style="color: var(--text-dim)">{{ t('v.ts.mode') }}</td>

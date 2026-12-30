@@ -207,29 +207,22 @@ onUnmounted(() => {
 
     <h2 class="section">{{ t('v.scans.recent') }}</h2>
     <div v-if="scans.length" class="glass list-wrap">
-      <table class="table">
-        <thead><tr>
-          <th>{{ t('v.th.id') }}</th><th>{{ t('v.th.state') }}</th><th>{{ t('v.scans.th.coverage') }}</th><th>{{ t('v.scans.th.pages') }}</th><th>{{ t('v.scans.th.uniqueAssets') }}</th>
-          <th>{{ t('v.scans.th.duplicates') }}</th><th>{{ t('v.scans.th.terminal') }}</th><th>{{ t('v.scans.th.cloudCount') }}</th><th>{{ t('v.scans.th.manifest') }}</th><th>{{ t('v.scans.th.startedAt') }}</th>
-        </tr></thead>
-        <tbody>
-        <tr v-for="s in scans" :key="s.id">
-          <td>{{ s.id }}</td>
-          <td>
-            <span class="state-badge" :class="stateClass(s.state)">{{ outcome(s.state) }}</span>
-            <div v-if="s.error_code" style="color: var(--bad); font-size: 11px; margin-top: 2px">{{ s.error_code }}</div>
-          </td>
-          <td>{{ coverageLabel(s.coverage_state) }}</td>
-          <td>{{ s.page_count ?? '—' }}</td>
-          <td>{{ s.observed_unique_count ?? '—' }}</td>
-          <td>{{ s.duplicate_count ?? '—' }}</td>
-          <td>{{ s.terminal_observed ? '✓' : '✗' }}</td>
-          <td>{{ s.expected_asset_count ?? t('v.scans.unknown') }}</td>
-          <td class="mono">{{ s.manifest_digest?.slice(0, 12) ?? '—' }}</td>
-          <td>{{ formatLocalTime(s.started_at) }}</td>
-        </tr>
-        </tbody>
-      </table>
+      <details v-for="s in scans" :key="s.id" class="record">
+        <summary>
+          <b>#{{ s.id }} · {{ coverageLabel(s.coverage_state) }}</b>
+          <time>{{ formatLocalTime(s.started_at) }}</time>
+          <span class="state-badge" :class="stateClass(s.state)">{{ outcome(s.state) }}</span>
+        </summary>
+        <div class="record-body">
+          <span v-if="s.error_code" class="ops-bad">{{ s.error_code }}</span>
+          <span>{{ t('v.scans.th.pages') }} {{ s.page_count ?? '—' }}</span>
+          <span>{{ t('v.scans.th.uniqueAssets') }} {{ s.observed_unique_count ?? '—' }}</span>
+          <span>{{ t('v.scans.th.duplicates') }} {{ s.duplicate_count ?? '—' }}</span>
+          <span>{{ t('v.scans.th.terminal') }} {{ s.terminal_observed ? '✓' : '✗' }}</span>
+          <span>{{ t('v.scans.th.cloudCount') }} {{ s.expected_asset_count ?? t('v.scans.unknown') }}</span>
+          <span class="mono">{{ t('v.scans.th.manifest') }} {{ s.manifest_digest?.slice(0, 12) ?? '—' }}</span>
+        </div>
+      </details>
     </div>
     <!-- 扫描进行中：当前扫描尚未入账（last_scan_run_id 仍为空），不能提示「尚无扫描记录」 -->
     <p v-else class="notice" style="margin-top: 0.6rem">

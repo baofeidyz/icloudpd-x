@@ -266,6 +266,27 @@ describe('cleanup selection', () => {
     await mount()
   })
 
+  it('previews a locked row and keeps selection, details and deletion independent', async () => {
+    el.querySelectorAll<HTMLButtonElement>('.layouts button')[1].click()
+    await nextTick()
+    const rows = el.querySelectorAll<HTMLElement>('.files li')
+    const viewer = el.querySelector<HTMLDialogElement>('.viewer')!
+    rows[1].querySelector<HTMLElement>('.size')!.click()
+    await flush()
+    expect(viewer.open).toBe(true)
+    viewer.querySelector('button')!.click()
+    await choose(0)
+    rows[2].dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true }))
+    await nextTick()
+    expect(checked()).toEqual([true, false, true, true, false, false])
+    rows[0].querySelector('summary')!.click()
+    row().click()
+    await flush()
+    expect(viewer.open).toBe(false)
+    expect(dialog().open).toBe(true)
+    expect(api.postOnce).not.toHaveBeenCalled()
+  })
+
   it('selects the reverse Shift range, skips read-only rows and groups Live Photo parts across layouts', async () => {
     expect(bulk().disabled).toBe(true)
     expect(boxes().map(r => r.disabled)).toEqual([false, true, false, false, true, false])

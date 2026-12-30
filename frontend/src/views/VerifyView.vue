@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import LoadingRows from '../components/LoadingRows.vue'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { selectedAccountId } from '../accountStore'
 import { api } from '../api'
@@ -43,6 +44,7 @@ const active = ref<Report | null>(null)
 const selected = ref<Report | null>(null)
 // Only levels that exist today are shown; a report saved by an older version may name another.
 const LEVELS = ['UNVERIFIED', 'SIZE_MATCH', 'TRANSFER_VERIFIED', 'CORRUPT']
+const initializing = ref(true)
 const history = ref<Report[]>([])
 const findings = ref<Finding[]>([])
 const error = ref('')
@@ -107,6 +109,8 @@ async function refresh(initial = false) {
   } catch (e: any) {
     error.value = e.message
     if (!disposed) timer = window.setTimeout(() => refresh(true), 5000)
+  } finally {
+    initializing.value = false
   }
 }
 async function start() {
@@ -146,7 +150,7 @@ onUnmounted(() => { disposed = true; window.clearTimeout(timer) })
     #{{ active.run_id }} · {{ scope(active) }} · {{ t('v.check.' + active.mode) }} · {{ active.checked }} / {{ active.total }} · {{ fmtBytes(active.hashed_bytes) }} · {{ seconds(active) }} s
     <progress :value="active.checked" :max="active.total || 1" />
   </section>
-  <div v-if="!selected && !active" class="empty-state">{{ t('v.verify.neverRunTitle') }}</div>
+  <div v-if="!initializing && !error && !selected && !active" class="empty-state">{{ t('v.verify.neverRunTitle') }}</div>
   <template v-if="selected">
     <h2 class="section">#{{ selected.run_id }} · {{ t('v.check.' + selected.state) }} · {{ t('v.check.' + selected.mode) }}</h2>
     <div class="glass panel">
@@ -186,14 +190,15 @@ onUnmounted(() => { disposed = true; window.clearTimeout(timer) })
     </template>
   </template>
   <h2 id="history" ref="historyHeading" class="section" style="scroll-margin-top:100px">{{ t('v.check.history') }}</h2>
-  <p v-if="!history.length && !historyOffset && !error">{{ d('none') }}</p>
-  <div v-if="history.length || historyOffset" class="glass panel">
+  <LoadingRows v-if="initializing" />
+  <p v-else-if="!history.length && !historyOffset && !error">{{ d('none') }}</p>
+  <div v-if="history.length || historyOffset" class="glass list-wrap">
     <button v-for="r in history" :key="r.run_id" class="row" :class="{chosen: r.run_id === selected?.run_id}" :disabled="r.state === 'RUNNING'" @click="choose(r)">
       <span>#{{ r.run_id }} · {{ scope(r) }} · {{ formatLocalTime(r.started_at) }}</span>
       <span>{{ t('v.check.' + r.source) }} · {{ t('v.check.' + r.state) }} · {{ seconds(r) }} s</span>
       <span :class="{problem:r.issues}">{{ t('v.check.issues') }} {{ r.issues }}</span>
     </button>
-    <div class="actions controls">
+    <div v-if="historyOffset || history.length >= 20" class="actions controls" style="padding-inline: var(--row-inset)">
       <button class="btn" :disabled="!historyOffset" @click="historyOffset -= 20; loadHistory()">{{ t('v.cleanup.prev') }}</button>
       <button class="btn" :disabled="history.length < 20" @click="historyOffset += 20; loadHistory()">{{ t('v.cleanup.next') }}</button>
     </div>
@@ -209,11 +214,11 @@ strong { font-size:1.08rem; margin-top:.3rem; font-variant-numeric:tabular-nums 
 small,.stamp { color:var(--text-dim); font-size:.82rem }
 .levels { display:flex; gap:.6rem 1rem; flex-wrap:wrap; font-size:.8rem; padding:1rem 0; border-top:1px solid var(--track) }
 .problem { color:var(--bad) }
-.row { width:100%; display:flex; gap:1rem; justify-content:space-between; align-items:center; text-align:left; padding:.85rem 1rem; font:inherit; font-size:.83rem; color:inherit; border:0; border-bottom:1px solid var(--track); background:none; border-radius:14px; overflow-wrap:anywhere }
+.row { width:100%; display:flex; gap:1rem; justify-content:space-between; align-items:center; text-align:left; min-height:var(--row-height); padding:3px var(--row-inset); font:inherit; font-size:.83rem; color:inherit; border:0; border-bottom:1px solid var(--track); background:none; border-radius:14px; overflow-wrap:anywhere }
 /* History entries are pills, not a divided list: no rule between them, room around each. */
 button.row { cursor:pointer; border-bottom:0 }
-button.row + button.row { margin-top:.55rem }
+button.row + button.row { border-top:1px solid var(--track) }
 button.row:disabled { cursor:default }
 button.row:hover:not(:disabled),.chosen { background:var(--run-bg); color:var(--accent) }
-@media (max-width:600px) { .metrics { grid-template-columns:1fr 1fr } .row { flex-direction:column; align-items:start; gap:.3rem } }
+@media (max-width:600px) { .metrics { grid-template-columns:1fr 1fr } .row { flex-wrap:wrap; gap:2px .5rem; justify-content:start; font-size:.76rem } button.row span:first-child { flex-basis:100% } }
 </style>

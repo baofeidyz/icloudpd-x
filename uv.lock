@@ -585,7 +585,7 @@ wheels = [
 
 [[package]]
 name = "icloud-backup"
-version = "0.0.8b1"
+version = "0.0.8b2"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },

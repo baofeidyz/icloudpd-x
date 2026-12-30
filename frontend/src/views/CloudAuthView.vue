@@ -490,8 +490,10 @@ async function persistSettings() {
 .discard-dialog h3 { margin: 0; font-size: 1rem; }
 .discard-dialog p { margin: .7rem 0 1.3rem; font-size: .9rem; line-height: 1.6; }
 .discard-dialog form { display: flex; justify-content: flex-end; gap: .6rem; }
-.account-block { padding: 0.45rem 0; }
+.account-block + .account-block { border-top: 1px solid var(--track); }
+.account-row .btn { padding-block: .35rem; }
 .account-row {
+  min-height: var(--row-height); padding: 3px 0; overflow-wrap: anywhere;
   display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;
 }
 .scope-editor {

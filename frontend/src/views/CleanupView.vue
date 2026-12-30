@@ -4,6 +4,7 @@ import { accountLabel, accounts, selectedAccountId } from '../accountStore'
 import { api, ApiError } from '../api'
 import { formatLocalTime } from '../format'
 import { fmtBytes } from '../bytes'
+import LoadingRows from '../components/LoadingRows.vue'
 import Icon from '../components/Icon.vue'
 import { useI18n } from '../i18n'
 
@@ -144,6 +145,13 @@ function drainCameraQueue() {
   }
 }
 
+function clickFile(event: MouseEvent, item: Item, index: number) {
+  if (layout.value !== 'list' || !(event.target instanceof Element)) return
+  if (event.target.closest('button, input, details')) return
+  if (event.shiftKey) toggle(index, true)
+  else showPreview(item)
+}
+
 function showPreview(item: Item) {
   if (!accountId.value) return
   variants.value = item.local_preview ? ['local', 'rendition', 'original'] : ['rendition', 'original']
@@ -271,11 +279,21 @@ function dismiss() {
 </script>
 
 <template>
-  <h1>{{ t('nav.cleanup') }}</h1>
-  <p class="page-sub">{{ t('v.cleanup.intro') }}</p>
+  <div class="cleanup-heading">
+    <h1>{{ t('nav.cleanup') }}</h1>
+    <div v-if="account" class="layouts">
+      <button v-for="mode in layouts" :key="mode" :aria-pressed="layout === mode" @click="layout = mode">
+        <Icon :name="mode" :size="16" />{{ t('v.cleanup.' + mode) }}
+      </button>
+    </div>
+  </div>
   <p v-if="!account" class="notice">{{ t('v.cleanup.select') }}</p>
   <template v-else>
-    <p class="notice safety"><Icon name="verify" />{{ t('v.cleanup.guard') }}</p>
+    <details class="safety">
+      <summary>{{ t('v.cleanup.rule') }}</summary>
+      <p>{{ t('v.cleanup.intro') }}</p>
+      <p>{{ t('v.cleanup.guard') }}</p>
+    </details>
     <div class="actions filters">
       <input v-model="query" class="input" type="search" maxlength="128"
         :aria-label="t('v.cleanup.query')" :placeholder="t('v.cleanup.query')" />
@@ -291,14 +309,9 @@ function dismiss() {
       <button class="btn" :disabled="loading" @click="load(page)">
         <Icon name="scan" :size="15" />{{ t('v.cleanup.refresh') }}
       </button>
-      <div class="layouts">
-        <button v-for="mode in layouts" :key="mode" :aria-pressed="layout === mode" @click="layout = mode">
-          <Icon :name="mode" :size="16" />{{ t('v.cleanup.' + mode) }}
-        </button>
-      </div>
     </div>
     <p v-if="success" role="status" class="notice success">{{ success }} · {{ t('v.cleanup.done') }}</p>
-    <p v-if="loading" class="notice" role="status">{{ t('v.wh.loading') }}</p>
+    <LoadingRows v-if="loading" :grid="layout === 'grid'" />
     <p v-else-if="failed" role="alert" class="notice ops-bad">{{ t('v.cleanup.failed') }}</p>
     <template v-else-if="inventory">
       <p v-if="!inventory.total" class="notice">{{ t('v.cleanup.empty') }}</p>
@@ -321,7 +334,7 @@ function dismiss() {
           </button>
         </div>
         <ul class="files" :class="layout === 'grid' ? 'tiles' : 'glass list-wrap'">
-          <li :class="{ glass: layout === 'grid', chosen: eligible(item) && selected.has(assetKey(item)) }"
+          <li @click="clickFile($event, item, index)" :class="{ glass: layout === 'grid', chosen: eligible(item) && selected.has(assetKey(item)) }"
             v-for="(item, index) in inventory.items" :key="[item.scan_id, item.asset_id, item.resource_id].join('-')">
             <input type="checkbox" class="pick" :disabled="!eligible(item) || submitting"
               :aria-label="item.filename" :checked="eligible(item) && selected.has(assetKey(item))"
@@ -340,12 +353,12 @@ function dismiss() {
               <button class="preview-link" @click="$event.shiftKey ? toggle(index, true) : showPreview(item)">
                 <bdi>{{ item.filename }}</bdi>
               </button>
-              <div class="meta">
-                {{ item.scope === 'shared_library' ? t('scope.sharedLibs') : t('scope.personal') }}
-                · #{{ item.scan_id }}/{{ item.asset_id }}
-              </div>
-              <details v-if="item.components.length > 1">
-                <summary>{{ t('v.cleanup.related', { n: item.components.length }) }}</summary>
+              <details>
+                <summary>
+                  {{ item.scope === 'shared_library' ? t('scope.sharedLibs') : t('scope.personal') }}
+                  <template v-if="item.components.length > 1"> · {{ t('v.cleanup.related', { n: item.components.length }) }}</template>
+                </summary>
+                <div class="meta">#{{ item.scan_id }}/{{ item.asset_id }}</div>
                 <div v-for="(part, i) in item.components" :key="i">
                   <bdi>{{ part.filename }}</bdi> · {{ size(part.size_bytes) }}
                 </div>
@@ -355,11 +368,12 @@ function dismiss() {
             <span :class="item.backed_up ? 'success' : 'meta'">
               {{ t(item.backed_up ? 'dash.backupDone' : 'v.cleanup.incomplete') }}
             </span>
-            <button class="btn" :class="{ danger: eligible(item) }" :disabled="!eligible(item) || submitting"
+            <button class="btn file-action" :class="{ danger: eligible(item) }"
+              :title="t(eligible(item) ? 'v.wh.delete' : 'v.cleanup.locked')" :disabled="!eligible(item) || submitting"
               :aria-label="t(eligible(item) ? 'v.wh.delete' : 'v.cleanup.locked') + ' ' + item.filename"
               @click="review([item])">
               <Icon :name="eligible(item) ? 'trash' : 'lock'" :size="14" />
-              {{ t(eligible(item) ? 'v.wh.delete' : 'v.cleanup.locked') }}
+              <span v-if="layout === 'grid'">{{ t(eligible(item) ? 'v.wh.delete' : 'v.cleanup.locked') }}</span>
             </button>
           </li>
         </ul>
@@ -437,13 +451,15 @@ function dismiss() {
 .viewer .summary { margin: 0; align-items: center; }
 .viewer button { flex-shrink: 0; }
 .viewer video, .viewer img {
-  width: 100%; max-height: 70dvh; object-fit: contain; border-radius: .75rem;
+  width: 100%; height: min(60vw, 70dvh, 42rem); object-fit: contain; border-radius: .75rem;
 }
 .viewer video { background: black; }
 .page-sub { line-height: 1.65; }
 .notice, .filters, .pager { margin: 1rem 0; }
-.safety { display: flex; gap: .65rem; align-items: center; color: var(--text); }
-.safety svg { color: var(--accent); flex-shrink: 0; }
+.cleanup-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .5rem; }
+details.safety { font-size: .8rem; margin: .55rem 0; line-height: 1.6; }
+.safety summary { color: var(--text-dim); }
+.safety p { margin-top: .35rem; }
 .filters input { flex: 1 1 13rem; min-width: 0; }
 .filters select { width: auto; appearance: auto; padding-right: .6rem; }
 .summary, dialog li { display: flex; justify-content: space-between; gap: .75rem; }
@@ -463,6 +479,15 @@ input[type=checkbox]:disabled { cursor: not-allowed; }
   gap: 1rem; align-items: center; padding: .8rem 1.2rem; font-size: .83rem;
 }
 li + li { border-top: 1px solid var(--track); }
+.files.list-wrap li {
+  min-height: var(--row-height); padding: 2px var(--row-inset); gap: 0 .65rem; cursor: pointer;
+}
+.list-wrap li:hover { background: var(--glass-press); }
+.list-wrap .name { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+.list-wrap details, .list-wrap .meta { margin: 0; }
+.list-wrap details[open] { flex-basis: 100%; cursor: auto; }
+.list-wrap .file-action { padding: 0; width: 34px; height: 34px; justify-content: center; }
+.list-wrap li > span { max-width: 26vw; overflow-wrap: anywhere; }
 .name, dialog, .notice { overflow-wrap: anywhere; }
 .meta { color: var(--text-dim); font-size: .76rem; margin-top: .15rem; }
 .success { color: var(--ok); }
@@ -485,9 +510,21 @@ dialog li { padding: .6rem .85rem; }
 .phrase { display: block; margin: .25rem 0 .6rem; }
 dialog .actions { justify-content: flex-end; }
 @media (max-width: 720px) {
-  .list-wrap .pick { grid-row: span 2; }
-  .files li { grid-template-columns: auto minmax(0, 1fr) auto; gap: .55rem; padding: .9rem; }
-  .filters input { flex-basis: 100%; }
+  .list-wrap li { grid-template-columns: auto minmax(0,1fr) auto auto; }
+  .list-wrap .pick, .list-wrap .file-action { grid-row: 1 / 3; }
+  .list-wrap .file-action { grid-column: 4; }
+  .list-wrap .name { display: contents; }
+  .list-wrap .name .preview-link { grid-column: 2; justify-self: start; }
+  .list-wrap .size { grid-area: 1 / 3; }
+  .list-wrap details { grid-area: 2 / 2; }
+  .list-wrap li > span { grid-area: 2 / 3; justify-self: end; font-size: .76rem; }
+  .filters { margin: .6rem 0; gap: .4rem; }
+  .filters input { flex-basis: 100%; padding: .55rem .75rem; }
+  .selection { gap: .35rem; font-size: .77rem; margin-bottom: .45rem; }
+  .selection .btn { padding: .5rem; font-size: .77rem; }
+  .selection .meta { order: 1; flex-basis: 100%; }
+  .cleanup-heading .layouts button { padding: .4rem .5rem; gap: .2rem; }
+  .summary { margin: .5rem 0; }
   .filters .btn, .filters select { padding: .5rem .65rem; font-size: .8rem; }
 }
 .layouts { display: flex; padding: 3px; border: 1px solid var(--glass-border); border-radius: 1rem; background: var(--glass); }

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import LoadingRows from '../components/LoadingRows.vue'
 // 管理站安全：TOTP 2FA 绑定/关闭 + 通行密钥（passkey）注册/删除（2026-12）。
 // 策略：全部可选启用；注册 ≥1 把通行密钥后密码登录整体禁用（删最后一把自动恢复）；
 // 本页不提供任何「重置/恢复」入口——因素全丢 = 清空 config_dir 重建（诚实披露）。
@@ -217,7 +218,8 @@ const hasPasskeys = computed(() => passkeys.value.length > 0)
   <div v-if="error" class="error-box" style="margin-top: 1rem">{{ error }}</div>
   <div v-if="notice" class="toast-ok" style="margin-top: 0.8rem">{{ notice }}</div>
 
-  <div v-if="!loading" class="glass panel" style="margin-top: 1.2rem">
+  <LoadingRows v-if="loading" />
+  <div v-else class="glass panel" style="margin-top: 1.2rem">
     <!-- 当前登录方式画像 -->
     <div class="sec-mode" :class="passwordDisabled ? 'ok' : 'warn'">
       <b>{{ passwordDisabled ? t('v.sec.modePasskey') : t('v.sec.modePassword') }}</b>
@@ -370,7 +372,7 @@ const hasPasskeys = computed(() => passkeys.value.length > 0)
 }
 .sec-passkey-row {
   display: flex; align-items: center; justify-content: space-between;
-  padding: 0.45rem 0; font-size: 0.86rem;
+  min-height: var(--row-height); padding: 3px 0; font-size: 0.86rem; gap: .5rem; flex-wrap: wrap; overflow-wrap: anywhere;
   border-bottom: 1px solid var(--glass-border);
 }
 .sec-created { color: var(--text-dim); font-size: 0.72rem; }

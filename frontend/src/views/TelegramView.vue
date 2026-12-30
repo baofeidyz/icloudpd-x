@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import LoadingRows from '../components/LoadingRows.vue'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { telegramApi, type PendingChat, type TelegramStatus } from '../api'
 import Icon from '../components/Icon.vue'
@@ -313,7 +314,7 @@ onUnmounted(() => {
   </div>
 
   <!-- 加载中 -->
-  <div v-else-if="view === 'loading'" class="glass panel">{{ t('v.tg.loading') }}</div>
+  <LoadingRows v-else-if="view === 'loading'" />
 
   <template v-else-if="status">
     <!-- 未配置：BotFather 引导 -->
@@ -333,7 +334,7 @@ onUnmounted(() => {
         <h3>
           <span class="state-badge" :class="badge.cls">{{ t(badge.key) }}</span>
         </h3>
-        <table style="width: 100%; font-size: 0.82rem">
+        <table class="status-table">
           <tbody>
             <tr>
               <td style="color: var(--text-dim)">{{ t('v.tg.source') }}</td>
